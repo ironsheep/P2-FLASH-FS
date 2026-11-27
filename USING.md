@@ -21,10 +21,11 @@ Additional pages:
 - [README](README.md) - the top page, with every page by topic
 - [API Reference](flash_fs.txt) - every public method, with its parameters and error codes
 - [Theory of Operations](THEOPSv2.md) - next: block formats, life cycles, mount and wear-leveling
+- [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
 
 ## Differences from ANSI C
 
-The filesystem API follows the ANSI C file API, and where a call differs from C the difference is listed here with its reason. The driver's doc comments, and `flash_fs.txt` generated from them, state each call's own behavior; this page gathers the differences in one place.
+The filesystem API follows the ANSI C file API, and where a call differs from C the difference is listed here with its reason. The driver's doc comments, and `flash_fs.txt` generated from them, state each call's own behavior; this page gathers the differences in one place. The driver takes a name as stored, so a name with `/` in it is only a name to it. The folder object, [Folders](FOLDERS.md), reads `/`-separated paths and keeps a current folder for each cog.
 
 Most of the differences come from three facts about the flash:
 
@@ -134,7 +135,7 @@ Every cog that has the object can call it. The first `mount()` of the run (or `f
 - **Waiting cogs spin.** A cog waiting for the lock repeats `locktry()` in a loop. It does not sleep, and it does nothing else meanwhile.
 - **No fairness is claimed.** The driver keeps no queue. Which waiting cog gets the lock next is up to the hardware, and a cog could wait through several other cogs' calls. The longest wait we have observed is 252,513 µs (about a quarter of a second) at 320 MHz: one `wr_str()` or `rd_str()` call in the 8-cog stress test, waiting while other cogs' calls ran. It differs from run to run; four runs gave 149,788 to 252,513 µs.
 - **If you need bounded latency, write in chunks.** Each call to `write()` is its own lock hold. A cog that writes 4 KB at a time lets the other cogs in between the chunks, where one 100 KB call would hold them out for the whole of it.
-- **One hub lock, for the life of the run.** The lock is kept from the first `mount()` until reset or power-off. `unmount()` does not return it, and a call another cog makes after it returns E_NOT_MOUNTED. The driver uses exactly one of the P2's 16 hub locks, and `mount()` returns E_NO_LOCK_AVAIL when none is free.
+- **One hub lock, for the life of the run.** The lock is kept from the first `mount()` until reset or power-off. `unmount()` does not return it, and a call another cog makes after it returns E_NOT_MOUNTED. The driver uses exactly one of the P2's 16 hub locks, and `mount()` returns E_NO_LOCK_AVAIL when none is free. A program that also uses the folder object takes one more, for its handle table; see [Folders](FOLDERS.md#handles-and-cogs).
 - **A device fault is handled as a power loss.** When the flash chip does not finish an erase or program in time, the call that hit it returns E_FLASH_TIMEOUT and the filesystem is left unmounted. The data every open file held and had not yet committed is lost, as at a power cut, in every file and for every cog. Every later call returns E_NOT_MOUNTED until a cog calls `mount()`, which rebuilds the state from the flash.
 
 ```spin2

@@ -49,7 +49,7 @@ Additional pages:
 - File Append supported
 - Read-Modify-Write supported
 - Circular file writes supported
-- Coming soon: directory emulation, `/`-separated paths with a per-cog current directory, as in the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver
+- Folders: `/`-separated paths with a current folder for each cog are in the folder object, see [Folders](FOLDERS.md); the on-flash format is the same
 
 ## Initial build - Constants
 

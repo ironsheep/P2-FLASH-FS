@@ -11,7 +11,7 @@ Follow these steps to add the Flash FS to your project:
 
 On this Page:
 
-- [Step 1: Download the latest flash_fs.spin2 file](#step-1-download-the-latest-flash_fsspin2-file) - one file is all you need
+- [Step 1: Download the latest flash_fs.spin2 file](#step-1-download-the-latest-flash_fsspin2-file) - one file is all you need, or two for folders with the folder object, see [Folders](FOLDERS.md)
 - [Step 2: Include the Flash FS object in your top file](#step-2-include-the-flash-fs-object-in-your-top-file) - the OBJ line
 - [Step 3: Configuring the driver](#step-3-configuring-the-driver) - MAX_FILES_OPEN, HANDLE_BASE, the limits, and what a handle costs
 - [Step 4: Format() or Mount() the flash filesystem](#step-4-format-or-mount-the-flash-filesystem) - get the filesystem ready
@@ -24,6 +24,7 @@ Additional pages:
 - [README](README.md) - the top page, with every page by topic
 - [Migrating](MIGRATING.md) - what a v2.0 or v1.4 program may notice in v2.1
 - [Using the API](USING.md) - next: the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
+- [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
 
 ## Step 1: Download the latest flash_fs.spin2 file
 
@@ -31,7 +32,7 @@ Every time you wish to start a project using the flash filesystem you will want 
 
 ## Step 2: Include the Flash FS object in your top file
 
-Place the downloaded `flash_fs.spin2` in your project and in your top-level object include the flash object. You simply include the file with something like:
+Place the downloaded `flash_fs.spin2` in your project and in your top-level object include the flash object. For folders (`/`-separated paths and a current folder for each cog), also place **flash_fs_folders.spin2** in your project and include it in place of the flash object; see [Folders](FOLDERS.md). You simply include the file with something like:
 
 ```spin2
 OBJ { Objects Used by this Object }

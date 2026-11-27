@@ -37,6 +37,7 @@ Additional pages:
 
 - [Using the API](USING.md) - the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [API Reference](flash_fs.txt) - every public method, with its parameters and error codes
+- [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
 
 **Sizing and speed**
 
@@ -65,7 +66,9 @@ The following files can be found at the top level of this repository:
 | Key Files | Description |
 | --- | --- |
 | [`flash_fs.spin2`](./flash_fs.spin2) | The complete FLASH driver object
+| [`flash_fs_folders.spin2`](./flash_fs_folders.spin2) | The folder object: `/`-separated paths and a current folder for each cog, over the FLASH driver
 | [`flash_fs.txt`](./flash_fs.txt) | Object Interface Document for the FLASH driver
+| [`FOLDERS.md`](./FOLDERS.md) | The folder object's page: its methods, its errors and the move from the dual SD/flash driver
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
 | [`cgsm_flash_file_demo.zip`](./cgsm_flash_file_demo.zip) | Jon McPhalen's latest Interactive Filesystem Demo
 | [`flash_fs_demo.spin2`](./flash_fs_demo.spin2) | Chip's original light-weight non-interactive demo
@@ -75,7 +78,7 @@ Will it fit your project?
 | Question | Answer |
 | --- | --- |
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
-| How much hub RAM? | 32,412 bytes at the default of 2 open files ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)) |
+| How much hub RAM? | 33,052 bytes at the default of 2 open files ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The Parallax P2 Edge Module; the driver uses pins P58 to P61 |
 | Which compilers? | pnut-ts v1.55.12: driver, demos and the full regression suite, run on a P2 Edge. FlexSpin 7.6.1: the driver compiles with no warning or error. Propeller Tool: not tested. |
 
@@ -95,7 +98,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - Fast bulk transfers: `read()`, `write()`, `rd_str()` and `wr_str()` move runs of bytes, not one byte per call, see [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md)
 - Handle numbers count from 0 (the default) or from 1 (`HANDLE_BASE`), see [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver)
 - `error()` is kept per cog and holds the reason for the last failed call
-- **Coming soon:** directory emulation, `/`-separated paths with a per-cog current directory, as in the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver
+- **Folders:** `/`-separated paths with a current folder for each cog, and directory listings, as in the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver. They come from the optional **flash_fs_folders.spin2** object: see [Folders](FOLDERS.md)
 
 ## Quick start
 
@@ -115,7 +118,7 @@ PRI main() | status
     status := flash.mount()                 ' start up the FLASH filesystem
 ```
 
-[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md).
+[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). For folders (`/`-separated paths and a current folder for each cog), declare **flash_fs_folders.spin2** in place of flash_fs: [Folders](FOLDERS.md) has its constants and the rules for a program that uses both.
 
 Please Enjoy!  
 *Stephen*

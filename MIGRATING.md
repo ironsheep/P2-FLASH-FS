@@ -7,6 +7,8 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 This page is for programs that already use an earlier release of the driver. If you are starting a new project, you do not need it: start at [Adding to Your Project](DEVELOP.md).
 
+Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2**, which keeps the dual driver's flash names and drops `dev`. [Migrating from the dual SD/flash driver](FOLDERS.md#migrating-from-the-dual-sdflash-driver) in [Folders](FOLDERS.md) lists each change.
+
 ## Table of Contents
 
 On this Page:
@@ -19,6 +21,7 @@ Additional pages:
 - [README](README.md) - the top page, with every page by topic
 - [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, and a complete first program
 - [Using the API](USING.md) - next: the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
+- [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
 
 ## Migration from v2.0 to v2.1
 
