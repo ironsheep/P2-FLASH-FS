@@ -12,7 +12,8 @@
 # Usage: tools/run_tests.sh [options] [PROGRAM ...]
 #   PROGRAM            a regression program: RT_read_seek_tests, RT_read_seek_tests.spin2,
 #                      or a path below RegresssionTests/build/ (e.g. build/mutants/M1.spin2).
-#                      Default: every RegresssionTests/RT_*.spin2 (run mode skips RT_utilities).
+#                      Default: every RegresssionTests/RT_*.spin2 (run mode skips the test
+#                      harnesses RT_utilities.spin2 and RT_*_utilities.spin2, which have no tests).
 #   --compile-only     generate and compile, do not run (the default off the macOS host)
 #   --run              download, run and capture (the default on the macOS host)
 #   --set NAME=VALUE   replace the default value of CON constant NAME in the generated copy
@@ -35,6 +36,11 @@
 #   TOTAL <n> programs: <p> pass, <f> fail, <u> unknown, <c> compiled
 # Log verdict: BAD TEST COUNTS anywhere is FAIL; else the last RESULT: PASS|FAIL line; else
 # the last `Tests - Pass: P, Fail: F` line (Sub-Test lines excluded); else UNKNOWN.
+#
+# Include path: each program is compiled in RegresssionTests/ with -I build -I . -I .., in
+# that order. build/ comes first, so flash_fs resolves to the hook-enabled copy and never to
+# the shipped driver. "." finds RT_utilities from a program below build/, and ".." finds the
+# objects at the repository root that have no copy in build/, such as flash_fs_folders.spin2.
 #
 # Files: compiled images go to RegresssionTests/build/bin/ (nothing is written beside the
 # sources). Run mode writes the log to RegresssionTests/<prog>.log, overwriting it; a build/
@@ -208,7 +214,9 @@ echo "generated $BUILDDIR/flash_fs.spin2 from $DRIVER${SETTAG:+ with $SETTAG}"
 # ---- resolve the program list -------------------------------------------------------
 if [[ ${#PROGS[@]} -eq 0 ]]; then
     for f in "$TESTDIR"/RT_*.spin2; do
-        [[ "$MODE" == run && "$(basename "$f")" == RT_utilities.spin2 ]] && continue
+        b="$(basename "$f")"
+        # the harnesses have no tests to run: RT_utilities.spin2, and every RT_*_utilities.spin2
+        [[ "$MODE" == run && ( "$b" == RT_utilities.spin2 || "$b" == RT_*_utilities.spin2 ) ]] && continue
         PROGS+=("$(basename "$f")")
     done
 fi
@@ -237,9 +245,10 @@ for p in "${RESOLVED[@]}"; do
     bin="$BINDIR/$base.bin"
     mkdir -p "$(dirname "$bin")"
     rm -f "$bin"
-    # build/ holds the generated driver; "." lets a program below build/ find RT_utilities.
-    echo "+ (in RegresssionTests/) pnut-ts -d${DEFARGS[*]:+ ${DEFARGS[*]}} -I build -I . -o $bin $p"
-    (cd "$TESTDIR" && pnut-ts -d ${DEFARGS[@]+"${DEFARGS[@]}"} -I build -I . -o "$bin" "$p") > "$TMPOUT" 2>&1
+    # build/ holds the generated driver and comes first; "." lets a program below build/ find
+    # RT_utilities; ".." finds the repository-root objects, such as flash_fs_folders.spin2.
+    echo "+ (in RegresssionTests/) pnut-ts -d${DEFARGS[*]:+ ${DEFARGS[*]}} -I build -I . -I .. -o $bin $p"
+    (cd "$TESTDIR" && pnut-ts -d ${DEFARGS[@]+"${DEFARGS[@]}"} -I build -I . -I .. -o "$bin" "$p") > "$TMPOUT" 2>&1
     rc=$?
     cat "$TMPOUT"
     odd=$(grep -v -E "$CLEAN_RE" "$TMPOUT" | grep -v '^$' | head -n 1)
