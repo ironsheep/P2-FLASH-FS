@@ -1,0 +1,1046 @@
+'' =================================================================================================
+''
+''   File....... RT_folders_8cog_tests.spin2
+''   Purpose.... This object checks that flash_fs_folders keeps the state of each cog apart when
+''               several cogs call it at the same moment: the current folder, error(), the directory
+''               entry, the one-handle-left race for the handle table, and the release of the lock
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail.....stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 27 NOV 2026
+''
+'' =================================================================================================
+''
+'' The main cog starts WORKER_COUNT worker cogs and drives them through phases. A phase is one command
+'' every worker runs at the same moment: the main cog publishes the command and a start time a few
+'' milliseconds ahead, each worker waits for that time with waitct(), and the main cog waits for every
+'' worker to report the phase done. The main cog is a fourth caller in the phases that need no driver
+'' handle, so four cogs call the object together.
+''
+'' Tests, by group:
+''   - Current folder: each cog changes to a folder of its own, creates files there by relative name,
+''     then all cogs at once read back their folder, list it with directory(), look up names and move
+''     down and up one folder over and over; no cog sees another's folder
+''   - Directory entries: all cogs at once list a different folder with a directory handle, and the
+''     name, size and attribute each cog reads are its own; each cog's entry text has its own address
+''   - error(): cogs fail with different codes at the same moment, each holds its own code in error(),
+''     and a cog that succeeds meanwhile reads SUCCESS
+''   - One handle left: with all but one handle of the table taken, two cogs open a file at the same
+''     moment, many times. Exactly one gets a handle and the other gets E_TOO_MANY_FILES each time, and
+''     the call times show the two calls overlapped
+''   - Lock released: after the error runs and after the race, each cog's next file open and directory
+''     open succeed, and the table holds no slot that a failed or refused call left taken
+
+CON
+
+    _CLKFREQ            = 320_000_000
+
+CON ' ---- Cogs and Phases ----
+
+    WORKER_COUNT        = 3                                         ' cogs started besides the main cog
+    OWNER_COUNT         = WORKER_COUNT + 1                          ' each worker and the main cog own one folder
+    OWNER_MAIN          = WORKER_COUNT                              ' the folder number of the main cog
+    RACE_CONTENDERS     = 2                                         ' the workers that open at the same moment, workers 0 and 1
+
+    ' Stack of each worker, in longs. The deepest call chain of a cog is readDirectoryHandle(): its frames
+    ' and those of next_dir_entry(), dedup_is_new() and listed_earlier() take about 130 longs, of which
+    ' two hold a 32-long name buffer each. Below it run the driver's directory() and the flash reads, and
+    ' above it the worker, its test method and the RT_folders_utilities calls. A stack of 512 longs holds
+    ' the object's share four times over and the driver's calls beneath it with room to spare.
+    ' moveFile() and copyFile() keep larger buffers, and this program does not call them.
+    STACK_SIZE_PER_COG  = 512
+
+    ' The commands of a phase:
+    '  CMD_NONE        - no phase has run yet
+    '  CMD_CWD_MAKE    - change to the cog's own folder and create its files there
+    '  CMD_CWD_CHECK   - read back and exercise the cog's current folder
+    '  CMD_LIST        - list the cog's own folder with a directory handle
+    '  CMD_ERRORS      - fail with the cog's own code and read error() back
+    '  CMD_RACE        - open the race file when the start time and the cog's offset arrive
+    '  CMD_RACE_CLOSE  - close the handle the race gave this cog, if it gave one
+    '  CMD_LOCKCHECK   - open a file and a directory, then close both
+    '  CMD_QUIT        - show the cog's counts and end the cog
+    #0, CMD_NONE, CMD_CWD_MAKE, CMD_CWD_CHECK, CMD_LIST, CMD_ERRORS, CMD_RACE, CMD_RACE_CLOSE, CMD_LOCKCHECK, CMD_QUIT
+
+    PHASE_START_MS      = 2                                         ' time between publishing a phase and its start time: far more than a worker needs to see it
+    PHASE_LIMIT_MS      = 120_000                                   ' time the main cog waits for every worker to finish a phase
+    PHASE_POLL_MS       = 1                                         ' pause between looks at the workers' reports
+    MILLIS_PER_SECOND   = 1000
+    MICROS_PER_SECOND   = 1_000_000
+
+CON ' ---- Names, Files and Counts ----
+
+    DIGIT_MARK          = "#"                                       ' a name template holds this where the owner's digit goes
+    DIGIT_ZERO          = "0"
+    NAME_SLOT_BYTES     = 32                                        ' bytes of one scratch name: far more than any name this program builds
+    SCRATCH_SLOTS       = 5                                         ' scratch names of each owner
+    LIST_NAME_BYTES     = dfs.FL_FILENAME_SIZE                      ' the buffer directory() fills holds a stored name
+    WRITE_BUF_BYTES     = 512
+    FILL_BYTE           = $5A
+    FILE_A_BASE         = 100                                       ' size of the first file of owner 0; owner n adds n
+    FILE_B_BASE         = 200
+    FILE_C_BASE         = 300
+    RACE_FILE_BYTES     = 64
+    CHECKS_TWO          = 2
+    CHECKS_THREE        = 3
+
+    ' The scratch names of an owner:
+    '  SLOT_FOLDER  - the folder from the root, "/w0"
+    '  SLOT_NAME_A  - the first name a method builds
+    '  SLOT_NAME_B  - the second
+    '  SLOT_NAME_C  - the third
+    '  SLOT_NAME_D  - the fourth
+    #0, SLOT_FOLDER, SLOT_NAME_A, SLOT_NAME_B, SLOT_NAME_C, SLOT_NAME_D
+
+CON ' ---- Listing and Folder Rounds ----
+
+    LIST_ENTRIES        = 3                                         ' a.dat, b.dat and the folder holding c.dat
+    LISTED_FIRST        = %001                                      ' the first file was listed with its size and attribute
+    LISTED_SECOND       = %010
+    LISTED_THIRD        = %100                                      ' the subfolder was listed with size 0 and its attribute
+    LISTED_BOTH         = LISTED_FIRST | LISTED_SECOND
+    LISTED_ALL          = LISTED_BOTH | LISTED_THIRD
+    LIST_ROUNDS         = 20                                        ' times each cog opens, reads and closes its folder
+    LIST_ENTRY_LIMIT    = 8                                         ' entries after which a listing that never ends is given up
+    LIST_GAP_US         = 20                                        ' time between reading an entry and using it, in which another cog could overwrite a shared entry
+    CWD_CHURN_ROUNDS    = 100                                       ' times each cog moves down one folder and back up
+    ROOT_ALL_FOLDERS    = (1 << OWNER_COUNT) - 1                    ' one bit for each owner's folder in the root listing
+
+CON ' ---- Error Runs ----
+
+    ' The failure a cog provokes, and the code it must then read back from error():
+    '  FAIL_NOT_FOUND  - open() of a file that does not exist: E_FILE_NOT_FOUND
+    '  FAIL_BAD_HANDLE - close() of a handle past the table: E_BAD_HANDLE
+    '  FAIL_BAD_NAME   - open() of an empty name: E_BAD_FILENAME
+    '  FAIL_NOT_DIR    - close() of an open directory: E_NOT_A_DIR_HANDLE
+    '  FAIL_NONE       - a call that succeeds: SUCCESS
+    ' Worker n provokes failure n, so the three workers fail three different ways at once.
+    #0, FAIL_NOT_FOUND, FAIL_BAD_HANDLE, FAIL_BAD_NAME, FAIL_NOT_DIR, FAIL_NONE
+
+    ERROR_ROUNDS        = 100                                       ' failing calls each cog makes
+    ERROR_GAP_US        = 20                                        ' time between a failing call and the read of error(), in which another cog could overwrite a shared code
+
+CON ' ---- One Handle Left ----
+
+    RACE_ROUNDS         = 50                                        ' times the two cogs open the race file at the same moment
+    RACE_CHECKS         = 4                                         ' checks of each round
+    RACE_FILL_HANDLES   = dfs.MAX_OPEN_FILES - 1                    ' directory handles that leave exactly one slot free
+    RACE_UNSET          = -1000                                     ' what a contender's result holds before it opens: neither a handle nor a code
+    JITTER_US           = 8                                         ' the longest delay after the start time that a contender is given, so each cog is first in some rounds
+    JITTER_SEED         = $1F2E3D4C                                 ' start of the random delays, which make every run the same
+
+OBJ
+    dfs         : "flash_fs_folders"
+    utils       : "RT_folders_utilities"
+
+DAT ' ---- Phase State ----
+
+    goRound         LONG    0                                       ' the number of the latest phase, which tells a worker a phase was published
+    phaseCommand    LONG    CMD_NONE                                ' the command of that phase
+    startTick       LONG    0                                       ' the clock count at which every worker of that phase starts
+    phaseTimedOut   LONG    FALSE                                   ' TRUE once a phase did not finish in time: no later phase is run
+    errorMainRole   LONG    FAIL_NOT_DIR                            ' the failure the main cog provokes in the error run
+    errorDirHandle  LONG    0                                       ' the directory the main cog closes as a file, in the error run
+    jitterSeed      LONG    JITTER_SEED
+    ackRound        LONG    0[WORKER_COUNT]                         ' the latest phase each worker finished
+    workerCogId     LONG    0[WORKER_COUNT]                         ' the cog each worker runs in
+    raceOffset      LONG    0[RACE_CONTENDERS]                      ' clocks each contender waits after the start time
+    raceHandle      LONG    0[RACE_CONTENDERS]                      ' what each contender's open() returned
+    raceErrorCode   LONG    0[RACE_CONTENDERS]                      ' what each contender's error() held right after
+    raceLate        LONG    0[RACE_CONTENDERS]                      ' clocks each contender began its open() after the time it waited for
+    raceBegin       LONG    0[RACE_CONTENDERS]                      ' the clock count just before each contender's open()
+    raceEnd         LONG    0[RACE_CONTENDERS]                      ' the clock count just after it
+    raceCloseStatus LONG    0[RACE_CONTENDERS]                      ' what each contender's close() returned
+    raceWins        LONG    0[RACE_CONTENDERS]                      ' the rounds each contender got the handle
+    raceDirHandle   LONG    0[dfs.MAX_OPEN_FILES]                   ' the directories that take the handles
+    listEntryPtr    LONG    0[OWNER_COUNT]                          ' the entry text address each cog's latest read returned
+    workerStack     LONG    0[STACK_SIZE_PER_COG * WORKER_COUNT]
+
+DAT ' ---- Buffers and Names ----
+
+    writeBuf        BYTE    FILL_BYTE[WRITE_BUF_BYTES]
+    scratchNames    BYTE    0[OWNER_COUNT * SCRATCH_SLOTS * NAME_SLOT_BYTES]
+    listNames       BYTE    0[OWNER_COUNT * LIST_NAME_BYTES]
+
+    ' Name templates: each # becomes the owner's digit
+    fmtFolder       BYTE    "/w#", 0                                ' the owner's folder from the root
+    fmtStoredFolder BYTE    "w#", 0                                 ' the same folder as getFlashCwd() returns it
+    fmtSubFolder    BYTE    "s#", 0
+    fmtStoredSub    BYTE    "w#/s#", 0
+    fmtFileA        BYTE    "a#.dat", 0
+    fmtFileB        BYTE    "b#.dat", 0
+    fmtFileC        BYTE    "s#/c#.dat", 0                          ' a file one folder below the owner's
+    fmtAbsFileA     BYTE    "/w#/a#.dat", 0
+
+    pathRoot        BYTE    "/", 0
+    pathParent      BYTE    "..", 0
+    pathEmpty       BYTE    0
+    nameMissing     BYTE    "missing.dat", 0
+    raceFilePath    BYTE    "/race.dat", 0
+
+PUB go() | status
+'' Run the multi-cog folder layer regression tests.
+''
+
+' Local Variables:
+' @local status - the status of the call that formats and mounts the flash
+
+    DEBUG(" ")
+    DEBUG("==============================================")
+    DEBUG("  Folder layer - Multi-Cog Tests")
+    DEBUG("==============================================")
+
+    dfs.init()                                                      ' creates the object's lock; mount() would too
+
+    status := dfs.format()                                          ' before any worker cog starts
+    if status == dfs.SUCCESS
+        status := dfs.mount()
+
+    if status == dfs.SUCCESS
+        DEBUG(" ")
+        DEBUG("* Flash mounted OK")
+        run_tests()
+    else
+        utils.showErrorCode(@"format() and mount()", status)
+        utils.startTest(@"format() and mount()")                    ' a flash that did not mount is a failed run
+        utils.evaluateResultNegError(status, dfs.SUCCESS)
+
+    dfs.stop()
+
+    DEBUG(" ")
+    utils.ShowTestEndCounts()                                       ' the main cog's own counts must be final before the sum
+    utils.ShowMultiCogTestResult(@"RT_folders_8cog_tests")
+
+PRI run_tests() | workersStarted
+' Start the workers, run every group, then end the workers.
+
+' Local Variables:
+' @local workersStarted - the workers that started
+
+    workersStarted := start_workers()
+    utils.startTest(@"Every worker cog started")
+    utils.evaluateSingleValue(workersStarted, @"workers started", WORKER_COUNT)
+
+    if workersStarted == WORKER_COUNT
+        test_current_folders()
+        test_directory_entries()
+        test_error_isolation()
+        test_lock_released(@"Lock released after the error runs")
+        test_one_slot_race()
+        test_lock_released(@"Lock released after the race")
+        test_table_not_leaked()
+        stop_workers()
+    else
+        stop_started_workers()
+
+' ======================================================================
+' Cogs and phases
+' ======================================================================
+
+PRI start_workers() : workersStarted | workerIdx, workerCog
+' Start the worker cogs, each with its own stack, and tell how many started.
+
+' @returns workersStarted - the workers that started
+
+' Local Variables:
+' @local workerIdx - number of the worker being started
+' @local workerCog - the cog the worker started in, negative when none was free
+
+    DEBUG(" ")
+    DEBUG("* starting worker cogs")
+    workersStarted := 0
+    repeat WORKER_COUNT with workerIdx
+        workerCog := cogspin(NEWCOG, worker_main(workerIdx), @workerStack[workerIdx * STACK_SIZE_PER_COG])
+        workerCogId[workerIdx] := workerCog
+        if workerCog >= 0
+            workersStarted++
+
+PRI stop_started_workers() | workerIdx
+' Stop the worker cogs that started, when not all of them did.
+
+' Local Variables:
+' @local workerIdx - number of the worker being stopped
+
+    repeat WORKER_COUNT with workerIdx
+        if workerCogId[workerIdx] >= 0
+            cogstop(workerCogId[workerIdx])
+
+PRI stop_workers() | workerIdx
+' End the workers through the quit phase, or stop them when an earlier phase did not finish.
+
+' Local Variables:
+' @local workerIdx - number of the worker being stopped
+
+    ifnot phaseTimedOut
+        run_phase(CMD_QUIT, @"Every worker showed its counts and ended")
+    else
+        repeat WORKER_COUNT with workerIdx
+            cogstop(workerCogId[workerIdx])
+
+PRI release_phase(command)
+' Publish a phase: its command, then a start time a few milliseconds ahead, then the new phase number a worker waits for.
+' -- the number is written last, so a worker that sees it sees the command and the time
+
+' @param command - the command every worker runs
+
+    phaseCommand := command
+    startTick := GETCT() + (clkfreq / MILLIS_PER_SECOND) * PHASE_START_MS
+    goRound++
+
+PRI await_phase() : bAcked | waitLimit, ackIdx, bAllAcked
+' Wait until every worker has reported the latest phase done, or the time limit passes.
+
+' @returns bAcked - TRUE when every worker reported in time
+
+' Local Variables:
+' @local waitLimit - time at which the wait ends
+' @local ackIdx - number of the worker being checked
+' @local bAllAcked - TRUE when every worker checked so far reported the phase
+
+    bAcked := FALSE
+    waitLimit := getms() + PHASE_LIMIT_MS
+    repeat
+        bAllAcked := TRUE
+        repeat WORKER_COUNT with ackIdx
+            if ackRound[ackIdx] <> goRound
+                bAllAcked := FALSE
+        if bAllAcked
+            bAcked := TRUE
+            quit
+        if getms() - waitLimit > 0                                  ' signed difference, so a wrap of the millisecond count is harmless
+            quit
+        waitms(PHASE_POLL_MS)
+    ifnot bAcked
+        phaseTimedOut := TRUE
+
+PRI finish_phase(pPhaseName) | bAcked
+' Wait for the workers of the latest phase and count a test that they all finished it.
+
+' @param pPhaseName - address of zstring with the test description
+
+' Local Variables:
+' @local bAcked - TRUE when every worker reported in time
+
+    bAcked := await_phase()
+    utils.startTest(pPhaseName)
+    utils.evaluateBool(bAcked, @"every worker finished the phase in time", TRUE)
+
+PRI run_phase(command, pPhaseName)
+' Run a phase on the workers alone and count the test that they all finished it.
+
+' @param command - the command every worker runs
+' @param pPhaseName - address of zstring with the test description
+
+    release_phase(command)
+    finish_phase(pPhaseName)
+
+PRI worker_main(workerIdx) | lastRound, bRunning
+' Run in a worker cog: wait for each phase, wait for its start time, run its command, report it done.
+
+' @param workerIdx - number of this worker, which is also the number of the folder it owns
+
+' Local Variables:
+' @local lastRound - the latest phase this worker has seen
+' @local bRunning - FALSE once the quit phase has run
+
+    lastRound := 0
+    bRunning := TRUE
+    repeat while bRunning
+        repeat until goRound <> lastRound
+        lastRound := goRound
+        waitct(startTick)
+        case phaseCommand
+            CMD_CWD_MAKE:
+                make_owner_files(workerIdx)
+            CMD_CWD_CHECK:
+                check_owner_folder(workerIdx)
+            CMD_LIST:
+                run_listing(workerIdx)
+            CMD_ERRORS:
+                run_errors(workerIdx)
+            CMD_RACE:
+                if workerIdx < RACE_CONTENDERS
+                    race_open(workerIdx)
+            CMD_RACE_CLOSE:
+                if workerIdx < RACE_CONTENDERS
+                    race_close(workerIdx)
+            CMD_LOCKCHECK:
+                lock_check(workerIdx)
+            CMD_QUIT:
+                utils.ShowTestEndCounts()                           ' the worker's counts are final: no test follows
+                bRunning := FALSE
+        ackRound[workerIdx] := lastRound
+
+' ======================================================================
+' Names and files
+' ======================================================================
+
+PRI scratch_slot(ownerIdx, slotNo) : pSlot
+' Give the address of one scratch name of an owner.
+
+' @param ownerIdx - number of the owner: a worker, or the main cog
+' @param slotNo - the scratch name, SLOT_FOLDER to SLOT_NAME_D
+' @returns pSlot - address of the NAME_SLOT_BYTES buffer
+
+    pSlot := @scratchNames + (ownerIdx * SCRATCH_SLOTS + slotNo) * NAME_SLOT_BYTES
+
+PRI compose_name(pDest, pFormat, ownerIdx) | charIdx, charByte
+' Copy a name template, with each DIGIT_MARK replaced by the owner's digit, and end it with a zero.
+
+' @param pDest - address of a buffer of NAME_SLOT_BYTES bytes
+' @param pFormat - address of the zstring template
+' @param ownerIdx - number of the owner, a single digit
+
+' Local Variables:
+' @local charIdx - the character being copied
+' @local charByte - that character of the template
+
+    charIdx := 0
+    repeat
+        charByte := BYTE[pFormat][charIdx]
+        if charByte == DIGIT_MARK
+            BYTE[pDest][charIdx] := DIGIT_ZERO + ownerIdx
+        else
+            BYTE[pDest][charIdx] := charByte
+        if charByte == 0
+            quit
+        charIdx++
+
+PRI write_file(pName, byteCount) : status | handle, bytesWritten
+' Write a new file of byteCount bytes of FILL_BYTE and close it.
+
+' @param pName - address of the zstring with the name
+' @param byteCount - the bytes to write, at most WRITE_BUF_BYTES
+' @returns status - SUCCESS, or the first code of the open, the write or the close
+
+' Local Variables:
+' @local handle - the handle of the file, or the code open() returned
+' @local bytesWritten - what writeHandle() returned
+
+    handle := dfs.open(pName, dfs.FILEMODE_WRITE)
+    if handle < 0
+        status := handle
+    else
+        bytesWritten := dfs.writeHandle(handle, @writeBuf, byteCount)
+        status := dfs.close(handle)
+        if status == dfs.SUCCESS AND bytesWritten <> byteCount
+            status := dfs.E_BAD_FILE_LENGTH                         ' a short write is reported as a length error
+
+PRI make_owner_files(ownerIdx) | pFolder, pName
+' Change to the owner's folder and create its files there by relative name: a#.dat, b#.dat and s#/c#.dat.
+
+' @param ownerIdx - number of the owner: a worker, or the main cog
+
+' Local Variables:
+' @local pFolder - the owner's folder from the root
+' @local pName - the name of the file being created
+
+    pFolder := scratch_slot(ownerIdx, SLOT_FOLDER)
+    pName := scratch_slot(ownerIdx, SLOT_NAME_A)
+
+    compose_name(pFolder, @fmtFolder, ownerIdx)
+    utils.startTest(@"The cog changes to a folder of its own")
+    utils.evaluateResultNegError(dfs.changeDirectory(pFolder), dfs.SUCCESS)
+
+    utils.startTest(@"The cog creates its files under its folder by relative name")
+    utils.setCheckCountPerTest(CHECKS_THREE)
+    compose_name(pName, @fmtFileA, ownerIdx)
+    utils.evaluateSubStatus(write_file(pName, FILE_A_BASE + ownerIdx), @"file in the folder", dfs.SUCCESS)
+    compose_name(pName, @fmtFileB, ownerIdx)
+    utils.evaluateSubStatus(write_file(pName, FILE_B_BASE + ownerIdx), @"second file in the folder", dfs.SUCCESS)
+    compose_name(pName, @fmtFileC, ownerIdx)
+    utils.evaluateSubStatus(write_file(pName, FILE_C_BASE + ownerIdx), @"file in a folder below", dfs.SUCCESS)
+
+' ======================================================================
+' Current folders
+' ======================================================================
+
+PRI check_owner_folder(ownerIdx) | pStoredFolder, pStoredSub, pRelSub, pNameA, pOtherName, matchedMask, extraCount, churnBad, otherIdx
+' Check the owner's current folder while other cogs change and use theirs.
+
+' @param ownerIdx - number of the owner: a worker, or the main cog
+
+' Local Variables:
+' @local pStoredFolder - the owner's folder as getFlashCwd() returns it
+' @local pStoredSub - the folder below it, as getFlashCwd() returns it
+' @local pRelSub - the folder below it, as a relative path
+' @local pNameA - the first file's relative name
+' @local pOtherName - the first file's relative name in another owner's folder
+' @local matchedMask - the files of this owner that directory() listed with the right size
+' @local extraCount - the entries directory() listed that are not this owner's files
+' @local churnBad - reads of a current folder that was not the one just set
+' @local otherIdx - number of another owner
+
+    pStoredFolder := scratch_slot(ownerIdx, SLOT_FOLDER)
+    pStoredSub := scratch_slot(ownerIdx, SLOT_NAME_A)
+    pRelSub := scratch_slot(ownerIdx, SLOT_NAME_B)
+    pNameA := scratch_slot(ownerIdx, SLOT_NAME_C)
+    pOtherName := scratch_slot(ownerIdx, SLOT_NAME_D)
+    compose_name(pStoredFolder, @fmtStoredFolder, ownerIdx)
+    compose_name(pStoredSub, @fmtStoredSub, ownerIdx)
+    compose_name(pRelSub, @fmtSubFolder, ownerIdx)
+
+    utils.startTest(@"getFlashCwd() holds the folder this cog changed to")
+    utils.evaluateBool(strcomp(dfs.getFlashCwd(), pStoredFolder), @"current folder is this cog's own", TRUE)
+
+    utils.startTest(@"directory() lists this cog's two files with their sizes, and no other cog's")
+    utils.setCheckCountPerTest(CHECKS_TWO)
+    matchedMask, extraCount := list_current_folder(ownerIdx)
+    utils.evaluateSubValue(matchedMask, @"own files listed with the right size", LISTED_BOTH)
+    utils.evaluateSubValue(extraCount, @"entries that are not this cog's files", 0)
+
+    utils.startTest(@"A relative name reaches this cog's folder and no other cog's")
+    utils.setCheckCountPerTest(CHECKS_TWO)
+    otherIdx := (ownerIdx + 1) +// OWNER_COUNT
+    compose_name(pNameA, @fmtFileA, ownerIdx)
+    compose_name(pOtherName, @fmtFileA, otherIdx)
+    utils.evaluateSubBool(dfs.exists(pNameA), @"own file by relative name", TRUE)
+    utils.evaluateSubBool(dfs.exists(pOtherName), @"another cog's file name is not in this folder", FALSE)
+
+    utils.startTest(@"A cog moves down one folder and back up many times and always reads its own")
+    churnBad := 0
+    repeat CWD_CHURN_ROUNDS
+        if dfs.changeDirectory(pRelSub) <> dfs.SUCCESS OR NOT strcomp(dfs.getFlashCwd(), pStoredSub)
+            churnBad++
+        if dfs.changeDirectory(@pathParent) <> dfs.SUCCESS OR NOT strcomp(dfs.getFlashCwd(), pStoredFolder)
+            churnBad++
+    utils.evaluateSingleValue(churnBad, @"reads of a current folder that was not the one set", 0)
+
+PRI list_current_folder(ownerIdx) : matchedMask, extraCount | pNameA, pNameB, pListName, blockID, fileSize, status
+' List the files directly in the calling cog's current folder with directory() and match them to the owner's two files.
+
+' @param ownerIdx - number of the owner: a worker, or the main cog
+' @returns matchedMask - LISTED_FIRST and LISTED_SECOND for each of the owner's files listed with its size
+' @returns extraCount - the entries listed that are not those files, and a failed directory() call
+
+' Local Variables:
+' @local pNameA - the first file's relative name
+' @local pNameB - the second file's relative name
+' @local pListName - the buffer directory() fills with a bare name
+' @local blockID - the cursor of the directory scan
+' @local fileSize - the size of the file the scan returned
+' @local status - the status of the directory() call
+
+    pNameA := scratch_slot(ownerIdx, SLOT_NAME_A)
+    pNameB := scratch_slot(ownerIdx, SLOT_NAME_B)
+    pListName := @listNames + ownerIdx * LIST_NAME_BYTES
+    compose_name(pNameA, @fmtFileA, ownerIdx)
+    compose_name(pNameB, @fmtFileB, ownerIdx)
+    matchedMask := 0
+    extraCount := 0
+    blockID := 0
+    repeat
+        status := dfs.directory(@blockID, pListName, @fileSize)
+        if status <> dfs.SUCCESS
+            extraCount++
+            quit
+        if BYTE[pListName][0] == 0
+            quit                                                    ' the end of the files in the folder
+        if strcomp(pListName, pNameA) AND fileSize == FILE_A_BASE + ownerIdx
+            matchedMask |= LISTED_FIRST
+        elseif strcomp(pListName, pNameB) AND fileSize == FILE_B_BASE + ownerIdx
+            matchedMask |= LISTED_SECOND
+        else
+            extraCount++
+
+PRI test_current_folders() | rootMask
+' Each cog changes to its own folder and creates files there; then all cogs, the main cog too, read and use their folders at once.
+
+' Local Variables:
+' @local rootMask - the owners' folders found in the root listing
+
+    utils.startTestGroup(@"Current folder: every cog has its own")
+
+    make_owner_files(OWNER_MAIN)                                    ' the main cog's files are made first: the workers use every driver handle while they write
+    run_phase(CMD_CWD_MAKE, @"Every worker created its files under its own folder")
+
+    ifnot phaseTimedOut
+        release_phase(CMD_CWD_CHECK)
+        waitct(startTick)
+        check_owner_folder(OWNER_MAIN)
+        finish_phase(@"Every worker checked its own current folder")
+
+    ifnot phaseTimedOut
+        rootMask := root_folder_mask()
+        utils.startTest(@"The root lists one folder for each cog and nothing else")
+        utils.evaluateSingleValue(rootMask, @"folders listed, one bit for each cog", ROOT_ALL_FOLDERS)
+
+PRI root_folder_mask() : folderMask | dirHandle, pEntry, ownerIdx, pFolderName, entryCount
+' List the root and collect the folders of the owners.
+
+' @returns folderMask - one bit for each owner's folder listed; 0 when the root holds an entry that is not one of those folders
+
+' Local Variables:
+' @local dirHandle - the handle of the root directory
+' @local pEntry - the entry read
+' @local ownerIdx - number of the owner whose folder name is compared
+' @local pFolderName - the name of that owner's folder
+' @local entryCount - entries read, to end a listing that never ends
+
+    folderMask := 0
+    pFolderName := scratch_slot(OWNER_MAIN, SLOT_NAME_A)
+    dirHandle := dfs.openDirectory(@pathRoot)
+    if dirHandle >= 0
+        entryCount := 0
+        repeat
+            pEntry := dfs.readDirectoryHandle(dirHandle)
+            if pEntry == 0
+                quit
+            entryCount++
+            if entryCount > LIST_ENTRY_LIMIT
+                folderMask := 0
+                quit
+            if dfs.attributes() <> dfs.DIR_ATTR_DIRECTORY
+                folderMask := 0
+                quit
+            repeat OWNER_COUNT with ownerIdx
+                compose_name(pFolderName, @fmtStoredFolder, ownerIdx)
+                if strcomp(pEntry, pFolderName)
+                    folderMask |= 1 << ownerIdx
+        dfs.closeDirectoryHandle(dirHandle)
+
+' ======================================================================
+' Directory entries
+' ======================================================================
+
+PRI run_listing(ownerIdx) | badCount
+' List the owner's folder with a directory handle and count the tests.
+
+' @param ownerIdx - number of the owner: a worker, or the main cog
+
+' Local Variables:
+' @local badCount - entries, counts and calls that were not what the owner's folder holds
+
+    badCount := list_owner_folder(ownerIdx)
+    utils.startTest(@"A cog lists its own folder every round: three entries, each with its size and attribute")
+    utils.evaluateSingleValue(badCount, @"wrong or missing entries and failed calls", 0)
+
+PRI list_owner_folder(ownerIdx) : badCount | pFolder, pNameA, pNameB, pNameSub, dirHandle, pEntry, entryCount, matchedMask
+' Open the owner's folder with a directory handle LIST_ROUNDS times and read every entry, checking its name, size and attribute.
+
+' @param ownerIdx - number of the owner: a worker, or the main cog
+' @returns badCount - entries that were not the owner's, rounds that listed the wrong entries, and calls that failed
+
+' Local Variables:
+' @local pFolder - the owner's folder from the root
+' @local pNameA - the first file's name
+' @local pNameB - the second file's name
+' @local pNameSub - the name of the folder below
+' @local dirHandle - the handle of the directory
+' @local pEntry - the entry read, or 0 at the end of the folder
+' @local entryCount - entries read in the round
+' @local matchedMask - the owner's entries the round listed
+
+    pFolder := scratch_slot(ownerIdx, SLOT_FOLDER)
+    pNameA := scratch_slot(ownerIdx, SLOT_NAME_A)
+    pNameB := scratch_slot(ownerIdx, SLOT_NAME_B)
+    pNameSub := scratch_slot(ownerIdx, SLOT_NAME_C)
+    compose_name(pFolder, @fmtFolder, ownerIdx)
+    compose_name(pNameA, @fmtFileA, ownerIdx)
+    compose_name(pNameB, @fmtFileB, ownerIdx)
+    compose_name(pNameSub, @fmtSubFolder, ownerIdx)
+
+    badCount := 0
+    repeat LIST_ROUNDS
+        dirHandle := dfs.openDirectory(pFolder)
+        if dirHandle < 0
+            badCount++
+        else
+            entryCount := 0
+            matchedMask := 0
+            repeat
+                pEntry := dfs.readDirectoryHandle(dirHandle)
+                if pEntry == 0
+                    if dfs.error() <> dfs.SUCCESS                   ' the end of a folder is SUCCESS
+                        badCount++
+                    quit
+                entryCount++
+                listEntryPtr[ownerIdx] := pEntry
+                waitus(LIST_GAP_US)                                 ' a shared entry would be overwritten by another cog here
+                matchedMask |= entry_flag(pEntry, ownerIdx, pNameA, pNameB, pNameSub)
+                if entryCount > LIST_ENTRY_LIMIT
+                    quit
+            if entryCount <> LIST_ENTRIES OR matchedMask <> LISTED_ALL
+                badCount++
+            dfs.closeDirectoryHandle(dirHandle)
+            if dfs.error() <> dfs.SUCCESS
+                badCount++
+
+PRI entry_flag(pEntry, ownerIdx, pNameA, pNameB, pNameSub) : listedFlag
+' Tell which of the owner's three entries the calling cog's current directory entry is, by name, size and attribute.
+
+' @param pEntry - address of the entry's name
+' @param ownerIdx - number of the owner: a worker, or the main cog
+' @param pNameA - the first file's name
+' @param pNameB - the second file's name
+' @param pNameSub - the name of the folder below
+' @returns listedFlag - LISTED_FIRST, LISTED_SECOND or LISTED_THIRD, or 0 when the entry is none of them
+
+    listedFlag := 0
+    if strcomp(pEntry, pNameA) AND dfs.fileSize() == FILE_A_BASE + ownerIdx AND dfs.attributes() == dfs.DIR_ATTR_ARCHIVE
+        listedFlag := LISTED_FIRST
+    elseif strcomp(pEntry, pNameB) AND dfs.fileSize() == FILE_B_BASE + ownerIdx AND dfs.attributes() == dfs.DIR_ATTR_ARCHIVE
+        listedFlag := LISTED_SECOND
+    elseif strcomp(pEntry, pNameSub) AND dfs.fileSize() == 0 AND dfs.attributes() == dfs.DIR_ATTR_DIRECTORY
+        listedFlag := LISTED_THIRD
+
+PRI test_directory_entries() | cogIdx, otherIdx, distinctCount
+' All cogs, the main cog too, list their own folders at the same moment; then each cog's entry text must lie at its own address.
+
+' Local Variables:
+' @local cogIdx - number of an owner whose address is compared
+' @local otherIdx - number of the owner it is compared with
+' @local distinctCount - the pairs of owners whose entry addresses differ
+
+    ifnot phaseTimedOut
+        utils.startTestGroup(@"Directory entries: every cog reads its own entry")
+        release_phase(CMD_LIST)
+        waitct(startTick)
+        run_listing(OWNER_MAIN)
+        finish_phase(@"Every worker listed its own folder")
+
+        distinctCount := 0
+        repeat OWNER_COUNT with cogIdx
+            repeat OWNER_COUNT with otherIdx
+                if otherIdx > cogIdx AND listEntryPtr[cogIdx] <> listEntryPtr[otherIdx]
+                    distinctCount++
+        utils.startTest(@"Every cog's entry text has an address of its own")
+        utils.evaluateSingleValue(distinctCount, @"pairs of cogs with different entry addresses", (OWNER_COUNT * (OWNER_COUNT - 1)) / 2)
+
+' ======================================================================
+' error()
+' ======================================================================
+
+PRI expected_code(failKind) : status
+' Give the code error() must hold after a failure of this kind.
+
+' @param failKind - FAIL_NOT_FOUND to FAIL_NONE
+' @returns status - the code the failure leaves in error()
+
+    case failKind
+        FAIL_NOT_FOUND:
+            status := dfs.E_FILE_NOT_FOUND
+        FAIL_BAD_HANDLE:
+            status := dfs.E_BAD_HANDLE
+        FAIL_BAD_NAME:
+            status := dfs.E_BAD_FILENAME
+        FAIL_NOT_DIR:
+            status := dfs.E_NOT_A_DIR_HANDLE
+        other:
+            status := dfs.SUCCESS
+
+PRI provoke(failKind)
+' Make the call that fails in this way, or a call that succeeds, and leave its code in error().
+
+' @param failKind - FAIL_NOT_FOUND to FAIL_NONE
+
+    case failKind
+        FAIL_NOT_FOUND:
+            dfs.open(@nameMissing, dfs.FILEMODE_READ)               ' no such file
+        FAIL_BAD_HANDLE:
+            dfs.close(dfs.MAX_OPEN_FILES)                           ' one past the last handle of the table
+        FAIL_BAD_NAME:
+            dfs.open(@pathEmpty, dfs.FILEMODE_READ)                 ' a file call needs a name: an empty path names a folder
+        FAIL_NOT_DIR:
+            dfs.close(errorDirHandle)                               ' a directory handle is not a file handle
+        other:
+            dfs.getFlashCwd()
+
+PRI run_errors(failKind) | roundIdx, badCount, expectedStatus
+' Provoke one kind of failure ERROR_ROUNDS times, reading error() after a pause each time, and count the tests.
+
+' @param failKind - FAIL_NOT_FOUND to FAIL_NONE
+
+' Local Variables:
+' @local roundIdx - number of the round
+' @local badCount - reads of error() that were not this cog's own code
+' @local expectedStatus - the code this kind of failure leaves
+
+    expectedStatus := expected_code(failKind)
+    badCount := 0
+    repeat ERROR_ROUNDS with roundIdx
+        provoke(failKind)
+        waitus(ERROR_GAP_US)                                        ' a shared error() would be overwritten by another cog here
+        if dfs.error() <> expectedStatus
+            badCount++
+    utils.startTest(@"error() holds this cog's own code through every round of the run")
+    utils.evaluateSingleValue(badCount, @"reads of error() that were not this cog's code", 0)
+    utils.startTest(@"error() still holds this cog's own code when the run is over")
+    utils.evaluateResultNegError(dfs.error(), expectedStatus)
+
+PRI test_error_isolation() | status
+' Run the error run twice: first with the main cog holding E_NOT_A_DIR_HANDLE while the workers fail; then with the main cog succeeding.
+
+' Local Variables:
+' @local status - the result of a call that closes the main cog's directory
+
+    ifnot phaseTimedOut
+        utils.startTestGroup(@"error(): each cog holds its own code")
+
+        errorDirHandle := dfs.openDirectory(@pathRoot)
+        utils.startTest(@"The main cog opens a directory it will close as a file")
+        utils.setCheckCountPerTest(1)
+        utils.evaluateSubHandle(errorDirHandle, @"openDirectory()")
+
+        errorMainRole := FAIL_NOT_DIR
+        release_phase(CMD_ERRORS)
+        waitct(startTick)
+        run_errors(errorMainRole)
+        finish_phase(@"Every worker finished the run in which the main cog fails too")
+
+        errorMainRole := FAIL_NONE
+        release_phase(CMD_ERRORS)
+        waitct(startTick)
+        run_errors(errorMainRole)
+        finish_phase(@"Every worker finished the run in which the main cog succeeds")
+
+        dfs.closeDirectoryHandle(errorDirHandle)
+        status := dfs.error()
+        utils.startTest(@"The directory is still open after close() refused it, and closes as a directory")
+        utils.evaluateResultNegError(status, dfs.SUCCESS)
+
+' ======================================================================
+' The lock after every path
+' ======================================================================
+
+PRI lock_check(ownerIdx) | pPath, handle, status
+' Open the owner's first file, then the owner's folder, closing each: both must succeed.
+
+' @param ownerIdx - number of the owner: a worker
+
+' Local Variables:
+' @local pPath - the owner's file, then its folder, from the root
+' @local handle - the handle open() or openDirectory() returned
+' @local status - the status of the close
+
+    pPath := scratch_slot(ownerIdx, SLOT_NAME_A)
+
+    compose_name(pPath, @fmtAbsFileA, ownerIdx)
+    utils.startTest(@"The next open of a file succeeds and closes")
+    utils.setCheckCountPerTest(CHECKS_TWO)
+    handle := dfs.open(pPath, dfs.FILEMODE_READ)
+    utils.evaluateSubHandle(handle, @"open()")
+    status := handle
+    if handle >= 0
+        status := dfs.close(handle)
+    utils.evaluateSubStatus(status, @"close()", dfs.SUCCESS)
+
+    compose_name(pPath, @fmtFolder, ownerIdx)
+    utils.startTest(@"The next open of a directory succeeds and closes")
+    utils.setCheckCountPerTest(CHECKS_TWO)
+    handle := dfs.openDirectory(pPath)
+    utils.evaluateSubHandle(handle, @"openDirectory()")
+    status := handle
+    if handle >= 0
+        dfs.closeDirectoryHandle(handle)
+        status := dfs.error()
+    utils.evaluateSubStatus(status, @"closeDirectoryHandle()", dfs.SUCCESS)
+
+PRI test_lock_released(pGroupName)
+' Every worker opens and closes a file and a directory at once; the object's lock must be free for each.
+
+' @param pGroupName - address of zstring with the group description
+
+    ifnot phaseTimedOut
+        utils.startTestGroup(pGroupName)
+        run_phase(CMD_LOCKCHECK, @"Every worker opened and closed a file and a directory")
+
+' ======================================================================
+' One handle left
+' ======================================================================
+
+PRI race_open(contenderIdx) | waitTarget, beginTicks, endTicks, handle
+' Wait for this contender's own time, open the race file and record the call's start, end and result.
+' -- the open is not closed here: the handle stays taken until the race_close phase
+
+' @param contenderIdx - number of this contender, 0 or 1
+
+' Local Variables:
+' @local waitTarget - the clock count this contender waits for: the phase's start time and its own delay
+' @local beginTicks - the clock count just before open()
+' @local endTicks - the clock count just after open()
+' @local handle - the handle or code open() returned
+
+    waitTarget := startTick + raceOffset[contenderIdx]
+    waitct(waitTarget)
+    beginTicks := GETCT()
+    handle := dfs.open(@raceFilePath, dfs.FILEMODE_READ)
+    endTicks := GETCT()
+    raceLate[contenderIdx] := beginTicks - waitTarget
+    raceBegin[contenderIdx] := beginTicks
+    raceEnd[contenderIdx] := endTicks
+    raceErrorCode[contenderIdx] := dfs.error()
+    raceHandle[contenderIdx] := handle
+
+PRI race_close(contenderIdx)
+' Close the handle the race gave this contender; a contender that got none closes nothing.
+
+' @param contenderIdx - number of this contender, 0 or 1
+
+    raceCloseStatus[contenderIdx] := dfs.SUCCESS
+    if raceHandle[contenderIdx] >= 0
+        raceCloseStatus[contenderIdx] := dfs.close(raceHandle[contenderIdx])
+
+PRI test_one_slot_race() | openedCount, fillIdx
+' Take every handle but one with directories, then run the race rounds on the one that is left.
+
+' Local Variables:
+' @local openedCount - the directories opened to take handles
+' @local fillIdx - number of the directory being opened or closed
+
+    ifnot phaseTimedOut
+        utils.startTestGroup(@"One handle left: two cogs open at the same moment")
+
+        utils.startTest(@"The race file is made and all but one handle of the table are taken by directories")
+        utils.setCheckCountPerTest(CHECKS_TWO)
+        utils.evaluateSubStatus(write_file(@raceFilePath, RACE_FILE_BYTES), @"race file", dfs.SUCCESS)
+        openedCount := 0
+        repeat RACE_FILL_HANDLES with fillIdx
+            raceDirHandle[fillIdx] := dfs.openDirectory(@pathRoot)
+            if raceDirHandle[fillIdx] >= 0
+                openedCount++
+        utils.evaluateSubValue(openedCount, @"directories opened", RACE_FILL_HANDLES)
+
+        if openedCount == RACE_FILL_HANDLES
+            run_race_rounds()
+
+        repeat RACE_FILL_HANDLES with fillIdx
+            if raceDirHandle[fillIdx] >= 0
+                dfs.closeDirectoryHandle(raceDirHandle[fillIdx])
+
+PRI run_race_rounds() | roundIdx, contenderIdx, ticksPerMicro, winnerCount, loserCount, consistentCount, closeOkCount, winnerIdx, overlapRounds, maxLateTicks, shortestCall, lateTicks, callTicks, bAcked
+' Run RACE_ROUNDS rounds. In each, both contenders are released together, each after a random delay of a few microseconds so that
+' either may be first; the round is checked, then the winner's handle is closed.
+
+' Local Variables:
+' @local roundIdx - number of the round
+' @local contenderIdx - number of the contender being set up or checked
+' @local ticksPerMicro - clocks in one microsecond
+' @local winnerCount - contenders that got a handle in the round
+' @local loserCount - contenders that got E_TOO_MANY_FILES in the round
+' @local consistentCount - contenders whose error() matches their own call's result
+' @local closeOkCount - contenders whose close() returned SUCCESS
+' @local winnerIdx - the contender that got the handle
+' @local overlapRounds - rounds in which each call began before the other returned
+' @local maxLateTicks - the most clocks a contender began after its own start time
+' @local shortestCall - the shortest call that got a handle, in clocks
+' @local lateTicks - clocks a contender began after its own start time
+' @local callTicks - clocks the winner's call took
+' @local bAcked - TRUE when every worker reported a phase in time
+
+    ticksPerMicro := clkfreq +/ MICROS_PER_SECOND
+    longfill(@raceWins, 0, RACE_CONTENDERS)
+    overlapRounds := 0
+    maxLateTicks := 0
+    shortestCall := POSX
+    winnerIdx := 0
+
+    utils.startTest(@"Every round: one cog gets the handle, one gets E_TOO_MANY_FILES, each cog's error() is its own, both closes succeed")
+    utils.setCheckCountPerTest(RACE_CHECKS)
+    repeat RACE_ROUNDS with roundIdx
+        repeat RACE_CONTENDERS with contenderIdx
+            raceOffset[contenderIdx] := (??jitterSeed +// (JITTER_US + 1)) * ticksPerMicro
+            raceHandle[contenderIdx] := RACE_UNSET
+            raceErrorCode[contenderIdx] := RACE_UNSET
+            raceCloseStatus[contenderIdx] := RACE_UNSET
+
+        release_phase(CMD_RACE)
+        bAcked := await_phase()
+        if bAcked
+            release_phase(CMD_RACE_CLOSE)
+            bAcked := await_phase()
+        ifnot bAcked
+            quit
+
+        winnerCount := 0
+        loserCount := 0
+        consistentCount := 0
+        closeOkCount := 0
+        repeat RACE_CONTENDERS with contenderIdx
+            if raceHandle[contenderIdx] >= 0
+                winnerCount++
+                winnerIdx := contenderIdx
+                if raceErrorCode[contenderIdx] == dfs.SUCCESS
+                    consistentCount++
+            elseif raceHandle[contenderIdx] == dfs.E_TOO_MANY_FILES
+                loserCount++
+                if raceErrorCode[contenderIdx] == dfs.E_TOO_MANY_FILES
+                    consistentCount++
+            if raceCloseStatus[contenderIdx] == dfs.SUCCESS
+                closeOkCount++
+            lateTicks := raceLate[contenderIdx]
+            if lateTicks > maxLateTicks
+                maxLateTicks := lateTicks
+        utils.evaluateSubValue(winnerCount, @"cogs that got a handle", 1)
+        utils.evaluateSubValue(loserCount, @"cogs that got E_TOO_MANY_FILES", 1)
+        utils.evaluateSubValue(consistentCount, @"cogs whose error() matches their own call", RACE_CONTENDERS)
+        utils.evaluateSubValue(closeOkCount, @"closes that succeeded", RACE_CONTENDERS)
+
+        ' The calls overlapped when each began before the other returned
+        if raceBegin[1] - raceEnd[0] < 0 AND raceBegin[0] - raceEnd[1] < 0
+            overlapRounds++
+        if winnerCount == 1
+            raceWins[winnerIdx]++
+            callTicks := raceEnd[winnerIdx] - raceBegin[winnerIdx]
+            if callTicks < shortestCall
+                shortestCall := callTicks
+
+    DEBUG("* race: ", udec_(RACE_ROUNDS), " rounds, cog 0 won ", udec_(raceWins[0]), ", cog 1 won ", udec_(raceWins[1]), ", calls overlapped in ", udec_(overlapRounds), ", latest start after its time ", udec_(maxLateTicks), " clocks, shortest winning call ", udec_(shortestCall), " clocks")
+
+    utils.startTest(@"The two calls overlapped in every round: each began before the other returned")
+    utils.evaluateSingleValue(overlapRounds, @"rounds with overlapping calls", RACE_ROUNDS)
+
+PRI test_table_not_leaked() | openedCount, extraHandle, fillIdx
+' Take every handle of the table with directories: all must open, and one more must be refused. A slot left taken by a race, a
+' refusal or a failed open would make one of them fail.
+
+' Local Variables:
+' @local openedCount - the directories opened
+' @local extraHandle - what the open one past the table returned
+' @local fillIdx - number of the directory being opened or closed
+
+    ifnot phaseTimedOut
+        utils.startTestGroup(@"The handle table holds no slot a refused or failed call left taken")
+        openedCount := 0
+        repeat dfs.MAX_OPEN_FILES with fillIdx
+            raceDirHandle[fillIdx] := dfs.openDirectory(@pathRoot)
+            if raceDirHandle[fillIdx] >= 0
+                openedCount++
+        extraHandle := dfs.openDirectory(@pathRoot)
+        utils.startTest(@"Every handle of the table can be taken, and one more is refused")
+        utils.setCheckCountPerTest(CHECKS_TWO)
+        utils.evaluateSubValue(openedCount, @"directories opened", dfs.MAX_OPEN_FILES)
+        utils.evaluateSubStatus(extraHandle, @"open past the table", dfs.E_TOO_MANY_FILES)
+        repeat dfs.MAX_OPEN_FILES with fillIdx
+            if raceDirHandle[fillIdx] >= 0
+                dfs.closeDirectoryHandle(raceDirHandle[fillIdx])
+
+CON { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
