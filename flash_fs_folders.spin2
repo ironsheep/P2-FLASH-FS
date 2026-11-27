@@ -62,6 +62,23 @@
 '' -- E_BAD_HANDLE has the value of TRUE, so a call whose result can be TRUE (eofHandle()) is
 ''    told apart from that error by error().
 ''
+'' Names and folders
+'' -----------------
+'' The flash holds files only, and a file's name is its path, so a folder exists while a file lies in it.
+'' -- there are no empty folders: newDirectory() stores nothing, and a folder is gone with its last file
+'' -- there is no folder rename and no folder delete: rename() and moveFile() move one file
+'' -- a file "a" and a folder "a/" can exist together: one name is a file, the other holds files
+'' -- openFileWrite() and createFileNew() replace the file of that name when it is closed
+'' -- a path that starts with "/" is from the root; any other is from the calling cog's folder, which
+''    changeDirectory() sets and getFlashCwd() returns. Each cog has its own, and it is kept across
+''    unmount() and format()
+'' -- "." and empty segments (a doubled or trailing "/") are dropped, and ".." removes one segment (at
+''    the root it does nothing), so every file has one stored name of 1 to 127 characters
+'' -- a path names a file only when its last segment is a name: a call that needs a file refuses "",
+''    "/", ".", ".." and "dirA/.." with E_BAD_FILENAME, as they name a folder
+'' -- the calls that take a path keep their name buffers on the calling cog's stack, 128 bytes each:
+''    moveFile() holds three, and copyFile() holds a 256-byte copy buffer besides
+''
 '' Version history:
 '' v2.1.1 - initial release of the folder layer over flash_fs 2.1.0
 '' -------------------------------------------------------------------------------------------------
@@ -124,7 +141,7 @@ CON ' ---- Error Codes ----
     E_NOT_MOUNTED           = fs.E_NOT_MOUNTED                          ' the flash is not mounted
     E_BAD_FILE_LENGTH       = fs.E_BAD_FILE_LENGTH                      ' a length that is zero or negative
     E_BAD_SEEK_ARG          = fs.E_BAD_SEEK_ARG                         ' a seek origin that is not valid
-    E_BAD_FILENAME          = fs.E_BAD_FILENAME                         ' a name that is null, empty or longer than 127 characters
+    E_BAD_FILENAME          = fs.E_BAD_FILENAME                         ' a path that is null, names a folder where a file is needed, or resolves to over 127 characters
     E_FLASH_TIMEOUT         = fs.E_FLASH_TIMEOUT                        ' the flash chip did not finish in time: the flash is unmounted
 
     ' Other names for the same errors
@@ -177,6 +194,23 @@ CON ' ---- Handle Table ----
     VERSION_MINOR_UNIT      = 1_00
     FS_CORE_VERSION         = FS_MAJOR * VERSION_MAJOR_UNIT + FS_MINOR * VERSION_MINOR_UNIT + FS_PATCH
 
+CON ' ---- Paths and Listing ----
+    ' Where a stored file name lies, as locate_child() finds it relative to a folder:
+    '  CHILD_NONE   - the file is not in the folder, or its name has an empty segment below the folder
+    '  CHILD_FILE   - the file is directly in the folder
+    '  CHILD_FOLDER - the file is in a folder below it: the first segment after the folder is that folder's name
+    #0, CHILD_NONE, CHILD_FILE, CHILD_FOLDER
+
+    PATH_SEPARATOR          = "/"                                       ' separates the segments of a path
+    PATH_CURRENT            = "."                                       ' a segment that names the folder it is in; two of them name its parent
+    CURRENT_SEGMENT_LEN     = 1                                         ' characters in "."
+    PARENT_SEGMENT_LEN      = 2                                         ' characters in ".."
+    MAX_NAME_CHARS          = FL_FILENAME_SIZE - 1                      ' characters of a stored name: its zero takes the last byte
+    NAME_LONGS              = FL_FILENAME_SIZE / 4                      ' longs of a local buffer that holds a stored name
+    DEDUP_AREA_SIZE         = 256                                       ' bytes of each directory handle that hold the folder names it has listed
+    COPY_CHUNK              = 256                                       ' bytes copyFile() moves at a time
+    COPY_LONGS              = COPY_CHUNK / 4                            ' longs of the copy buffer
+
 OBJ
     fs : "flash_fs" | MAX_FILES_OPEN = MAX_FLASH_BUFFERS, FIRST_BLOCK = FS_FIRST_BLOCK, LAST_BLOCK = FS_LAST_BLOCK, HANDLE_BASE = FS_HANDLE_BASE
 
@@ -194,6 +228,21 @@ DAT ' ---- Object State ----
     slotKind            BYTE    KIND_FREE[MAX_OPEN_FILES]               ' KIND_FREE, KIND_RESERVED, KIND_FILE or KIND_DIR
     slotAccess          BYTE    ACCESS_READ[MAX_OPEN_FILES]             ' ACCESS_READ, ACCESS_APPEND or ACCESS_MODIFY, for a KIND_FILE slot
     slotFsHandle        LONG    0[MAX_OPEN_FILES]                       ' the driver's handle of a KIND_FILE slot
+
+    ' The folder each cog's paths start from, one stored name per cog, indexed by cog. The stored form has no leading
+    ' or trailing "/": it is empty for the root. It is kept across unmount() and format()
+    cwdPath             BYTE    0[COG_SLOTS * FL_FILENAME_SIZE]
+
+    ' The entry each cog's readDirectoryHandle() last returned: its name, then its size and attribute
+    entryText           BYTE    0[COG_SLOTS * FL_FILENAME_SIZE]
+    entrySizeValue      LONG    0[COG_SLOTS]
+    entryAttrValue      BYTE    0[COG_SLOTS]
+
+    ' The listing state of each KIND_DIR slot, written only by the cog that reserved or claimed the slot
+    dirPrefixText       BYTE    0[MAX_OPEN_FILES * FL_FILENAME_SIZE]    ' the folder the handle lists, fixed when it was opened
+    dirCursor           LONG    0[MAX_OPEN_FILES]                       ' the driver's block ID cursor: one past the file last read
+    dirDedup            BYTE    0[MAX_OPEN_FILES * DEDUP_AREA_SIZE]     ' the folder names listed so far, each with its zero, until the area is full
+    dirOverflow         BYTE    0[MAX_OPEN_FILES]                       ' nonzero once a folder was listed that did not fit the dedup area
 
     ' versionStr(): the driver's version as "major.minor.patch", built from its LIB_VERSION
     versionText         BYTE    "0" + FS_MAJOR, ".", "0" + FS_MINOR, ".", "0" + FS_PATCH, 0
@@ -392,7 +441,7 @@ PUB open(p_filename, mode) : handle | status
 '' -- %"r+" or FILEMODE_READ_EXTENDED reads, seeks and modifies an existing file in place
 '' -- %"w+" or FILEMODE_WRITE_EXTENDED is "w" with reading, seeking and rewriting
 '' @returns handle - the handle of the open file, or E_NOT_MOUNTED when the flash is not mounted,
-'' .. E_BAD_FILENAME when the name is null, empty or longer than 127 characters,
+'' .. E_BAD_FILENAME when the name is null, names a folder, or resolves to over 127 characters,
 '' .. E_TOO_MANY_FILES when every handle of the object is in use,
 '' .. E_NO_HANDLE when MAX_FLASH_BUFFERS files are open already,
 '' .. E_FILE_MODE when the mode is not valid,
@@ -463,7 +512,7 @@ PUB createFileNew(p_path) : handle | status
     handle, status := open_slot(p_path, FILEMODE_WRITE, 0, FALSE)
     set_error(status)
 
-PUB create_file(p_filename, fill_value, byte_count) : status | pName
+PUB create_file(p_filename, fill_value, byte_count) : status | pathBuf[NAME_LONGS]
 '' Make a file of byte_count bytes, each fill_value; open it with %"r+" to rewrite its contents
 '' -- the flash must have room for the whole file; without it nothing of the file is written
 ''
@@ -471,7 +520,7 @@ PUB create_file(p_filename, fill_value, byte_count) : status | pName
 '' @param fill_value - the value of every byte of the new file
 '' @param byte_count - the length of the file in bytes (1 or more)
 '' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
-'' .. E_BAD_FILENAME when the name is null, empty or longer than 127 characters,
+'' .. E_BAD_FILENAME when the name is null, names a folder, or resolves to over 127 characters,
 '' .. E_BAD_FILE_LENGTH when byte_count is zero or negative,
 '' .. E_FILE_OPEN when the file is open,
 '' .. E_FILE_EXISTS when the file exists,
@@ -479,14 +528,14 @@ PUB create_file(p_filename, fill_value, byte_count) : status | pName
 '' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
 
 ' Local Variables:
-' @local pName - the stored name the path resolves to
+' @local pathBuf - the stored name the path resolves to
 
     ifnot fs.mounted()
         status := E_NOT_MOUNTED
     else
-        pName, status := resolve_path(p_filename)
+        status := resolve_path(p_filename, @pathBuf, TRUE)
         if status == SUCCESS
-            status := fs.create_file(pName, fill_value, byte_count)    ' the driver's status, as it returned it
+            status := fs.create_file(@pathBuf, fill_value, byte_count)  ' the driver's status, as it returned it
     set_error(status)
 
 PUB close(handle) : status
@@ -688,7 +737,7 @@ PUB tellHandle(handle) : position | status, fsHndl, access
         position := status
     set_error(status)
 
-PUB eofHandle(handle) : is_eof | status, fsHndl, access, position, fileSize
+PUB eofHandle(handle) : is_eof | status, fsHndl, access, position, sizeInBytes
 '' Tell whether the position in an open file is at its end, leaving the position where it is
 '' -- a "w" or "a" file is always at its end
 '' -- E_BAD_HANDLE has the value of TRUE: when the result is TRUE, error() tells the two apart
@@ -702,16 +751,16 @@ PUB eofHandle(handle) : is_eof | status, fsHndl, access, position, fileSize
 ' @local fsHndl - the driver's handle of the file
 ' @local access - how the file was opened
 ' @local position - the position in the file
-' @local fileSize - the size of the file
+' @local sizeInBytes - the size of the file
 
     fsHndl, access, status := lookup_file_slot(handle)
     if status == SUCCESS
         position, status := position_in_file(fsHndl, access)
     if status == SUCCESS
-        fileSize := fs.file_size_for_handle(fsHndl)
+        sizeInBytes := fs.file_size_for_handle(fsHndl)
         status := fs.error()                                            ' the driver's code for the size, unchanged
     if status == SUCCESS
-        is_eof := position >= fileSize
+        is_eof := position >= sizeInBytes
     else
         is_eof := status
     set_error(status)
@@ -885,6 +934,442 @@ PUB rd_str(handle, p_str, count) : bytes_read | status, fsHndl
     else
         bytes_read := 0
     set_error(status)
+
+CON ' ---- Name Methods ----
+
+PUB exists(p_filename) : bFound | status, pathBuf[NAME_LONGS]
+'' Tell whether a file exists
+'' -- a file that does not exist is an answer, not an error: the result is FALSE and error() is SUCCESS
+'' -- a folder is not a file: a name that only has files below it does not exist
+''
+'' @param p_filename - address of a zstring containing the filename, "/"-separated
+'' @returns bFound - TRUE when the file exists; FALSE when it does not, or when the call could not
+'' .. be made (error() then holds E_NOT_MOUNTED or E_BAD_FILENAME)
+
+' Local Variables:
+' @local status - SUCCESS when the answer was found, or the reason it was not
+' @local pathBuf - the stored name the path resolves to
+
+    bFound := FALSE
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_filename, @pathBuf, TRUE)
+        if status == SUCCESS
+            bFound := fs.exists(@pathBuf)
+            status := fs.error()                                        ' the driver's code for the call, unchanged
+    set_error(status)
+
+PUB file_size(p_filename) : size_in_bytes | status, pathBuf[NAME_LONGS]
+'' Return the size of a file in bytes, as it is on the flash
+'' -- bytes an open handle holds and has not yet written are not counted: fileSizeHandle() counts them
+''
+'' @param p_filename - address of a zstring containing the filename, "/"-separated
+'' @returns size_in_bytes - the size, or E_NOT_MOUNTED, E_BAD_FILENAME when the name is null, names a
+'' .. folder, or resolves to over 127 characters, or E_FILE_NOT_FOUND
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no size is returned
+' @local pathBuf - the stored name the path resolves to
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_filename, @pathBuf, TRUE)
+        if status == SUCCESS
+            size_in_bytes := fs.file_size(@pathBuf)
+            status := fs.error()                                        ' the driver's code for the call, unchanged
+    if status <> SUCCESS
+        size_in_bytes := status                                         ' a failed call returns its code in place of a size
+    set_error(status)
+
+PUB file_size_unused(p_filename) : size_unused | status, pathBuf[NAME_LONGS]
+'' Return the number of bytes not yet written in the last block a file uses
+''
+'' @param p_filename - address of a zstring containing the filename, "/"-separated
+'' @returns size_unused - the unwritten bytes, or a code as file_size() returns them
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no size is returned
+' @local pathBuf - the stored name the path resolves to
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_filename, @pathBuf, TRUE)
+        if status == SUCCESS
+            size_unused := fs.file_size_unused(@pathBuf)
+            status := fs.error()                                        ' the driver's code for the call, unchanged
+    if status <> SUCCESS
+        size_unused := status                                           ' a failed call returns its code in place of a size
+    set_error(status)
+
+PUB rename(p_old_name, p_new_name) : status | oldBuf[NAME_LONGS], newBuf[NAME_LONGS]
+'' Rename a file; a new name in another folder moves the file there
+'' -- a folder is not renamed: only the one file moves, and a folder is gone when its last file is
+'' -- the new name must not exist: a file of that name is not replaced
+'' -- a rename needs one free block; without it the file keeps its name and the flash is unchanged
+''
+'' @param p_old_name - address of a zstring containing the name of the file, "/"-separated
+'' @param p_new_name - address of a zstring containing the new name, "/"-separated
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when either name is null, names a folder, or resolves to over 127 characters,
+'' .. E_FILE_OPEN when either file is open,
+'' .. E_DRIVE_FULL when the flash has no free block,
+'' .. E_FILE_EXISTS when the new name is in use,
+'' .. E_FILE_NOT_FOUND when the old file does not exist,
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+' Local Variables:
+' @local oldBuf - the stored name of the file
+' @local newBuf - the stored name the file takes
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_old_name, @oldBuf, TRUE)
+        if status == SUCCESS
+            status := resolve_path(p_new_name, @newBuf, TRUE)
+        if status == SUCCESS
+            status := fs.rename(@oldBuf, @newBuf)                       ' the driver's status, as it returned it
+    set_error(status)
+
+PUB deleteFile(p_filename) : status | pathBuf[NAME_LONGS]
+'' Delete a file
+'' -- a folder cannot be deleted: it is gone when its last file is
+''
+'' @param p_filename - address of a zstring containing the filename, "/"-separated
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when the name is null, names a folder, or resolves to over 127 characters,
+'' .. E_FILE_OPEN when the file is open,
+'' .. E_FILE_NOT_FOUND when the file does not exist,
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+' Local Variables:
+' @local pathBuf - the stored name the path resolves to
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_filename, @pathBuf, TRUE)
+        if status == SUCCESS
+            status := fs.delete(@pathBuf)                               ' the driver's status, as it returned it
+    set_error(status)
+
+PUB moveFile(p_filename, p_dest_folder) : status | srcBuf[NAME_LONGS], builtBuf[NAME_LONGS + 1], dstBuf[NAME_LONGS], pBare, pFolder, srcLen, destLen, bareLen, idx
+'' Move a file to another folder, keeping its bare name: the folder is from the root, whatever the
+'' calling cog's folder is
+'' -- an empty p_dest_folder is the root
+'' -- a move to the folder the file is in is E_FILE_EXISTS: the name is in use
+''
+'' @param p_filename - address of a zstring containing the name of the file, "/"-separated
+'' @param p_dest_folder - address of a zstring containing the destination folder, "/"-separated
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when a name is null, p_filename names a folder, or the moved name would be over
+''    127 characters,
+'' .. otherwise a code as rename() returns them
+
+' Local Variables:
+' @local srcBuf - the stored name of the file
+' @local builtBuf - "/", the destination folder, "/" and the bare name: one long more than a stored name, for
+'    the leading "/" that makes it a name from the root
+' @local dstBuf - the stored name the file takes
+' @local pBare - the bare name: the last segment of the stored name
+' @local pFolder - the destination folder after any leading "/"
+' @local srcLen - the characters of the stored name
+' @local destLen - the characters of the destination folder after any leading "/"
+' @local bareLen - the characters of the bare name
+' @local idx - the character of the stored name being checked, then the place in builtBuf
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_filename, @srcBuf, TRUE)
+        if status == SUCCESS AND p_dest_folder == 0
+            status := E_BAD_FILENAME
+        if status == SUCCESS
+            srcLen := strsize(@srcBuf)                                  ' at least 1: the name is not the root
+            pBare := @srcBuf
+            repeat idx from 0 to srcLen - 1
+                if BYTE[@srcBuf][idx] == PATH_SEPARATOR
+                    pBare := @srcBuf + idx + 1
+            pFolder := p_dest_folder
+            repeat while BYTE[pFolder] == PATH_SEPARATOR                ' the folder is from the root with or without a leading "/"
+                pFolder++
+            destLen := strsize(pFolder)
+            bareLen := strsize(pBare)
+            idx := bareLen                                              ' the characters of the stored name the move makes
+            if destLen > 0
+                idx += destLen + 1                                      ' the folder and the "/" after it
+            if idx > MAX_NAME_CHARS
+                status := E_BAD_FILENAME                                ' the moved name would be over 127 characters
+            else
+                bytefill(@builtBuf, 0, (NAME_LONGS + 1) * 4)
+                idx := 0
+                BYTE[@builtBuf][idx] := PATH_SEPARATOR                  ' from the root: the CWD is not used for this name
+                idx++
+                if destLen > 0
+                    bytemove(@builtBuf + idx, pFolder, destLen)
+                    idx += destLen
+                    BYTE[@builtBuf][idx] := PATH_SEPARATOR
+                    idx++
+                bytemove(@builtBuf + idx, pBare, bareLen)
+                status := resolve_path(@builtBuf, @dstBuf, TRUE)        ' a doubled or leading "/" in the folder is dropped here
+                if status == SUCCESS
+                    status := fs.rename(@srcBuf, @dstBuf)               ' the driver's status, as it returned it
+    set_error(status)
+
+PUB copyFile(p_src, p_dst) : status | srcHandle, dstHandle, bytesRead, bytesWritten, readStatus, closeStatus, copyBuf[COPY_LONGS]
+'' Copy a file to another name on the flash, replacing any file of that name
+'' -- the destination is written as with openFileWrite(): it replaces the file of that name when it is
+''    closed
+'' -- a copy that fails part-way can leave the destination holding what was copied before the failure
+''
+'' @param p_src - address of a zstring containing the name of the file to copy, "/"-separated
+'' @param p_dst - address of a zstring containing the name of the copy, "/"-separated
+'' @returns status - SUCCESS, or the code of the call that failed, unchanged: a code as open() returns
+'' .. them for either name (E_TOO_MANY_FILES, E_NO_HANDLE and E_FILE_OPEN included), as readHandle()
+'' .. returns them, as writeHandle() returns them (E_DRIVE_FULL), or as close() returns them
+
+' Local Variables:
+' @local srcHandle - the handle of the file read
+' @local dstHandle - the handle of the file written
+' @local bytesRead - the bytes the latest read returned, or its code
+' @local bytesWritten - the bytes the latest write returned, or its code
+' @local readStatus - the code the latest read left in error()
+' @local closeStatus - the code a close returned
+' @local copyBuf - the bytes read and not yet written
+
+    srcHandle, status := open_slot(p_src, FILEMODE_READ, 0, FALSE)
+    if status == SUCCESS
+        dstHandle, status := open_slot(p_dst, FILEMODE_WRITE, 0, FALSE)
+        if status == SUCCESS
+            repeat
+                bytesRead := readHandle(srcHandle, @copyBuf, COPY_CHUNK)
+                readStatus := error()                                   ' a read that stops at the end of the file has its bytes and E_END_OF_FILE
+                if bytesRead < 0
+                    status := bytesRead
+                    quit
+                if bytesRead > 0
+                    bytesWritten := writeHandle(dstHandle, @copyBuf, bytesRead)
+                    if bytesWritten < 0
+                        status := bytesWritten
+                        quit
+                    if bytesWritten <> bytesRead
+                        status := error()                               ' a write the driver stopped: its code says why
+                        quit
+                if readStatus == E_END_OF_FILE
+                    quit
+                if readStatus <> SUCCESS
+                    status := readStatus
+                    quit
+            closeStatus := close_slot(dstHandle)                        ' the commit: the destination replaces the old file here
+            if status == SUCCESS
+                status := closeStatus
+        closeStatus := close_slot(srcHandle)
+        if status == SUCCESS
+            status := closeStatus
+    set_error(status)
+
+CON ' ---- Folder Methods ----
+
+PUB changeDirectory(p_folder) : status | newCwd[NAME_LONGS]
+'' Make a folder the calling cog's current folder, the start of its relative paths
+'' -- the folder need not exist: a folder exists when a file lies in it, so a program changes to a new
+''    folder before it creates the first file there
+'' -- ".." from the root stays at the root and is SUCCESS
+'' -- the current folder is left as it was when the call fails
+''
+'' @param p_folder - address of a zstring containing the folder, "/"-separated: from the root when it
+'' .. starts with "/", else from the current folder ("" and "." are the current folder)
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when the folder is null or resolves to over 127 characters
+
+' Local Variables:
+' @local newCwd - the stored form of the folder, copied over the current folder only when it is valid
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_folder, @newCwd, FALSE)
+        if status == SUCCESS
+            bytemove(cwd_pointer(), @newCwd, FL_FILENAME_SIZE)
+    set_error(status)
+
+PUB newDirectory(p_folder) : status | folderBuf[NAME_LONGS]
+'' Check that a folder can be named, and store nothing
+'' -- the flash holds files only: a folder exists when a file lies in it, and an empty folder cannot
+''    be made
+''
+'' @param p_folder - address of a zstring containing the folder, "/"-separated
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when the folder is null or resolves to over 127 characters
+
+' Local Variables:
+' @local folderBuf - the stored form of the folder
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_folder, @folderBuf, FALSE)
+    set_error(status)
+
+PUB getFlashCwd() : p_cwd
+'' Return the address of the calling cog's current folder, as a zstring
+'' -- the stored form: no leading or trailing "/", and "" for the root, for example "dir1/dir2"
+'' -- the string is the calling cog's own: changeDirectory() from that cog replaces it
+''
+'' @returns p_cwd - address of the zstring
+
+    p_cwd := cwd_pointer()
+    set_error(SUCCESS)
+
+PUB directory(p_block_id, p_filename, p_file_size) : status | scanName[NAME_LONGS], pCwd, cwdLen, childKind, segStart, segLen
+'' Get the next file directly in the calling cog's current folder, with its size
+'' -- files in folders below it are not returned, and neither are the folders: openDirectory() lists both
+'' -- call until the name returned is empty: that call reports SUCCESS and a size of 0
+'' -- p_filename receives the bare name, without the folder
+''
+'' @param p_block_id - address of a LONG holding the next block ID to check for a file (set it to 0
+'' .. before the first call; each call advances it)
+'' @param p_filename - address of a 128-byte buffer that receives the bare name, or "" when no file
+'' .. is left or the call fails
+'' @param p_file_size - address of a LONG that receives the size of the file in bytes (0 when no file
+'' .. is left or the call fails)
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted
+
+' Local Variables:
+' @local scanName - the stored name of the file the driver returned
+' @local pCwd - the calling cog's current folder
+' @local cwdLen - the characters of the current folder
+' @local childKind - CHILD_FILE when the file is directly in the folder
+' @local segStart - where the bare name starts in the stored name
+' @local segLen - the characters of the bare name
+
+    BYTE[p_filename][0] := 0
+    LONG[p_file_size] := 0
+    pCwd := cwd_pointer()
+    cwdLen := strsize(pCwd)
+    repeat
+        status := fs.directory(p_block_id, @scanName, p_file_size)      ' outside the object's lock: it waits on the driver's lock
+        if status <> SUCCESS
+            quit
+        if BYTE[@scanName][0] == 0
+            quit                                                        ' no more files: the name stays empty and the size 0
+        childKind, segStart, segLen := locate_child(@scanName, pCwd, cwdLen)
+        if childKind == CHILD_FILE
+            bytemove(p_filename, @scanName + segStart, segLen)
+            BYTE[p_filename][segLen] := 0
+            quit
+    if status <> SUCCESS
+        LONG[p_file_size] := 0                                          ' a file the scan skipped before the failure left its size there
+    set_error(status)
+
+PUB openDirectory(p_folder) : handle | status, slotIdx, folderBuf[NAME_LONGS]
+'' Open a folder to list its files and its subfolders, and return a handle
+'' -- "" and "." are the calling cog's current folder, and "/" is the root
+'' -- the folder is fixed when the handle is opened: a later changeDirectory() does not move it
+'' -- the handle is one of the MAX_OPEN_FILES the files share, and it takes no driver handle
+'' -- a folder is listed once, at its first file, however many files it holds
+''
+'' @param p_folder - address of a zstring containing the folder, "/"-separated
+'' @returns handle - the handle of the open directory, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when the folder is null or resolves to over 127 characters,
+'' .. E_TOO_MANY_FILES when every handle of the object is in use,
+'' .. E_NO_LOCK_AVAIL when the object's lock did not exist and no hub lock was free
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no handle is returned
+' @local slotIdx - the slot reserved for the directory, or the code when none was
+' @local folderBuf - the stored form of the folder
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := resolve_path(p_folder, @folderBuf, FALSE)
+        if status == SUCCESS
+            status := ensure_object_lock()
+        if status == SUCCESS
+            slotIdx := reserve_free_slot()
+            if slotIdx < 0
+                status := slotIdx                                       ' no slot was reserved: E_NOT_MOUNTED or E_TOO_MANY_FILES
+            else
+                start_dir_slot(slotIdx, @folderBuf)
+                finalize_dir_slot(slotIdx)
+    if status == SUCCESS
+        handle := slotIdx
+    else
+        handle := status                                                ' a failed open returns its code in place of a handle
+    set_error(status)
+
+PUB readDirectoryHandle(handle) : p_entry | status, bEntry
+'' Read the next entry of an open directory: a file in the folder, or a subfolder of it
+'' -- a file is listed with its size and the attribute DIR_ATTR_ARCHIVE; a subfolder is listed once,
+''    with size 0 and the attribute DIR_ATTR_DIRECTORY, however many files lie in it
+'' -- fileName(), fileSize() and attributes() then describe the entry, for the calling cog
+'' -- at the end of the folder the result is 0 and error() is SUCCESS
+'' -- a handle that cannot be read returns 0 with error() holding why
+''
+'' @param handle - the handle of an open directory
+'' @returns p_entry - the address of the entry's name, a zstring the same as fileName() returns; or 0
+'' .. at the end of the folder, or when the call fails: error() then holds E_NOT_MOUNTED, E_BAD_HANDLE,
+'' .. E_NOT_A_DIR_HANDLE (the handle is an open file), or the driver's code for the listing
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no entry is returned
+' @local bEntry - TRUE when an entry was found
+
+    p_entry := 0
+    _, status := claim_open_slot(handle, KIND_DIR)
+    if status == SUCCESS
+        status, bEntry := next_dir_entry(handle)                        ' the slot is claimed: no other cog can read or close it meanwhile
+        restore_dir_slot(handle)
+        if bEntry
+            p_entry := entry_pointer()
+    set_error(status)
+
+PUB closeDirectoryHandle(handle) | status
+'' Close an open directory and free its handle
+'' -- a handle that is not an open directory is not closed: error() holds E_BAD_HANDLE, or
+''    E_NOT_A_DIR_HANDLE for an open file, which close() closes
+''
+'' @param handle - the handle of an open directory
+
+' Local Variables:
+' @local status - SUCCESS, or the reason the handle was not closed
+
+    _, status := claim_open_slot(handle, KIND_DIR)
+    if status == SUCCESS
+        free_slot(handle)
+    set_error(status)
+
+PUB fileName() : p_name
+'' Return the name of the calling cog's current directory entry
+'' -- the entry is the one readDirectoryHandle() last returned to this cog: the full name relative to the
+''    folder that was listed, a file's name or a subfolder's
+'' -- the string is the calling cog's own: the next readDirectoryHandle() from that cog replaces it
+'' -- before the cog reads an entry the name is empty
+''
+'' @returns p_name - address of the zstring
+
+    p_name := entry_pointer()
+    set_error(SUCCESS)
+
+PUB fileSize() : size_in_bytes
+'' Return the size of the calling cog's current directory entry, in bytes (0 for a subfolder)
+''
+'' @returns size_in_bytes - the size
+
+    size_in_bytes := entrySizeValue[COGID()]
+    set_error(SUCCESS)
+
+PUB attributes() : attr_byte
+'' Return the attribute of the calling cog's current directory entry
+''
+'' @returns attr_byte - DIR_ATTR_ARCHIVE for a file, or DIR_ATTR_DIRECTORY for a subfolder
+
+    attr_byte := entryAttrValue[COGID()]
+    set_error(SUCCESS)
 
 CON ' ---- Error Methods ----
 
@@ -1111,7 +1596,7 @@ PRI free_slot(slotIdx)
 
 CON ' ---- File Operations ----
 
-PRI open_slot(p_filename, mode, max_file_length, bCircular) : handle, status | pName, slotIdx, fsHndl
+PRI open_slot(p_filename, mode, max_file_length, bCircular) : handle, status | pathBuf[NAME_LONGS], slotIdx, fsHndl
 ' Open a file in a slot: reserve the slot under the object's lock, open the file in the driver outside it, then
 ' make the slot the open file, or free it when the driver's open failed
 '
@@ -1123,14 +1608,14 @@ PRI open_slot(p_filename, mode, max_file_length, bCircular) : handle, status | p
 ' @returns status - SUCCESS, or the reason no handle is returned
 
 ' Local Variables:
-' @local pName - the stored name the path resolves to
+' @local pathBuf - the stored name the path resolves to
 ' @local slotIdx - the slot reserved for the file, or the code when none was
 ' @local fsHndl - the driver's handle of the file, or the driver's code when its open failed
 
     ifnot fs.mounted()
         status := E_NOT_MOUNTED
     else
-        pName, status := resolve_path(p_filename)
+        status := resolve_path(p_filename, @pathBuf, TRUE)
         if status == SUCCESS
             status := ensure_object_lock()
         if status == SUCCESS
@@ -1139,9 +1624,9 @@ PRI open_slot(p_filename, mode, max_file_length, bCircular) : handle, status | p
                 status := slotIdx                                       ' no slot was reserved: E_NOT_MOUNTED or E_TOO_MANY_FILES
             else
                 if bCircular                                            ' outside the object's lock: each open waits on the driver's lock
-                    fsHndl := fs.open_circular(pName, mode, max_file_length)
+                    fsHndl := fs.open_circular(@pathBuf, mode, max_file_length)
                 else
-                    fsHndl := fs.open(pName, mode)
+                    fsHndl := fs.open(@pathBuf, mode)
                 if fsHndl < 0
                     free_slot(slotIdx)                                  ' the reserved slot goes back to the pool
                     status := fsHndl                                    ' the driver's code, as the driver returned it
@@ -1229,17 +1714,337 @@ PRI position_in_file(fsHndl, access) : position, status
         position := fs.seek(fsHndl, 0, SK_CURRENT_POSN)
     status := fs.error()                                                ' the driver's code for the call, unchanged
 
-CON ' ---- Paths and Errors ----
+CON ' ---- Directory Handles ----
 
-PRI resolve_path(pPath) : pName, status
-' Resolve a path argument to the stored name of a file: the name is used as given, as a name from the root
+PRI start_dir_slot(slotIdx, pFolder)
+' Set up the listing state of a slot this cog reserved: the folder it lists, a cursor at the first block ID and an
+' empty dedup area
+' -- no other cog reads the slot's state while it is reserved
+'
+' @param slotIdx - the slot this cog reserved
+' @param pFolder - address of the stored form of the folder to list
+
+    bytemove(@dirPrefixText + slotIdx * FL_FILENAME_SIZE, pFolder, FL_FILENAME_SIZE)
+    dirCursor[slotIdx] := 0
+    bytefill(@dirDedup + slotIdx * DEDUP_AREA_SIZE, 0, DEDUP_AREA_SIZE)
+    dirOverflow[slotIdx] := FALSE
+
+PRI finalize_dir_slot(slotIdx)
+' Make a slot this cog reserved an open directory
+' -- a table change waits for every reserved slot, so the reservation is still this cog's
+'
+' @param slotIdx - the slot this cog reserved
+
+    repeat until LOCKTRY(objLock)
+    slotKind[slotIdx] := KIND_DIR
+    LOCKREL(objLock)
+
+PRI restore_dir_slot(slotIdx)
+' Make a directory slot this cog claimed an open directory again, once its listing step is done
+' -- a table change waits for every claimed slot, so the claim is still this cog's
+'
+' @param slotIdx - the slot this cog claimed
+
+    repeat until LOCKTRY(objLock)
+    slotKind[slotIdx] := KIND_DIR
+    LOCKREL(objLock)
+
+PRI next_dir_entry(handle) : status, bEntry | scanName[NAME_LONGS], scanSize, pPrefix, prefixLen, childKind, segStart, segLen, bIsNew
+' Find the next entry of a directory slot this cog claimed, and make it the cog's current entry
+' -- the driver's files are visited in block ID order from the slot's cursor
+' -- a file directly in the folder is an entry; the first file in each folder below it is one entry for that folder, and
+'    every later file in it is skipped
+'
+' @param handle - the slot of the directory
+' @returns status - SUCCESS (also at the end of the folder), or the driver's code for the listing
+' @returns bEntry - TRUE when an entry was found
+
+' Local Variables:
+' @local scanName - the stored name of the file the driver returned
+' @local scanSize - the size of that file
+' @local pPrefix - the folder the handle lists
+' @local prefixLen - the characters of that folder
+' @local childKind - where the file lies relative to the folder
+' @local segStart - where the name below the folder starts in the stored name
+' @local segLen - the characters of that name
+' @local bIsNew - TRUE when the folder of the file is not listed yet
+
+    pPrefix := @dirPrefixText + handle * FL_FILENAME_SIZE
+    prefixLen := strsize(pPrefix)
+    bEntry := FALSE
+    repeat
+        status := fs.directory(@dirCursor[handle], @scanName, @scanSize) ' outside the object's lock: it waits on the driver's lock
+        if status <> SUCCESS
+            quit
+        if BYTE[@scanName][0] == 0
+            quit                                                        ' no more files
+        childKind, segStart, segLen := locate_child(@scanName, pPrefix, prefixLen)
+        case childKind
+            CHILD_FILE:
+                fill_entry(@scanName + segStart, segLen, DIR_ATTR_ARCHIVE, scanSize)
+                bEntry := TRUE
+            CHILD_FOLDER:
+                bIsNew, status := dedup_is_new(handle, @scanName + segStart, segLen)
+                if bIsNew
+                    fill_entry(@scanName + segStart, segLen, DIR_ATTR_DIRECTORY, 0)
+                    bEntry := TRUE
+        if bEntry OR status <> SUCCESS
+            quit                                                        ' an entry, or the driver's code from the search
+
+PRI dedup_is_new(handle, pName, nameLen) : bIsNew, status | pScan, usedBytes, scanLen, bListed
+' Tell whether a folder has yet to be listed by a directory handle, and note it as listed
+' -- the folder names listed so far are in the handle's dedup area, each with its zero; a name found there is listed
+' -- when the area is full a folder is listed and not recorded, and the handle's overflow flag is set. From then on a
+'    name not in the area may still have been listed, so the files before the current one are searched for it: the
+'    folders are listed at their first file, in block ID order, so a file before this one in the folder means it was
+'    listed. A listing that never fills the area never searches
+'
+' @param handle - the slot of the directory
+' @param pName - address of the folder's name (not a zstring: nameLen gives its length)
+' @param nameLen - the characters of the folder's name, 1 or more
+' @returns bIsNew - TRUE when the folder is not listed yet (FALSE when the search failed)
+' @returns status - SUCCESS, or the driver's code when the search of the earlier files could not finish
+
+' Local Variables:
+' @local pScan - the name being compared in the dedup area
+' @local usedBytes - the bytes of the dedup area scanned so far
+' @local scanLen - the characters of that name
+' @local bListed - TRUE when an earlier file lies in the folder
+
+    status := SUCCESS
+    bIsNew := TRUE
+    usedBytes := 0
+    pScan := @dirDedup + handle * DEDUP_AREA_SIZE
+    repeat while usedBytes < DEDUP_AREA_SIZE
+        scanLen := strsize(pScan)
+        if scanLen == 0
+            quit                                                        ' the end of the names recorded
+        if scanLen == nameLen AND bytes_match(pScan, pName, nameLen)
+            bIsNew := FALSE
+            quit
+        usedBytes += scanLen + 1
+        pScan += scanLen + 1
+
+    if bIsNew
+        if dirOverflow[handle] <> FALSE
+            bListed, status := listed_earlier(handle, pName, nameLen)   ' a folder may have been listed and not recorded
+            bIsNew := status == SUCCESS AND NOT bListed
+        if bIsNew
+            if usedBytes + nameLen + 1 <= DEDUP_AREA_SIZE
+                bytemove(pScan, pName, nameLen)
+                BYTE[pScan][nameLen] := 0
+            else
+                dirOverflow[handle] := TRUE                             ' listed, and not recorded
+
+PRI listed_earlier(handle, pName, nameLen) : bListed, status | scanId, scanSize, scanName[NAME_LONGS], pPrefix, prefixLen, childKind, segStart, segLen
+' Tell whether a file before the handle's current one lies in a folder below the handle's folder
+' -- the search walks the driver's files from block ID 0 and stops at the current file, which the cursor is one past
+'
+' @param handle - the slot of the directory
+' @param pName - address of the folder's name (not a zstring: nameLen gives its length)
+' @param nameLen - the characters of the folder's name, 1 or more
+' @returns bListed - TRUE when such a file exists
+' @returns status - SUCCESS, or the driver's code when the search could not finish
+
+' Local Variables:
+' @local scanId - the search's own block ID cursor
+' @local scanSize - the size of the file the driver returned (unused)
+' @local scanName - the stored name of the file the driver returned
+' @local pPrefix - the folder the handle lists
+' @local prefixLen - the characters of that folder
+' @local childKind - where the file lies relative to the folder
+' @local segStart - where the name below the folder starts in the stored name
+' @local segLen - the characters of that name
+
+    pPrefix := @dirPrefixText + handle * FL_FILENAME_SIZE
+    prefixLen := strsize(pPrefix)
+    scanId := 0
+    bListed := FALSE
+    repeat
+        status := fs.directory(@scanId, @scanName, @scanSize)          ' outside the object's lock: it waits on the driver's lock
+        if status <> SUCCESS
+            quit                                                        ' the driver's code, as it returned it
+        if BYTE[@scanName][0] == 0 OR scanId >= dirCursor[handle]
+            quit                                                        ' no more files, or the current file is reached
+        childKind, segStart, segLen := locate_child(@scanName, pPrefix, prefixLen)
+        if childKind == CHILD_FOLDER AND segLen == nameLen
+            if bytes_match(@scanName + segStart, pName, nameLen)
+                bListed := TRUE
+                quit
+
+PRI fill_entry(pName, nameLen, attr, sizeInBytes) | pEntry
+' Make an entry the calling cog's current directory entry
+'
+' @param pName - address of the entry's name (not a zstring: nameLen gives its length)
+' @param nameLen - the characters of the name, 127 at most
+' @param attr - DIR_ATTR_ARCHIVE for a file, or DIR_ATTR_DIRECTORY for a folder
+' @param sizeInBytes - the size of a file, or 0 for a folder
+
+' Local Variables:
+' @local pEntry - the calling cog's entry name
+
+    pEntry := entry_pointer()
+    bytefill(pEntry, 0, FL_FILENAME_SIZE)
+    bytemove(pEntry, pName, nameLen)
+    entrySizeValue[COGID()] := sizeInBytes
+    entryAttrValue[COGID()] := attr
+
+PRI entry_pointer() : pEntry
+' Return the address of the name of the calling cog's current directory entry
+'
+' @returns pEntry - address of the zstring
+
+    pEntry := @entryText + COGID() * FL_FILENAME_SIZE
+
+PRI cwd_pointer() : pCwd
+' Return the address of the calling cog's current folder
+'
+' @returns pCwd - address of the zstring
+
+    pCwd := @cwdPath + COGID() * FL_FILENAME_SIZE
+
+CON ' ---- Paths ----
+
+PRI resolve_path(pPath, pDest, bNeedName) : status | outLen, idx, segStart, segLen, pCwd, bDropped, bParent, bNamed
+' Resolve a path to its stored form: no leading or trailing "/", no empty segment and no "." or ".." segment
+' -- a path that starts with "/" is from the root, any other from the calling cog's folder
+' -- an empty segment and "." add nothing; ".." removes the last segment, and at the root it does nothing
+' -- the stored form is at most MAX_NAME_CHARS characters, and the root is the empty string
+' -- a path names a file only when its last segment is a name: "", "/", ".", ".." and "dirA/.." name a
+'    folder, so a call that needs a file refuses them, wherever the calling cog's folder is
+' -- pDest is all zeros on every failure
 '
 ' @param pPath - address of the zstring the caller gave
-' @returns pName - address of the stored name
-' @returns status - SUCCESS
+' @param pDest - address of a buffer of FL_FILENAME_SIZE bytes that receives the stored form
+' @param bNeedName - TRUE when the path must name a file
+' @returns status - SUCCESS, or E_BAD_FILENAME when pPath is null, the stored form is over MAX_NAME_CHARS
+' .. characters, or bNeedName is TRUE and the path's last segment is not a name
 
-    pName := pPath
+' Local Variables:
+' @local outLen - the characters of the stored form built so far
+' @local idx - the next character of pPath
+' @local segStart - where the segment being added starts in pPath
+' @local segLen - the characters of that segment
+' @local pCwd - the calling cog's current folder
+' @local bDropped - TRUE for a segment that adds nothing: empty, or "."
+' @local bParent - TRUE for a ".." segment
+' @local bNamed - TRUE when the last segment that was not empty is a name, not "." or ".."
+
+    bytefill(pDest, 0, FL_FILENAME_SIZE)
+    outLen := 0
+    bNamed := FALSE
     status := SUCCESS
+    if pPath == 0
+        status := E_BAD_FILENAME
+    else
+        if BYTE[pPath] <> PATH_SEPARATOR
+            pCwd := cwd_pointer()                                       ' the current folder is already in its stored form
+            outLen := strsize(pCwd)
+            bytemove(pDest, pCwd, outLen)
+        idx := 0
+        repeat while BYTE[pPath][idx] <> 0 AND status == SUCCESS
+            repeat while BYTE[pPath][idx] == PATH_SEPARATOR             ' skip separators: an empty segment adds nothing
+                idx++
+            segStart := idx
+            repeat while BYTE[pPath][idx] <> 0 AND BYTE[pPath][idx] <> PATH_SEPARATOR
+                idx++
+            segLen := idx - segStart
+
+            bDropped := segLen == 0
+            bParent := FALSE
+            if segLen == CURRENT_SEGMENT_LEN
+                bDropped := BYTE[pPath][segStart] == PATH_CURRENT
+            if segLen == PARENT_SEGMENT_LEN
+                bParent := BYTE[pPath][segStart] == PATH_CURRENT AND BYTE[pPath][segStart + 1] == PATH_CURRENT
+
+            if segLen > 0
+                bNamed := NOT (bDropped OR bParent)                     ' "." and ".." leave the path naming a folder
+
+            if bParent
+                repeat while outLen > 0                                 ' remove the last segment
+                    outLen--
+                    if BYTE[pDest][outLen] == PATH_SEPARATOR
+                        quit
+                BYTE[pDest][outLen] := 0
+            elseifnot bDropped
+                if outLen > 0
+                    if outLen + 1 + segLen > MAX_NAME_CHARS
+                        status := E_BAD_FILENAME
+                elseif segLen > MAX_NAME_CHARS
+                    status := E_BAD_FILENAME
+                if status == SUCCESS
+                    if outLen > 0
+                        BYTE[pDest][outLen] := PATH_SEPARATOR
+                        outLen++
+                    bytemove(pDest + outLen, pPath + segStart, segLen)
+                    outLen += segLen
+                    BYTE[pDest][outLen] := 0
+
+        if status == SUCCESS
+            if bNeedName AND NOT bNamed
+                status := E_BAD_FILENAME                                ' a file needs a name: the path names a folder
+            else
+                bytefill(pDest + outLen, 0, FL_FILENAME_SIZE - outLen)  ' no bytes of a removed segment are left after the end
+        if status <> SUCCESS
+            bytefill(pDest, 0, FL_FILENAME_SIZE)
+
+PRI locate_child(pName, pFolder, folderLen) : childKind, segStart, segLen | nameLen, segEnd, bUnder
+' Tell where a stored file name lies relative to a folder
+' -- a file is under a folder when its name is the folder, a "/" and a non-empty rest; every name is under the root
+' -- the segment is the name after the folder up to the next "/", or to the end of the name
+'
+' @param pName - address of the stored name (a zstring)
+' @param pFolder - address of the folder's stored form
+' @param folderLen - the characters of the folder, 0 for the root
+' @returns childKind - CHILD_FILE when the segment ends the name, CHILD_FOLDER when a "/" follows it, or CHILD_NONE
+' .. when the file is not under the folder or the segment is empty
+' @returns segStart - where the segment starts in the name
+' @returns segLen - the characters of the segment
+
+' Local Variables:
+' @local nameLen - the characters of the name
+' @local segEnd - where the segment ends in the name
+' @local bUnder - TRUE when the file is under the folder
+
+    childKind := CHILD_NONE
+    segStart := 0
+    segLen := 0
+    nameLen := strsize(pName)
+    bUnder := nameLen > 0
+    if folderLen > 0
+        bUnder := nameLen > folderLen + 1
+        if bUnder
+            bUnder := BYTE[pName][folderLen] == PATH_SEPARATOR AND bytes_match(pName, pFolder, folderLen)
+        segStart := folderLen + 1
+    if bUnder
+        segEnd := segStart
+        repeat while BYTE[pName][segEnd] <> 0 AND BYTE[pName][segEnd] <> PATH_SEPARATOR
+            segEnd++
+        segLen := segEnd - segStart
+        if segLen > 0
+            if BYTE[pName][segEnd] == 0
+                childKind := CHILD_FILE
+            else
+                childKind := CHILD_FOLDER
+
+PRI bytes_match(pFirst, pSecond, count) : bMatch | idx
+' Tell whether two byte runs hold the same bytes
+'
+' @param pFirst - address of the first run
+' @param pSecond - address of the second run
+' @param count - the bytes to compare (0 matches)
+' @returns bMatch - TRUE when the first count bytes are equal
+
+' Local Variables:
+' @local idx - the byte being compared
+
+    bMatch := TRUE
+    repeat count with idx
+        if BYTE[pFirst][idx] <> BYTE[pSecond][idx]
+            bMatch := FALSE
+            quit
+
+CON ' ---- Errors ----
 
 PRI set_error(status)
 ' Leave a call's code in error() for the calling cog, unchanged
