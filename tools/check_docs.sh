@@ -9,9 +9,23 @@
 #      are not part of the public signature and are ignored
 #   2. the E_* codes in the driver's CON against the string_for_error cases (and that
 #      each message begins with its code name), against the E_* names flash_fs.txt uses
+#   The same two checks run for the folder object, flash_fs_folders.spin2, against FOLDERS.md:
+#   1. every PUB (TEST_ methods excluded) against the method-table rows under "## The methods",
+#      whose first cell is a backticked signature; a row with no PUB, or a PUB with no row, differs
+#   2. each E_* constant of the object is a pass-through (= fs.<same name>), an alias (= fs.<other
+#      name> of a driver constant, or another object constant) or an own code (= a number). A
+#      pass-through or alias must name a constant that exists; an own code must have a
+#      string_for_error case whose text begins with its name, and a case is for an own code only.
+#      FOLDERS.md's error table lists the pass-throughs and own codes, with the own codes' texts as
+#      string_for_error gives them; its "Other names" table lists the aliases, each with the name
+#      it equals. Every object name is in one table, and every name in a table is an object name
 #   3. version strings: LIB_VERSION (and its comment), the driver header's "Version...." line and the
-#      same line in flash_fs.txt, which is generated from it, README.md (lines naming a compiler excluded), CHANGELOG.md (absent is reported,
-#      not an error) and DOCs/*.md "flash_fs vX.Y.Z" lines, all against LIB_VERSION
+#      same line in flash_fs.txt, which is generated from it, and DOCs/*.md "flash_fs vX.Y.Z" lines,
+#      against LIB_VERSION (decimal digits: 210 is 2.1.0); OBJECT_VERSION (major * 10000 + minor *
+#      100 + patch: 20101 is 2.1.1) against the object's header "Version...." line. The release
+#      version is the higher of the two, compared part by part: CHANGELOG.md's newest version
+#      heading (absent is reported, not an error) must equal it, and every X.Y.Z in README.md
+#      (lines naming a compiler excluded) must equal one of the two
 #   4. the `PASS P/T` (or `FAIL P/T`) count each RegresssionTests/README.md table row gives,
 #      read with every `(<name>.log)` link after it in the row (a companion log, such as
 #      the same run sorted by cog, carries the row's count), against
@@ -58,6 +72,8 @@ TESTREADME="RegresssionTests/README.md"
 ZIP="cgsm_flash_file_demo.zip"
 DEMOCOPY="cgsm_flash_file_demo/flash_fs.spin2"
 CHANGELOG="CHANGELOG.md"
+OBJECT="flash_fs_folders.spin2"
+FOLDERSMD="FOLDERS.md"
 
 drifts=0
 skips=0
@@ -75,7 +91,7 @@ need_file() {
         missing=$((missing + 1))
     fi
 }
-for f in "$DRIVER" "$APITXT" "$README" "$TESTREADME" "$ZIP"; do need_file "$f"; done
+for f in "$DRIVER" "$APITXT" "$README" "$TESTREADME" "$ZIP" "$OBJECT" "$FOLDERSMD"; do need_file "$f"; done
 if [[ ! -d DOCs ]]; then
     echo "ERROR  required input missing: DOCs/" >&2; missing=$((missing + 1))
 fi
@@ -157,6 +173,27 @@ done
 [[ ${#DORDER[@]} -gt 0 ]] || drift "no PUB found in $DRIVER"
 [[ $drifts -eq $c1 ]] && ok "every driver PUB matches the interface list and its heading"
 
+echo "       $OBJECT vs the method tables of $FOLDERSMD"
+declare -A OSIG MSIG
+OORDER=(); MORDER=()
+load_sigs OSIG OORDER < <(grep -E '^PUB ' "$OBJECT" | grep -v -E '^PUB[[:space:]]+TEST_')
+load_sigs MSIG MORDER < <(awk '/^## The methods/ { inm = 1; next } inm && /^## / { exit }
+    inm && /^\| `[A-Za-z_][A-Za-z_0-9]*\(/ { s = $0; sub(/^\| `/, "", s); sub(/`.*/, "", s); print "PUB " s }' "$FOLDERSMD")
+echo "       ${#OORDER[@]} object PUBs, ${#MORDER[@]} method-table rows"
+c1o=$drifts
+for n in "${OORDER[@]}"; do
+    if [[ -z "${MSIG[$n]+x}" ]]; then
+        drift "PUB $n: in $OBJECT, no row in the $FOLDERSMD method tables"
+    elif [[ "$(sigkey "${OSIG[$n]}")" != "$(sigkey "${MSIG[$n]}")" ]]; then
+        drift "PUB $n: method row differs - object '${OSIG[$n]}' / md '${MSIG[$n]}'"
+    fi
+done
+for n in "${MORDER[@]}"; do
+    [[ -n "${OSIG[$n]+x}" ]] || drift "PUB $n: has a row in the $FOLDERSMD method tables, not in $OBJECT"
+done
+[[ ${#OORDER[@]} -gt 0 ]] || drift "no PUB found in $OBJECT"
+[[ $drifts -eq $c1o ]] && ok "every object PUB matches its row in $FOLDERSMD"
+
 # ---- check 2: error codes -------------------------------------------------------------
 
 echo ""
@@ -202,26 +239,145 @@ for n in "${CONORDER[@]}"; do
 done
 [[ $drifts -eq $c2 ]] && ok "CON, string_for_error and $APITXT agree"
 
+# The object's E_* constants. Each is a pass-through (= fs.<same name>), an alias (= fs.<other
+# name>, or another constant of the object) or an own code (= a number).
+echo "       $OBJECT vs its string_for_error and the $FOLDERSMD error tables"
+c2o=$drifts
+declare -A ORHS OKIND OTARGET OCASEMSG
+OBJORDER=(); OCASEORDER=()
+while read -r name rhs; do
+    ORHS[$name]="$rhs"; OBJORDER+=("$name")
+    OTARGET[$name]=""
+    if [[ "$rhs" =~ ^-?[0-9]+$ ]]; then
+        OKIND[$name]="own"
+    elif [[ "$rhs" =~ ^fs\.(E_[A-Z_0-9]+)$ ]]; then
+        OTARGET[$name]="${BASH_REMATCH[1]}"
+        if [[ "${BASH_REMATCH[1]}" == "$name" ]]; then OKIND[$name]="pass"; else OKIND[$name]="alias"; fi
+    elif [[ "$rhs" =~ ^E_[A-Z_0-9]+$ ]]; then
+        OKIND[$name]="alias"; OTARGET[$name]="$rhs"
+    else
+        OKIND[$name]="other"
+    fi
+done < <(sed -nE "s/^[[:space:]]+(E_[A-Z_0-9]+)[[:space:]]*=[[:space:]]*([^[:space:]']+).*/\1 \2/p" "$OBJECT")
+while IFS=$'\t' read -r label msg; do
+    OCASEMSG[$label]="$msg"; OCASEORDER+=("$label")
+done < <(awk '/^PUB string_for_error/ { inf = 1; next } inf && /^(PUB|PRI|CON)[[:space:]]/ { exit }
+    inf && match($0, /^[[:space:]]+E_[A-Z_0-9]+:/) {
+        line = $0
+        sub(/^[[:space:]]+/, "", line)
+        label = line; sub(/:.*/, "", label)
+        msg = ""
+        if (match(line, /@"[^"]*"/)) msg = substr(line, RSTART + 2, RLENGTH - 3)
+        print label "\t" msg
+    }' "$OBJECT")
+declare -A MDTBL MDTEXT
+MDORDER=()
+while IFS=$'\t' read -r tbl name text; do
+    if [[ -n "${MDTBL[$name]+x}" ]]; then
+        drift "$name: listed twice in the $FOLDERSMD error tables"
+        continue
+    fi
+    MDTBL[$name]="$tbl"; MDTEXT[$name]="$text"; MDORDER+=("$name")
+done < <(awk '/^## Errors/ { ine = 1; tbl = "error"; next } ine && /^## / { exit }
+    ine && /^### Other names/ { tbl = "other"; next }
+    ine && /^\| E_[A-Z_0-9]+ \|/ {
+        split($0, c, "|"); a = c[2]; b = c[3]
+        gsub(/^[ \t]+|[ \t]+$/, "", a); gsub(/^[ \t]+|[ \t]+$/, "", b)
+        print tbl "\t" a "\t" b
+    }' "$FOLDERSMD")
+echo "       ${#OBJORDER[@]} E_* codes in the object CON, ${#OCASEORDER[@]} in its string_for_error, ${#MDORDER[@]} in the $FOLDERSMD error tables"
+[[ ${#OBJORDER[@]} -gt 0 ]] || drift "no E_* code found in the CON of $OBJECT"
+for n in "${OBJORDER[@]}"; do
+    case "${OKIND[$n]}" in
+        other)
+            drift "$n: value '${ORHS[$n]}' in $OBJECT is not a number, fs.<name> or an object constant" ;;
+        own)
+            if [[ -z "${OCASEMSG[$n]+x}" ]]; then
+                drift "$n (${ORHS[$n]}): an own code in $OBJECT, no case in its string_for_error"
+            elif [[ "${OCASEMSG[$n]}" != "$n:"* ]]; then
+                drift "$n: $OBJECT string_for_error text does not begin with '$n:' - '${OCASEMSG[$n]}'"
+            fi ;;
+        *)
+            if [[ -n "${OTARGET[$n]}" && "${ORHS[$n]}" == fs.* ]]; then
+                [[ -n "${CONVAL[${OTARGET[$n]}]+x}" ]] || drift "$n: = fs.${OTARGET[$n]} in $OBJECT, no such constant in the driver CON"
+            elif [[ -n "${OTARGET[$n]}" ]]; then
+                [[ -n "${ORHS[${OTARGET[$n]}]+x}" ]] || drift "$n: = ${OTARGET[$n]} in $OBJECT, no such constant in the object"
+            fi ;;
+    esac
+    if [[ -z "${MDTBL[$n]+x}" ]]; then
+        drift "$n: in $OBJECT, in no $FOLDERSMD error table"
+    fi
+done
+for n in "${OCASEORDER[@]}"; do
+    if [[ -z "${ORHS[$n]+x}" ]]; then
+        drift "$n: $OBJECT string_for_error has a case, no such constant in the object"
+    elif [[ "${OKIND[$n]}" != "own" ]]; then
+        drift "$n: $OBJECT string_for_error has a case, but $n is not an own code (the driver's text applies)"
+    fi
+done
+for n in "${MDORDER[@]}"; do
+    if [[ -z "${ORHS[$n]+x}" ]]; then
+        drift "$n: in the $FOLDERSMD error tables, no such constant in $OBJECT"
+        continue
+    fi
+    kind="${OKIND[$n]}"
+    if [[ "${MDTBL[$n]}" == "error" ]]; then
+        if [[ "$kind" != "own" && "$kind" != "pass" ]]; then
+            drift "$n: in the $FOLDERSMD error table, but $OBJECT defines it as an alias of ${OTARGET[$n]:-another name}"
+        elif [[ "$kind" == "own" && -n "${OCASEMSG[$n]+x}" && "${OCASEMSG[$n]}" != "$n: ${MDTEXT[$n]}" ]]; then
+            drift "$n: $FOLDERSMD text '${MDTEXT[$n]}' differs from string_for_error '${OCASEMSG[$n]}'"
+        fi
+    else
+        if [[ "$kind" != "alias" ]]; then
+            drift "$n: in the $FOLDERSMD other-names table, but $OBJECT defines it as a $kind code"
+        elif [[ "${MDTEXT[$n]}" != "${OTARGET[$n]}" ]]; then
+            drift "$n: $FOLDERSMD says it is the same error as ${MDTEXT[$n]}, $OBJECT defines it as ${OTARGET[$n]}"
+        fi
+    fi
+done
+[[ $drifts -eq $c2o ]] && ok "$OBJECT E_* constants, its string_for_error and the $FOLDERSMD error tables agree"
+
 # ---- check 3: version strings ---------------------------------------------------------
 
 echo ""
 echo "== 3. version strings"
 c3=$drifts
 libv="$(sed -nE 's/^[[:space:]]*LIB_VERSION[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$PROD" | head -n 1)"
+objv="$(sed -nE 's/^[[:space:]]*OBJECT_VERSION[[:space:]]*=[[:space:]]*([0-9_]+).*/\1/p' "$OBJECT" | head -n 1)"
+objv="${objv//_/}"
+# higher_version A B - the higher of two X.Y.Z strings, compared major, then minor, then patch.
+higher_version() {
+    local IFS=.
+    local -a a=($1) b=($2)
+    local i
+    for i in 0 1 2; do
+        if ((a[i] > b[i])); then echo "$1"; return; fi
+        if ((a[i] < b[i])); then echo "$2"; return; fi
+    done
+    echo "$1"
+}
 if [[ -z "$libv" ]]; then
     drift "$DRIVER: no LIB_VERSION constant found"
+elif [[ -z "$objv" ]]; then
+    drift "$OBJECT: no OBJECT_VERSION constant found"
 else
     want="$((libv / 100)).$(((libv / 10) % 10)).$((libv % 10))"
-    echo "       LIB_VERSION $libv = $want"
-    # version_agrees FOUND MISSING-TEXT MISMATCH-PREFIX - one drift line when FOUND is empty
-    # or differs from LIB_VERSION's X.Y.Z.
-    version_agrees() {
+    objwant="$((10#$objv / 10000)).$(((10#$objv / 100) % 100)).$((10#$objv % 100))"
+    relv="$(higher_version "$want" "$objwant")"
+    echo "       LIB_VERSION $libv = $want, OBJECT_VERSION $objv = $objwant, release version $relv"
+    # version_is FOUND MISSING-TEXT MISMATCH-PREFIX EXPECTED LABEL - one drift line when FOUND is
+    # empty or differs from EXPECTED; LABEL names what EXPECTED comes from.
+    version_is() {
         if [[ -z "$1" ]]; then
             drift "$2"
-        elif [[ "$1" != "$want" ]]; then
-            drift "$3 $1, LIB_VERSION is $want"
+        elif [[ "$1" != "$4" ]]; then
+            drift "$3 $1, $5 is $4"
         fi
     }
+    # version_agrees FOUND MISSING-TEXT MISMATCH-PREFIX - against LIB_VERSION's X.Y.Z.
+    version_agrees() { version_is "$1" "$2" "$3" "$want" "LIB_VERSION"; }
+    version_is "$(grep -E "^''[[:space:]]+Version\.+" "$OBJECT" | head -n 1 | sed -nE 's/.*Version\.+[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')" \
+        "$OBJECT: the header has no 'Version.... X.Y.Z' line" "$OBJECT: header Version line says" "$objwant" "OBJECT_VERSION"
     version_agrees "$(grep -E '^[[:space:]]*LIB_VERSION[[:space:]]*=' "$PROD" | head -n 1 | sed -nE "s/.*'[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p")" \
         "$DRIVER: the LIB_VERSION line carries no X.Y.Z comment" "$DRIVER: LIB_VERSION comment says"
     version_agrees "$(grep -E "^''[[:space:]]+Version\.+" "$PROD" | head -n 1 | sed -nE 's/.*Version\.+[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')" \
@@ -234,12 +390,12 @@ else
         info "$README: no full X.Y.Z version string"
     else
         for v in "${rv[@]}"; do
-            [[ "${v#v}" == "$want" ]] || drift "$README: version string $v, LIB_VERSION is $want"
+            [[ "${v#v}" == "$want" || "${v#v}" == "$objwant" ]] || drift "$README: version string $v, LIB_VERSION is $want and OBJECT_VERSION is $objwant"
         done
     fi
     if [[ -f "$CHANGELOG" ]]; then
-        version_agrees "$(grep -E '^#+ ' "$CHANGELOG" | grep -o -E '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" \
-            "$CHANGELOG: no X.Y.Z version heading" "$CHANGELOG: newest version heading is"
+        version_is "$(grep -E '^#+ ' "$CHANGELOG" | grep -o -E '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)" \
+            "$CHANGELOG: no X.Y.Z version heading" "$CHANGELOG: newest version heading is" "$relv" "the release version"
     else
         info "$CHANGELOG: absent"
     fi

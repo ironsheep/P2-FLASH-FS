@@ -4,7 +4,10 @@
 # Shell tools only (bash, awk, sed, grep, unzip, cmp).
 #
 # Checks, each a refusal when it fails:
-#   1. the tag is vX.Y.Z and matches LIB_VERSION in flash_fs.spin2
+#   1. the tag is vX.Y.Z and is the release version: the higher of LIB_VERSION in
+#      flash_fs.spin2 (decimal digits: 210 is 2.1.0) and OBJECT_VERSION in
+#      flash_fs_folders.spin2 (major * 10000 + minor * 100 + patch: 20101 is 2.1.1), compared
+#      part by part; its major.minor must also be LIB_VERSION's
 #   2. the newest CHANGELOG.md heading is "## <tag> (YYYY-MM-DD)" with a real date,
 #      not the YYYY-MM-DD placeholder
 #   3. the flash_fs.spin2 inside cgsm_flash_file_demo.zip is byte-identical to the root driver
@@ -23,6 +26,7 @@ set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DRIVER="$ROOT/flash_fs.spin2"
+OBJECT="$ROOT/flash_fs_folders.spin2"
 CHANGELOG="$ROOT/CHANGELOG.md"
 ZIP="$ROOT/cgsm_flash_file_demo.zip"
 OUT="$ROOT/dist"
@@ -40,15 +44,34 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$TAG" ]] || usage
 
-# ---- check 1: the tag against LIB_VERSION ----------------------------------------------
+# ---- check 1: the tag against LIB_VERSION and OBJECT_VERSION ---------------------------
+
+# higher_version A B - the higher of two X.Y.Z strings, compared major, then minor, then patch.
+higher_version() {
+    local IFS=.
+    local -a a=($1) b=($2)
+    local i
+    for i in 0 1 2; do
+        if ((a[i] > b[i])); then echo "$1"; return; fi
+        if ((a[i] < b[i])); then echo "$2"; return; fi
+    done
+    echo "$1"
+}
 
 [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || refuse "tag $TAG is not vX.Y.Z"
 tagv="${TAG#v}"
+tagmm="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
 libv="$(sed -nE 's/^[[:space:]]*LIB_VERSION[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$DRIVER" | head -n 1)"
 [[ -n "$libv" ]] || refuse "no LIB_VERSION constant in flash_fs.spin2"
+objv="$(sed -nE 's/^[[:space:]]*OBJECT_VERSION[[:space:]]*=[[:space:]]*([0-9_]+).*/\1/p' "$OBJECT" | head -n 1)"
+objv="${objv//_/}"
+[[ -n "$objv" ]] || refuse "no OBJECT_VERSION constant in flash_fs_folders.spin2"
 drvv="$((libv / 100)).$(((libv / 10) % 10)).$((libv % 10))"
-[[ "$tagv" == "$drvv" ]] || refuse "tag $TAG, but LIB_VERSION $libv is $drvv"
-echo "ok     tag $TAG matches LIB_VERSION $libv"
+objn="$((10#$objv / 10000)).$(((10#$objv / 100) % 100)).$((10#$objv % 100))"
+relv="$(higher_version "$drvv" "$objn")"
+[[ "$tagv" == "$relv" ]] || refuse "tag $TAG, but the release version is $relv (LIB_VERSION $libv is $drvv, OBJECT_VERSION $objv is $objn)"
+[[ "$tagmm" == "${drvv%.*}" ]] || refuse "tag $TAG has major.minor $tagmm, but LIB_VERSION $libv is $drvv"
+echo "ok     tag $TAG is the release version (LIB_VERSION $libv is $drvv, OBJECT_VERSION $objv is $objn)"
 
 # ---- check 2: the newest CHANGELOG heading ----------------------------------------------
 
