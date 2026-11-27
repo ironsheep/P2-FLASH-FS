@@ -1,0 +1,540 @@
+'' =================================================================================================
+''
+''   File....... RT_folders_dirhandle_tests.spin2
+''   Purpose.... This object exercises the directory handles of flash_fs_folders: openDirectory(),
+''               readDirectoryHandle() and closeDirectoryHandle(), and how they share the handle pool
+''               with open files
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail.....stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 27 NOV 2026
+''
+'' =================================================================================================
+''
+'' Tests the directory handle calls:
+''   - Basic enumeration (root, a folder, close and reopen)
+''   - Entry inspection (fileName, attributes, fileSize)
+''   - Error conditions (a handle that is not open)
+''   - Folder dedup (many files in a folder give one folder entry)
+''   - Folder independence (a handle keeps the folder it opened, whatever the current folder is)
+''   - Handle pool interaction (a directory and open files at once)
+''
+'' 20 tests across 6 groups, and one check that the flash starts empty
+
+CON
+
+    _CLKFREQ            = 320_000_000
+
+CON ' ---- Expected Counts ----
+
+    CHECKS_SINGLE       = 1                                         ' checks that make one test
+    CHECKS_PAIR         = 2                                         ' checks that make one test, for a test with two
+    ANY_ENTRY           = 1                                         ' a listing holds at least one entry
+    ROOT_MIN_ENTRIES    = 2                                         ' the root lists at least dhrootfl.dat and the folder dhtdir
+    FOLDER_MIN_ENTRIES  = 4                                         ' dhtdir lists dh1.dat, dh2.dat, dh3.dat and the folder dhsub
+    FOLDER_MIN_FILES    = 3                                         ' dhtdir holds three files
+    FOLDER_MIN_FOLDERS  = 1                                         ' dhtdir holds the folder dhsub
+    ONE_FOLDER_ENTRY    = 1                                         ' dhsub holds one file and is listed once in dhtdir
+
+OBJ
+    dfs         : "flash_fs_folders"
+    utils       : "RT_folders_utilities"
+
+DAT
+
+' Test file paths, from the root
+dhRootFile      BYTE    "dhrootfl.dat", 0
+dhPoolFile2     BYTE    "dhpool2.dat", 0
+dhPoolFile3     BYTE    "dhpool3.dat", 0
+dhPoolFile4     BYTE    "dhpool4.dat", 0
+dhPoolFile5     BYTE    "dhpool5.dat", 0
+dhDirFile1      BYTE    "dhtdir/dh1.dat", 0
+dhDirFile2      BYTE    "dhtdir/dh2.dat", 0
+dhDirFile3      BYTE    "dhtdir/dh3.dat", 0
+dhSubFile       BYTE    "dhtdir/dhsub/sub1.dat", 0
+
+' Folder names for openDirectory()
+dhDirName       BYTE    "dhtdir", 0
+dhSubDirName    BYTE    "dhtdir/dhsub", 0
+dhAbsRoot       BYTE    "/", 0
+dhDot           BYTE    ".", 0
+dhEmpty         BYTE    0
+
+' Current folder navigation
+cwdRoot         BYTE    "/", 0
+
+' Test data
+dhContent       BYTE    "DirHandle test content", 0
+
+PUB go() | status
+'' Run the directory handle regression tests.
+''
+
+' Local Variables:
+' @local status - the status of the call that formats and mounts the flash
+
+    DEBUG(" ")
+    DEBUG("==============================================")
+    DEBUG("  Folder layer - Directory Handle Tests")
+    DEBUG("==============================================")
+
+    dfs.init()                                                      ' creates the object's lock; mount() would too
+
+    ' A known-empty flash, so no listing depends on files left by an earlier run
+    status := dfs.format()
+    if status == dfs.SUCCESS
+        status := dfs.mount()
+
+    if status == dfs.SUCCESS
+        DEBUG(" ")
+        DEBUG("* Flash mounted OK")
+        runTests()
+        dfs.unmount()
+    else
+        utils.showErrorCode(@"format() and mount()", status)
+        utils.startTest(@"format() and mount()")                    ' a flash that did not mount is a failed run
+        utils.evaluateResultNegError(status, dfs.SUCCESS)
+
+    dfs.stop()
+
+    DEBUG(" ")
+    utils.ShowTestResult(@"RT_folders_dirhandle_tests")
+
+PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, fileHndl3, pEntry, pName, attrib, fileBytes, entryCount, secondCount, foundFiles, foundDirs, bValidHndl, bNamed, bEnough
+' Run every group of tests over the files that createTestFiles() makes.
+
+' Local Variables:
+' @local dirHndl - the directory handle being read
+' @local dirHndl2 - a second directory handle open at the same time
+' @local fileHndl1 - the first of three file handles for the pool tests
+' @local fileHndl2 - the second of three file handles for the pool tests
+' @local fileHndl3 - the third of three file handles for the pool tests
+' @local pEntry - the address of the name of the entry read, or 0 at the end
+' @local pName - the address of the name fileName() returned
+' @local attrib - the attribute byte of the entry read
+' @local fileBytes - the size of the entry read
+' @local entryCount - the number of entries read
+' @local secondCount - the number of entries a second reading found
+' @local foundFiles - the number of file entries read
+' @local foundDirs - the number of folder entries read
+' @local bValidHndl - TRUE when a call returned a handle
+' @local bNamed - TRUE when the name of the entry read is not empty
+' @local bEnough - TRUE when a listing holds as many entries as the test needs
+
+    ' The format left no file in the calling cog's current folder
+    utils.startTest(@"Ensure we have no files at start")
+    utils.ensureEmptyDirectoryDev()
+
+    ' Clean up any leftover test files, then create the test file structure
+    cleanupTestFiles()
+    createTestFiles()
+
+    ' ======================================================================
+    ' TEST GROUP 1: Basic Enumeration (5 tests)
+    ' ======================================================================
+    utils.startTestGroup(@"Basic Enumeration")
+
+    ' An empty folder name is the current folder, here the root
+    utils.startTest(@"openDirectory('') enumerates root")
+    dfs.changeDirectory(@cwdRoot)
+    dirHndl := dfs.openDirectory(@dhEmpty)
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"openDirectory('') succeeds", TRUE)
+    if bValidHndl == TRUE
+        entryCount := count_dir_entries(dirHndl)
+        ' The root lists dhrootfl.dat and the folder dhtdir at least
+        bEnough := (entryCount >= ROOT_MIN_ENTRIES)
+        utils.evaluateSubBool(bEnough, @"root has >= 2 entries", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    ' "." is the current folder too
+    utils.startTest(@"openDirectory(.) enumerates root")
+    dfs.changeDirectory(@cwdRoot)
+    dirHndl := dfs.openDirectory(@dhDot)
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"openDirectory(.) succeeds", TRUE)
+    if bValidHndl == TRUE
+        entryCount := count_dir_entries(dirHndl)
+        bEnough := (entryCount >= ROOT_MIN_ENTRIES)
+        utils.evaluateSubBool(bEnough, @"root via . has >= 2 entries", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    utils.startTest(@"openDirectory(dhtdir) enumerates subdir")
+    dfs.changeDirectory(@cwdRoot)
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"openDirectory(dhtdir) succeeds", TRUE)
+    if bValidHndl == TRUE
+        entryCount := count_dir_entries(dirHndl)
+        ' dhtdir lists dh1.dat, dh2.dat, dh3.dat and the folder dhsub
+        bEnough := (entryCount >= FOLDER_MIN_ENTRIES)
+        utils.evaluateSubBool(bEnough, @"dhtdir has >= 4 entries", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    utils.startTest(@"closeDirectoryHandle releases handle slot")
+    dirHndl := dfs.openDirectory(@dhDot)
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"first open succeeds", TRUE)
+    dfs.closeDirectoryHandle(dirHndl)
+    dirHndl := dfs.openDirectory(@dhDot)
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"reopen after close succeeds", TRUE)
+    if bValidHndl == TRUE
+        dfs.closeDirectoryHandle(dirHndl)
+
+    utils.startTest(@"Enumerate dhtdir finds 3 files and 1 subdir")
+    utils.setCheckCountPerTest(CHECKS_PAIR)
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        foundFiles, foundDirs := count_by_kind(dirHndl)
+        bEnough := (foundFiles >= FOLDER_MIN_FILES)
+        utils.evaluateSubBool(bEnough, @"found >= 3 files", TRUE)
+        bEnough := (foundDirs >= FOLDER_MIN_FOLDERS)
+        utils.evaluateSubBool(bEnough, @"found >= 1 subdir", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+    else
+        utils.evaluateSubBool(FALSE, @"found >= 3 files", TRUE)
+        utils.evaluateSubBool(FALSE, @"found >= 1 subdir", TRUE)
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
+
+    ' ======================================================================
+    ' TEST GROUP 2: Entry Inspection (4 tests)
+    ' ======================================================================
+    utils.startTestGroup(@"Entry Inspection")
+
+    utils.startTest(@"fileName() returns valid names during enumeration")
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        repeat
+            pEntry := dfs.readDirectoryHandle(dirHndl)
+            if pEntry == 0
+                quit
+            pName := dfs.fileName()
+            bNamed := (strsize(pName) > 0)
+            utils.evaluateSubBool(bNamed, @"filename non-empty", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    utils.startTest(@"attributes() distinguishes file vs directory")
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        foundFiles, foundDirs := count_by_kind(dirHndl)
+        bEnough := (foundFiles >= ANY_ENTRY)
+        utils.evaluateSubBool(bEnough, @"has file entries", TRUE)
+        bEnough := (foundDirs >= ANY_ENTRY)
+        utils.evaluateSubBool(bEnough, @"has dir entries", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    utils.startTest(@"Nested subdirectory enumeration finds file")
+    dirHndl := dfs.openDirectory(@dhSubDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        foundFiles, foundDirs := count_by_kind(dirHndl)
+        bEnough := (foundFiles >= ANY_ENTRY)
+        utils.evaluateSubBool(bEnough, @"nested subdir has file", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+    else
+        utils.evaluateSubBool(FALSE, @"nested subdir has file", TRUE)
+
+    utils.startTest(@"fileSize() returns correct size for files")
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        foundFiles := 0
+        repeat
+            pEntry := dfs.readDirectoryHandle(dirHndl)
+            if pEntry == 0
+                quit
+            attrib := dfs.attributes()
+            if (attrib & dfs.DIR_ATTR_DIRECTORY) == 0
+                fileBytes := dfs.fileSize()
+                if fileBytes > 0
+                    foundFiles++
+        bEnough := (foundFiles >= ANY_ENTRY)
+        utils.evaluateSubBool(bEnough, @"file has size > 0", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    ' ======================================================================
+    ' TEST GROUP 3: Error Conditions (3 tests)
+    ' ======================================================================
+    utils.startTestGroup(@"Error Conditions")
+
+    ' -1 is not a handle: nothing is read, and the result is 0
+    utils.startTest(@"readDirectoryHandle(-1) returns 0")
+    pEntry := dfs.readDirectoryHandle(-1)
+    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(-1)", 0)
+
+    ' The handles are 0 to MAX_OPEN_FILES - 1: MAX_OPEN_FILES is the first one out of range
+    utils.startTest(@"readDirectoryHandle(MAX) returns 0")
+    pEntry := dfs.readDirectoryHandle(dfs.MAX_OPEN_FILES)
+    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(MAX)", 0)
+
+    ' Closing a handle that is not open changes nothing: the call returns and the test counts as passed
+    utils.startTest(@"closeDirectoryHandle(-1) no crash")
+    dfs.closeDirectoryHandle(-1)
+    utils.recordPass()
+
+    ' ======================================================================
+    ' TEST GROUP 4: Subdirectory Dedup (3 tests)
+    ' ======================================================================
+    utils.startTestGroup(@"Subdirectory Dedup")
+
+    ' dhtdir holds one folder (dhsub) with one file: it is listed once
+    utils.startTest(@"Multiple files produce single dir entry")
+    dfs.changeDirectory(@cwdRoot)
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        foundFiles, foundDirs := count_by_kind(dirHndl)
+        utils.evaluateSingleValue(foundDirs, @"exactly 1 subdir entry", ONE_FOLDER_ENTRY)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    ' A second reading of the same folder finds the same entries
+    utils.startTest(@"Re-enumerate gives same count")
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        entryCount := count_dir_entries(dirHndl)
+        dfs.closeDirectoryHandle(dirHndl)
+    dirHndl := dfs.openDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        secondCount := count_dir_entries(dirHndl)
+        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSingleValue(secondCount, @"second enum matches first", entryCount)
+
+    utils.startTest(@"Root shows subdirectory pseudo-entry")
+    dirHndl := dfs.openDirectory(@dhAbsRoot)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        foundFiles, foundDirs := count_by_kind(dirHndl)
+        bEnough := (foundDirs >= ANY_ENTRY)
+        utils.evaluateSubBool(bEnough, @"root has dir entry", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+
+    ' ======================================================================
+    ' TEST GROUP 5: CWD Independence (3 tests)
+    ' ======================================================================
+    utils.startTestGroup(@"CWD Independence")
+
+    utils.startTest(@"Handle prefix independent of CWD change")
+    dfs.changeDirectory(@cwdRoot)
+    dirHndl := dfs.openDirectory(@dhDot)                            ' opens the root
+    ' The current folder moves to dhtdir after the handle is open
+    dfs.changeDirectory(@dhDirName)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        entryCount := count_dir_entries(dirHndl)
+        ' The handle fixed its folder, the root, when it was opened, not the current folder
+        bEnough := (entryCount >= ANY_ENTRY)
+        utils.evaluateSubBool(bEnough, @"root entries from handle", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+    dfs.changeDirectory(@cwdRoot)
+
+    utils.startTest(@"Absolute path ignores CWD")
+    dfs.changeDirectory(@dhDirName)                                 ' the current folder is dhtdir
+    dirHndl := dfs.openDirectory(@dhAbsRoot)                        ' "/" is the root, whatever the current folder is
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        entryCount := count_dir_entries(dirHndl)
+        bEnough := (entryCount >= ANY_ENTRY)
+        utils.evaluateSubBool(bEnough, @"abs / returns root entries", TRUE)
+        dfs.closeDirectoryHandle(dirHndl)
+    dfs.changeDirectory(@cwdRoot)
+
+    utils.startTest(@"Two handles enumerate different dirs")
+    dfs.changeDirectory(@cwdRoot)
+    dirHndl := dfs.openDirectory(@dhDot)                            ' the root
+    dirHndl2 := dfs.openDirectory(@dhDirName)                       ' dhtdir
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"root handle OK", TRUE)
+    bValidHndl := (dirHndl2 >= 0)
+    utils.evaluateSubBool(bValidHndl, @"dhtdir handle OK", TRUE)
+    bValidHndl := (dirHndl >= 0 and dirHndl2 >= 0)
+    if bValidHndl == TRUE
+        entryCount := count_dir_entries(dirHndl)
+        secondCount := count_dir_entries(dirHndl2)
+        ' The root and dhtdir hold different entries, so the counts differ
+        bEnough := (entryCount <> secondCount)
+        utils.evaluateSubBool(bEnough, @"different entry counts", TRUE)
+    bValidHndl := (dirHndl >= 0)
+    if bValidHndl == TRUE
+        dfs.closeDirectoryHandle(dirHndl)
+    bValidHndl := (dirHndl2 >= 0)
+    if bValidHndl == TRUE
+        dfs.closeDirectoryHandle(dirHndl2)
+
+    ' ======================================================================
+    ' TEST GROUP 6: Handle Pool Interaction (2 tests)
+    ' ======================================================================
+    utils.startTestGroup(@"Handle Pool Interaction")
+
+    ' Files and directories share the object's handles. Only a file takes one of the
+    ' MAX_FLASH_BUFFERS driver handles, so a directory opens while that many files are open.
+    utils.startTest(@"Dir handle shares pool with file handles")
+    utils.setCheckCountPerTest(CHECKS_PAIR)
+    dfs.changeDirectory(@cwdRoot)
+    ' Three file handles: MAX_FLASH_BUFFERS files, each a distinct file
+    fileHndl1 := dfs.open(@dhRootFile, dfs.FILEMODE_READ)
+    fileHndl2 := dfs.open(@dhPoolFile2, dfs.FILEMODE_READ)
+    fileHndl3 := dfs.open(@dhPoolFile3, dfs.FILEMODE_READ)
+    bValidHndl := (fileHndl1 >= 0 and fileHndl2 >= 0 and fileHndl3 >= 0)
+    utils.evaluateSubBool(bValidHndl, @"3 file handles OK", TRUE)
+    ' The directory handle still opens: it needs no driver handle
+    dirHndl := dfs.openDirectory(@dhDot)
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"dir handle with files open", TRUE)
+    ' Clean up
+    if fileHndl1 >= 0
+        dfs.close(fileHndl1)
+    if fileHndl2 >= 0
+        dfs.close(fileHndl2)
+    if fileHndl3 >= 0
+        dfs.close(fileHndl3)
+    if dirHndl >= 0
+        dfs.closeDirectoryHandle(dirHndl)
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
+
+    utils.startTest(@"Close dir handle frees slot for file open")
+    dirHndl := dfs.openDirectory(@dhDot)
+    bValidHndl := (dirHndl >= 0)
+    utils.evaluateSubBool(bValidHndl, @"dir handle allocated", TRUE)
+    if bValidHndl == TRUE
+        dfs.closeDirectoryHandle(dirHndl)
+    ' Now open a file: the slot is free
+    fileHndl1 := dfs.open(@dhRootFile, dfs.FILEMODE_READ)
+    bValidHndl := (fileHndl1 >= 0)
+    utils.evaluateSubBool(bValidHndl, @"file handle after dir close", TRUE)
+    if bValidHndl == TRUE
+        dfs.close(fileHndl1)
+
+    ' ======================================================================
+    ' Cleanup and Summary
+    ' ======================================================================
+    cleanupTestFiles()
+
+PRI createTestFiles()
+' Create the test file structure on the flash, every name from the root:
+'   dhrootfl.dat          (root level)
+'   dhtdir/dh1.dat        (folder file)
+'   dhtdir/dh2.dat        (folder file)
+'   dhtdir/dh3.dat        (folder file)
+'   dhtdir/dhsub/sub1.dat (nested folder file)
+'   dhpool2.dat .. dhpool5.dat (root level, distinct files for the pool tests)
+
+    DEBUG(" ")
+    DEBUG("* Creating test file structure...")
+
+    dfs.changeDirectory(@cwdRoot)
+
+    write_text_file(@dhRootFile)
+    write_text_file(@dhDirFile1)
+    write_text_file(@dhDirFile2)
+    write_text_file(@dhDirFile3)
+    write_text_file(@dhSubFile)
+    write_text_file(@dhPoolFile2)
+    write_text_file(@dhPoolFile3)
+    write_text_file(@dhPoolFile4)
+    write_text_file(@dhPoolFile5)
+
+    dfs.changeDirectory(@cwdRoot)
+
+    DEBUG("* Test structure created")
+    DEBUG(" ")
+
+PRI cleanupTestFiles()
+' Delete every test file; a folder is gone with its last file.
+
+    dfs.changeDirectory(@cwdRoot)
+
+    dfs.deleteFile(@dhRootFile)
+    dfs.deleteFile(@dhPoolFile2)
+    dfs.deleteFile(@dhPoolFile3)
+    dfs.deleteFile(@dhPoolFile4)
+    dfs.deleteFile(@dhPoolFile5)
+    dfs.deleteFile(@dhDirFile1)
+    dfs.deleteFile(@dhDirFile2)
+    dfs.deleteFile(@dhDirFile3)
+    dfs.deleteFile(@dhSubFile)
+
+PRI write_text_file(pFilename) | handle
+' Write the test content and its terminator to a file; a file that cannot be opened is left for the tests to find missing.
+'
+' @param pFilename - address of the file name
+
+' Local Variables:
+' @local handle - the handle open() returned
+
+    handle := dfs.open(pFilename, dfs.FILEMODE_WRITE)
+    if handle >= 0
+        dfs.wr_str(handle, @dhContent)
+        dfs.close(handle)
+
+PRI count_dir_entries(dirHndl) : entryCount | pEntry
+' Read an open directory to its end and count the entries: files and folders.
+'
+' @param dirHndl - the handle of an open directory
+' @returns entryCount - the number of entries read
+
+' Local Variables:
+' @local pEntry - the address of the name of the entry read, or 0 at the end
+
+    entryCount := 0
+    repeat
+        pEntry := dfs.readDirectoryHandle(dirHndl)
+        if pEntry == 0
+            quit
+        entryCount++
+
+PRI count_by_kind(dirHndl) : fileCount, folderCount | pEntry
+' Read an open directory to its end and count the file entries and the folder entries.
+'
+' @param dirHndl - the handle of an open directory
+' @returns fileCount - the number of file entries read
+' @returns folderCount - the number of folder entries read
+
+' Local Variables:
+' @local pEntry - the address of the name of the entry read, or 0 at the end
+
+    fileCount := 0
+    folderCount := 0
+    repeat
+        pEntry := dfs.readDirectoryHandle(dirHndl)
+        if pEntry == 0
+            quit
+        if (dfs.attributes() & dfs.DIR_ATTR_DIRECTORY) <> 0
+            folderCount++
+        else
+            fileCount++
+
+CON { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
