@@ -1,0 +1,886 @@
+ ================================================================================================
+   File....... flash_fs_folders.spin2
+   Purpose.... A folder and file layer over the flash_fs driver: "/"-separated names, one pool of
+               handles shared by files and directories, and an error() for each cog
+   Authors.... Stephen M Moraco
+               -- see below for terms of use
+   E-mail..... stephen@ironsheep.biz
+   Version.... 2.1.1
+   Started.... NOV 2026
+   Updated.... 27 NOV 2026
+ ================================================================================================
+ Using the object
+ ----------------
+ Declare this object on an OBJ line, for example:  OBJ dfs : "flash_fs_folders"
+ It declares the flash_fs driver itself and runs in the calling cog: no cog is started. Call
+ init() or mount() first; either creates the object's lock, which is then kept until reset or
+ power-off. Mount, unmount and format the flash through this object, so that its handle table
+ follows the driver: a program that mounts or unmounts the driver directly can leave this
+ object holding handles the driver has freed.
+ A handle must not be in use in one cog while another cog closes it or unmounts the flash: as
+ with the driver's own handles, that race is the program's to avoid.
+ Configuring the object
+ ----------------------
+ A program overrides these constants on its OBJ line, for example:
+   OBJ dfs : "flash_fs_folders" | MAX_OPEN_FILES = 8, MAX_FLASH_BUFFERS = 4
+ -- MAX_OPEN_FILES: the object's handles, shared by files and directories (default 6). The
+    handles are 0 .. MAX_OPEN_FILES - 1 whatever FS_HANDLE_BASE is.
+ -- MAX_FLASH_BUFFERS: the files that can be open at one time (default 3). It is the driver's
+    MAX_FILES_OPEN: each one takes a driver handle and its 4KB buffer. A directory takes none.
+ -- FS_FIRST_BLOCK and FS_LAST_BLOCK: the driver's FIRST_BLOCK and LAST_BLOCK (defaults $080
+    and $FFF, which leave the first 512KB of the flash for the boot image).
+ -- FS_HANDLE_BASE: the driver's HANDLE_BASE (default 0). The driver's handle inside an object
+    handle is never returned to the caller.
+ One driver, one table: give every declaration the same overrides
+ ----------------------------------------------------------------
+ Every declaration of an object that is compiled with the same constants shares one copy of
+ its DAT state. This object keeps all of its state in DAT, so every declaration of it with the
+ same overrides shares one handle table, and they all share the one driver it declares.
+ -- A program that also declares flash_fs directly must give that declaration the same
+    overrides this object forwards: MAX_FILES_OPEN = MAX_FLASH_BUFFERS, FIRST_BLOCK =
+    FS_FIRST_BLOCK, LAST_BLOCK = FS_LAST_BLOCK and HANDLE_BASE = FS_HANDLE_BASE, at their
+    values. Otherwise the program builds two drivers, each with its own block tables and lock
+    over the one flash chip, and the compiler gives no warning.
+ -- Every declaration of this object in one program must give the same overrides. Otherwise
+    the program builds two handle tables over the one driver.
+ Reporting errors
+ ----------------
+ Every call except error(), string_for_error() and mounted() sets error() for the calling cog:
+ SUCCESS, or the reason the call failed. Each cog has its own error().
+ -- A code the driver returns is passed on unchanged, under the driver's name and value.
+ -- The object's own codes are -90 and below, clear of the driver's codes: E_TOO_MANY_FILES
+    (-90), every handle of the object is in use, and E_NOT_A_DIR_HANDLE (-93), a handle open as
+    a file given to a directory call, or open as a directory given to a file call.
+ -- A name listed with the error codes that shares a value with another names the same error.
+    Use the names: the values are not part of the interface.
+ -- E_BAD_HANDLE has the value of TRUE, so a call whose result can be TRUE (eofHandle()) is
+    told apart from that error by error().
+ Names and folders
+ -----------------
+ The flash holds files only, and a file's name is its path, so a folder exists while a file lies in
+  it.
+ -- there are no empty folders: newDirectory() stores nothing, and a folder is gone with its last
+  file
+ -- there is no folder rename and no folder delete: rename() and moveFile() move one file
+ -- a file "a" and a folder "a/" can exist together: one name is a file, the other holds files
+ -- openFileWrite() and createFileNew() replace the file of that name when it is closed
+ -- a path that starts with "/" is from the root; any other is from the calling cog's folder, which
+    changeDirectory() sets and getFlashCwd() returns. Each cog has its own, and it is kept across
+    unmount() and format()
+ -- "." and empty segments (a doubled or trailing "/") are dropped, and ".." removes one segment (at
+    the root it does nothing), so every file has one stored name of 1 to 127 characters
+ -- a path names a file only when its last segment is a name: a call that needs a file refuses "",
+    "/", ".", ".." and "dirA/.." with E_BAD_FILENAME, as they name a folder
+ -- the calls that take a path keep their name buffers on the calling cog's stack, 128 bytes each:
+    moveFile() holds three, and copyFile() holds a 256-byte copy buffer besides
+ Version history:
+ v2.1.1 - initial release of the folder layer over flash_fs 2.1.0
+ -------------------------------------------------------------------------------------------------
+
+Object "flash_fs_folders" Interface:
+
+── Public Constants ────────────────────────────────────────────
+
+  OBJECT_VERSION, MAX_OPEN_FILES, MAX_FLASH_BUFFERS, FS_FIRST_BLOCK, FS_LAST_BLOCK, FS_HANDLE_BASE,
+  FILEMODE_READ, FILEMODE_WRITE, FILEMODE_APPEND, FILEMODE_READ_EXTENDED, FILEMODE_WRITE_EXTENDED,
+  SK_FILE_START, SK_CURRENT_POSN, BLOCK_SIZE, BYTES_IN_HEAD_BLOCK, BYTES_IN_BODY_BLOCK,
+  LONGS_IN_HEAD_BLOCK, LONGS_IN_BODY_BLOCK, FL_FILENAME_SIZE, DIR_ATTR_DIRECTORY, DIR_ATTR_ARCHIVE,
+  SUCCESS, E_BAD_HANDLE, E_NO_HANDLE, E_FILE_NOT_FOUND, E_DRIVE_FULL, E_FILE_OPEN, E_FILE_EXISTS,
+  E_END_OF_FILE, E_FILE_MODE, E_FILE_SEEK, E_BAD_BLOCKS_REMOVED, E_NO_LOCK_AVAIL,
+  E_TRUNCATED_STRING, E_INCOMPLETE_STRING, E_NOT_MOUNTED, E_BAD_FILE_LENGTH, E_BAD_SEEK_ARG,
+  E_BAD_FILENAME, E_FLASH_TIMEOUT, E_FLASH_BAD_HANDLE, E_INVALID_HANDLE, E_FLASH_NO_BUFFER,
+  E_FLASH_DRIVE_FULL, E_FLASH_FILE_OPEN, E_FLASH_FILE_EXISTS, E_FLASH_FILE_MODE, E_FLASH_FILE_SEEK,
+  E_FLASH_BAD_BLOCKS, E_NO_LOCK, E_FLASH_TRUNCATED_STR, E_FLASH_INCOMPLETE_STR,
+  E_FLASH_BAD_FILE_LENGTH, E_FLASH_BAD_SEEK_ARG, E_TOO_MANY_FILES, E_NOT_A_DIR_HANDLE,
+  E_FLASH_NO_HANDLE
+
+── Public Methods ──────────────────────────────────────────────
+
+PUB init() : callerCog
+PUB stop()
+PUB mount() : status
+PUB unmount() : status
+PUB mounted() : bMounted
+PUB canMount() : bMountable
+PUB format() : status
+PUB version() : flashVersion
+PUB versionStr() : p_str
+PUB serial_number() : sn_hi, sn_lo
+PUB stats() : used_blocks, free_blocks, file_count
+PUB freeSpace() : free_count
+PUB open(p_filename, mode) : handle
+PUB open_circular(p_filename, mode, max_file_length) : handle
+PUB openFileRead(p_path) : handle
+PUB openFileWrite(p_path) : handle
+PUB createFileNew(p_path) : handle
+PUB create_file(p_filename, fill_value, byte_count) : status
+PUB close(handle) : status
+PUB closeFileHandle(handle) : status
+PUB flush(handle) : status
+PUB syncHandle(handle) : status
+PUB syncAllHandles() : status
+PUB readHandle(handle, p_buffer, count) : bytes_read
+PUB writeHandle(handle, p_buffer, count) : bytes_written
+PUB seekHandle(handle, position) : status
+PUB seek(handle, position, whence) : end_position
+PUB flashSeek(handle, position, whence) : end_position
+PUB tellHandle(handle) : position
+PUB eofHandle(handle) : is_eof
+PUB fileSizeHandle(handle) : size
+PUB wr_byte(handle, byte_value) : status
+PUB wr_word(handle, word_value) : status
+PUB wr_long(handle, long_value) : status
+PUB wr_str(handle, p_str) : status
+PUB rd_byte(handle) : byte_value
+PUB rd_word(handle) : word_value
+PUB rd_long(handle) : long_value
+PUB rd_str(handle, p_str, count) : bytes_read
+PUB exists(p_filename) : bFound
+PUB file_size(p_filename) : size_in_bytes
+PUB file_size_unused(p_filename) : size_unused
+PUB rename(p_old_name, p_new_name) : status
+PUB deleteFile(p_filename) : status
+PUB moveFile(p_filename, p_dest_folder) : status
+PUB copyFile(p_src, p_dst) : status
+PUB changeDirectory(p_folder) : status
+PUB newDirectory(p_folder) : status
+PUB getFlashCwd() : p_cwd
+PUB directory(p_block_id, p_filename, p_file_size) : status
+PUB openDirectory(p_folder) : handle
+PUB readDirectoryHandle(handle) : p_entry
+PUB closeDirectoryHandle(handle)
+PUB fileName() : p_name
+PUB fileSize() : size_in_bytes
+PUB attributes() : attr_byte
+PUB error() : status
+PUB string_for_error(status) : p_interpretation
+
+
+
+── Constant Details ────────────────────────────────────────────
+
+---- Version ----
+_________________
+  OBJECT_VERSION = 2_01_01    this object's version, major * 10000 + minor * 100 + patch
+
+---- Configuration ----
+_______________________
+  Constants a program overrides on its OBJ line; the last four are forwarded to the driver
+  MAX_OPEN_FILES    =    6    handles of this object, shared by files and directories
+  MAX_FLASH_BUFFERS =    3    files open at one time: the driver's MAX_FILES_OPEN
+  FS_FIRST_BLOCK    = $080    the driver's FIRST_BLOCK: first 4KB block of the file system
+  FS_LAST_BLOCK     = $FFF    the driver's LAST_BLOCK: last 4KB block of the file system
+  FS_HANDLE_BASE    =    0    the driver's HANDLE_BASE: 0 or 1
+
+---- File Modes, Seek Origins And Geometry ----
+_______________________________________________
+  Open modes, for a compiler that does not take the %"r+" and %"w+" forms
+  FILEMODE_READ           =           fs.FILEMODE_READ    "r"
+  FILEMODE_WRITE          =          fs.FILEMODE_WRITE    "w"
+  FILEMODE_APPEND         =         fs.FILEMODE_APPEND    "a"
+  FILEMODE_READ_EXTENDED  =  fs.FILEMODE_READ_EXTENDED    "r+"
+  FILEMODE_WRITE_EXTENDED = fs.FILEMODE_WRITE_EXTENDED    "w+"
+  Seek origins
+  SK_FILE_START           =           fs.SK_FILE_START    the position is from the start of the file
+  SK_CURRENT_POSN         =         fs.SK_CURRENT_POSN    the position is from the current position
+  Flash geometry
+  BLOCK_SIZE              =              fs.BLOCK_SIZE    bytes in one flash block
+  BYTES_IN_HEAD_BLOCK     =     fs.BYTES_IN_HEAD_BLOCK    data bytes in the first block of a file
+  BYTES_IN_BODY_BLOCK     =     fs.BYTES_IN_BODY_BLOCK    data bytes in every later block of a file
+  LONGS_IN_HEAD_BLOCK     =     fs.LONGS_IN_HEAD_BLOCK    data longs in the first block of a file
+  LONGS_IN_BODY_BLOCK     =     fs.LONGS_IN_BODY_BLOCK    data longs in every later block of a file
+  FL_FILENAME_SIZE        =           fs.FILENAME_SIZE    bytes that hold a stored name: 127
+                                                          characters and its zero
+  Directory entry attributes
+  DIR_ATTR_DIRECTORY      =                        $10    the entry is a folder
+  DIR_ATTR_ARCHIVE        =                        $20    the entry is a file
+
+---- Error Codes ----
+_____________________
+  The driver's codes, each passed on unchanged
+  SUCCESS                 =              fs.SUCCESS    no error
+  E_BAD_HANDLE            =         fs.E_BAD_HANDLE    the handle is not an open handle
+  E_NO_HANDLE             =          fs.E_NO_HANDLE    every driver handle is in use:
+                                                       MAX_FLASH_BUFFERS files are open
+  E_FILE_NOT_FOUND        =     fs.E_FILE_NOT_FOUND    the file does not exist
+  E_DRIVE_FULL            =         fs.E_DRIVE_FULL    the flash has no free block
+  E_FILE_OPEN             =          fs.E_FILE_OPEN    the file is open
+  E_FILE_EXISTS           =        fs.E_FILE_EXISTS    a file of that name exists
+  E_END_OF_FILE           =        fs.E_END_OF_FILE    no more data: at the end of the file
+  E_FILE_MODE             =          fs.E_FILE_MODE    the mode is not valid, or the handle is not
+                                                       open in a mode the call serves
+  E_FILE_SEEK             =          fs.E_FILE_SEEK    a seek past either end of the file
+  E_BAD_BLOCKS_REMOVED    = fs.E_BAD_BLOCKS_REMOVED    the mount found damaged blocks and removed
+                                                       them
+  E_NO_LOCK_AVAIL         =      fs.E_NO_LOCK_AVAIL    no hub lock was free
+  E_TRUNCATED_STRING      =   fs.E_TRUNCATED_STRING    the buffer filled before the string
+                                                       terminator
+  E_INCOMPLETE_STRING     =  fs.E_INCOMPLETE_STRING    the end of the file came before the string
+                                                       terminator
+  E_NOT_MOUNTED           =        fs.E_NOT_MOUNTED    the flash is not mounted
+  E_BAD_FILE_LENGTH       =    fs.E_BAD_FILE_LENGTH    a length that is zero or negative
+  E_BAD_SEEK_ARG          =       fs.E_BAD_SEEK_ARG    a seek origin that is not valid
+  E_BAD_FILENAME          =       fs.E_BAD_FILENAME    a path that is null, names a folder where a
+                                                       file is needed, or resolves to over 127
+                                                       characters
+  E_FLASH_TIMEOUT         =      fs.E_FLASH_TIMEOUT    the flash chip did not finish in time: the
+                                                       flash is unmounted
+  Other names for the same errors
+  E_FLASH_BAD_HANDLE      =         fs.E_BAD_HANDLE    E_BAD_HANDLE
+  E_INVALID_HANDLE        =         fs.E_BAD_HANDLE    E_BAD_HANDLE
+  E_FLASH_NO_BUFFER       =          fs.E_NO_HANDLE    E_NO_HANDLE
+  E_FLASH_DRIVE_FULL      =         fs.E_DRIVE_FULL    E_DRIVE_FULL
+  E_FLASH_FILE_OPEN       =          fs.E_FILE_OPEN    E_FILE_OPEN
+  E_FLASH_FILE_EXISTS     =        fs.E_FILE_EXISTS    E_FILE_EXISTS
+  E_FLASH_FILE_MODE       =          fs.E_FILE_MODE    E_FILE_MODE
+  E_FLASH_FILE_SEEK       =          fs.E_FILE_SEEK    E_FILE_SEEK
+  E_FLASH_BAD_BLOCKS      = fs.E_BAD_BLOCKS_REMOVED    E_BAD_BLOCKS_REMOVED
+  E_NO_LOCK               =      fs.E_NO_LOCK_AVAIL    E_NO_LOCK_AVAIL
+  E_FLASH_TRUNCATED_STR   =   fs.E_TRUNCATED_STRING    E_TRUNCATED_STRING
+  E_FLASH_INCOMPLETE_STR  =  fs.E_INCOMPLETE_STRING    E_INCOMPLETE_STRING
+  E_FLASH_BAD_FILE_LENGTH =    fs.E_BAD_FILE_LENGTH    E_BAD_FILE_LENGTH
+  E_FLASH_BAD_SEEK_ARG    =       fs.E_BAD_SEEK_ARG    E_BAD_SEEK_ARG
+  The object's own codes, -90 and below
+  E_TOO_MANY_FILES        =                     -90    every handle of this object is in use
+  E_NOT_A_DIR_HANDLE      =                     -93    the handle is open as the other kind: a file
+                                                       for a directory call, or a directory for a
+                                                       file call
+  E_FLASH_NO_HANDLE       =        E_TOO_MANY_FILES    E_TOO_MANY_FILES
+
+
+
+── Method Details ──────────────────────────────────────────────
+
+______________________
+PUB init() : callerCog
+
+ Prepare the object for use: create its lock if no cog has created it yet
+ -- the object has no cog of its own: it runs in the cog that calls it
+ -- calling init() is optional, as mount() creates the lock too
+ @returns callerCog - the ID of the calling cog (0-7), or -1 when no hub lock was free (error()
+ .. then holds E_NO_LOCK_AVAIL)
+
+__________
+PUB stop()
+
+ Unmount the flash if it is mounted; error() then holds what unmount() returned
+ -- no cog is stopped, and the object's lock is kept for the next mount()
+
+____________________
+PUB mount() : status
+
+ Mount the flash so it is ready to use
+ -- the first mount() or init() of the run creates the object's lock
+ -- a flash that is already mounted is left as it is: its files stay open and the call returns
+    SUCCESS
+ -- a mount of an unmounted flash frees every handle of the object
+ -- damage a power loss or a flash error left is repaired, and E_BAD_BLOCKS_REMOVED is returned
+ @returns status - SUCCESS, or E_BAD_BLOCKS_REMOVED when damaged blocks were removed,
+ .. E_NO_LOCK_AVAIL when no hub lock was free,
+ .. E_FLASH_TIMEOUT when the flash chip did not finish in time (the flash stays unmounted),
+ .. E_NO_HANDLE when MAX_FLASH_BUFFERS is below 1, E_BAD_HANDLE when FS_HANDLE_BASE is not 0 or 1
+
+______________________
+PUB unmount() : status
+
+ Commit every open file and free every handle, so the flash can be powered off
+ -- every file open for writing is committed before its handle is freed; every directory
+    handle is freed
+ -- no other call reaches the flash until the next mount(), and each returns E_NOT_MOUNTED
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash was not mounted,
+ .. E_DRIVE_FULL when a file could not be committed for lack of a free block (every handle is
+    still freed),
+ .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+________________________
+PUB mounted() : bMounted
+
+ Tell whether the flash is mounted
+ -- does not change error()
+ @returns bMounted - TRUE when the flash is mounted, FALSE when it is not
+
+___________________________
+PUB canMount() : bMountable
+
+ Check the whole flash to tell whether mount() would change nothing, without changing any block
+ -- a flash that is already mounted would not be changed, so the answer is TRUE
+ -- FALSE with error() E_BAD_BLOCKS_REMOVED: mount() would remove damaged data
+ -- FALSE with error() SUCCESS: mount() would only tidy up a move a power loss interrupted
+ -- FALSE with error() E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT, E_NO_HANDLE or E_BAD_HANDLE: the check
+    could not be made
+ @returns bMountable - TRUE when mount() would change nothing, FALSE otherwise
+
+_____________________
+PUB format() : status
+
+ Format the flash and mount it again: every file is removed
+ -- every handle of the object is freed, file and directory alike; data a file held that was
+    not yet on the flash is lost
+ -- the flash is mounted when format() returns SUCCESS
+ @returns status - SUCCESS, or E_BAD_BLOCKS_REMOVED when damaged blocks were found and fixed,
+ .. E_NO_LOCK_AVAIL when no hub lock was free,
+ .. E_FLASH_TIMEOUT when the flash chip did not finish in time (the flash is left unmounted),
+ .. E_NO_HANDLE when MAX_FLASH_BUFFERS is below 1, E_BAD_HANDLE when FS_HANDLE_BASE is not 0 or 1
+    (no block is changed)
+
+____________________________
+PUB version() : flashVersion
+
+ Return the version of the flash driver this object runs on, as major * 10000 + minor * 100 +
+ patch (20100 is 2.1.0)
+ -- this object's own version is the constant OBJECT_VERSION
+ @returns flashVersion - the driver's version
+
+________________________
+PUB versionStr() : p_str
+
+ Return the version of the flash driver this object runs on, as a "major.minor.patch" zstring
+ @returns p_str - address of the zstring, for example "2.1.0"
+
+__________________________________
+PUB serial_number() : sn_hi, sn_lo
+
+ Return the 64-bit unique ID of the flash chip
+ @returns sn_hi - the high 32 bits of the ID (0 when the call fails)
+ @returns sn_lo - the low 32 bits of the ID (0 when the call fails; error() then holds
+ .. E_NOT_MOUNTED)
+
+__________________________________________________
+PUB stats() : used_blocks, free_blocks, file_count
+
+ Return the flash's block counts and the number of files on it
+ -- the counts are for the whole flash: file_count counts every file, in every folder
+ @returns used_blocks - the blocks in use, or E_NOT_MOUNTED when the flash is not mounted
+ @returns free_blocks - the free blocks (0 when the call fails)
+ @returns file_count - the files on the flash (0 when the call fails)
+
+____________________________
+PUB freeSpace() : free_count
+
+ Return the number of free blocks on the flash
+ @returns free_count - the free blocks, or 0 when the call fails (error() then holds
+ .. E_NOT_MOUNTED)
+
+___________________________________
+PUB open(p_filename, mode) : handle
+
+ Open a file in a mode and return its handle
+ -- the handle is 0 .. MAX_OPEN_FILES - 1, from the pool that files and directories share
+ -- a file with no contents does not exist: a "w" or "w+" file closed with nothing written leaves
+    no file, and an existing file of that name is deleted
+ @param p_filename - address of a zstring containing the filename, "/"-separated
+ @param mode - the mode in which to open the file:
+ -- "r" or FILEMODE_READ reads an existing file
+ -- "w" or FILEMODE_WRITE writes a new file, which replaces any file of the name when closed
+ -- "a" or FILEMODE_APPEND appends to a file, or makes a new one as "w" does
+ -- %"r+" or FILEMODE_READ_EXTENDED reads, seeks and modifies an existing file in place
+ -- %"w+" or FILEMODE_WRITE_EXTENDED is "w" with reading, seeking and rewriting
+ @returns handle - the handle of the open file, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when the name is null, names a folder, or resolves to over 127 characters,
+ .. E_TOO_MANY_FILES when every handle of the object is in use,
+ .. E_NO_HANDLE when MAX_FLASH_BUFFERS files are open already,
+ .. E_FILE_MODE when the mode is not valid,
+ .. E_FILE_NOT_FOUND when the file does not exist ("r" and "r+"),
+ .. E_FILE_OPEN when the file is open already,
+ .. E_DRIVE_FULL when the flash has no room for a new file (any mode but "r"),
+ .. E_NO_LOCK_AVAIL when the object's lock did not exist and no hub lock was free
+
+_____________________________________________________________
+PUB open_circular(p_filename, mode, max_file_length) : handle
+
+ Open a circular file, which keeps its newest max_file_length bytes, and return its handle
+ -- when the file is committed by close() or flush(), the oldest bytes beyond the limit are
+    removed from its start
+ @param p_filename - address of a zstring containing the filename, "/"-separated
+ @param mode - "a" or FILEMODE_APPEND to append to a circular file (made if it does not exist),
+ .. or "r" or FILEMODE_READ to read one; any other mode is E_FILE_MODE
+ @param max_file_length - the most bytes the file keeps (1 or more)
+ @returns handle - the handle of the open file, or a code as open() returns them, or
+ .. E_BAD_FILE_LENGTH when max_file_length is zero or negative
+
+_________________________________
+PUB openFileRead(p_path) : handle
+
+ Open an existing file for reading and return its handle: open() in mode "r"
+ @param p_path - address of a zstring containing the filename, "/"-separated
+ @returns handle - the handle of the open file, or a code as open() returns them
+
+__________________________________
+PUB openFileWrite(p_path) : handle
+
+ Open a file for writing and return its handle: open() in mode "w", so the file replaces any file
+ of the name when it is closed
+ @param p_path - address of a zstring containing the filename, "/"-separated
+ @returns handle - the handle of the open file, or a code as open() returns them
+
+__________________________________
+PUB createFileNew(p_path) : handle
+
+ Create a file for writing and return its handle: open() in mode "w", so the file replaces any
+ file of the name when it is closed
+ @param p_path - address of a zstring containing the filename, "/"-separated
+ @returns handle - the handle of the open file, or a code as open() returns them
+
+____________________________________________________________
+PUB create_file(p_filename, fill_value, byte_count) : status
+
+ Make a file of byte_count bytes, each fill_value; open it with %"r+" to rewrite its contents
+ -- the flash must have room for the whole file; without it nothing of the file is written
+ @param p_filename - address of a zstring containing the filename, "/"-separated
+ @param fill_value - the value of every byte of the new file
+ @param byte_count - the length of the file in bytes (1 or more)
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when the name is null, names a folder, or resolves to over 127 characters,
+ .. E_BAD_FILE_LENGTH when byte_count is zero or negative,
+ .. E_FILE_OPEN when the file is open,
+ .. E_FILE_EXISTS when the file exists,
+ .. E_DRIVE_FULL when the flash has no room for the file,
+ .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+__________________________
+PUB close(handle) : status
+
+ Close an open file: commit what was written, then free the handle
+ -- a "w" or "w+" file replaces any existing file of the same name now; closed with nothing
+    written, it leaves no file
+ -- the handle is freed whatever the status
+ @param handle - the handle of an open file
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_HANDLE when the handle is not an open handle,
+ .. E_NOT_A_DIR_HANDLE when the handle is open as a directory (the directory stays open),
+ .. E_DRIVE_FULL when the flash has no free block for the commit,
+ .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+____________________________________
+PUB closeFileHandle(handle) : status
+
+ Close an open file: close() under its other name
+ @param handle - the handle of an open file
+ @returns status - SUCCESS, or a code as close() returns them
+
+__________________________
+PUB flush(handle) : status
+
+ Commit what was written to an open file, and keep it open at the same position
+ -- a handle with nothing written since it was opened or last flushed is left as it is
+ -- a "w+" file is committed, replacing any existing file of the same name
+ -- a "w" or "a" file that cannot be committed for lack of a free block stays open as it was,
+    so a later flush() or close() commits it once a block is free
+ @param handle - the handle of an open file
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_HANDLE when the handle is not an open handle,
+ .. E_NOT_A_DIR_HANDLE when the handle is open as a directory,
+ .. E_FILE_MODE when the file is open for reading only,
+ .. E_DRIVE_FULL when the file could not be committed for lack of a free block (it stays open),
+ .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+_______________________________
+PUB syncHandle(handle) : status
+
+ Commit what was written to an open file, and keep it open: flush() under its other name
+ @param handle - the handle of an open file
+ @returns status - SUCCESS, or a code as flush() returns them
+
+_____________________________
+PUB syncAllHandles() : status
+
+ Commit what was written to every file open for writing ("w", "a", "r+" and "w+"); each stays open
+ -- every such file is flushed, and the first failure is the status returned
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted, or the first code a
+ .. flush returned, as flush() returns them
+
+____________________________________________________
+PUB readHandle(handle, p_buffer, count) : bytes_read
+
+ Read up to count bytes from an open file into p_buffer
+ -- fewer than count bytes are read at the end of the file; error() then holds E_END_OF_FILE
+ @param handle - the handle of an open file
+ @param p_buffer - address of the buffer that receives the bytes
+ @param count - the most bytes to read (0 reads nothing and is not an error)
+ @returns bytes_read - the bytes read, or E_NOT_MOUNTED, E_BAD_HANDLE or E_NOT_A_DIR_HANDLE when
+ .. the handle cannot be used; a read the driver stops returns the bytes read so far and error()
+ .. holds why: E_END_OF_FILE, E_FILE_MODE (not open for reading), E_BAD_FILE_LENGTH (count is
+ .. negative), E_DRIVE_FULL or E_FLASH_TIMEOUT (a modified "r+"/"w+" block was not rewritten)
+
+________________________________________________________
+PUB writeHandle(handle, p_buffer, count) : bytes_written
+
+ Write count bytes from p_buffer to an open file
+ -- a write that stops part-way returns the bytes written so far, and error() holds why
+ @param handle - the handle of an open file
+ @param p_buffer - address of the bytes to write
+ @param count - the bytes to write (0 writes nothing and is not an error)
+ @returns bytes_written - the bytes written, or the code when none were: E_NOT_MOUNTED,
+ .. E_BAD_HANDLE, E_NOT_A_DIR_HANDLE, E_FILE_MODE (not open for writing), E_BAD_FILE_LENGTH
+ .. (count is negative), E_DRIVE_FULL (no free block for the next byte) or E_FLASH_TIMEOUT
+
+_________________________________________
+PUB seekHandle(handle, position) : status
+
+ Move the position in an open file to a byte position from its start
+ @param handle - the handle of an open file
+ @param position - the position from the start of the file (POSX moves to the end)
+ @returns status - SUCCESS, or a code as seek() returns them
+
+_________________________________________________
+PUB seek(handle, position, whence) : end_position
+
+ Move the position in an open file, from its start or from the current position
+ -- only files open with "r", "r+" or "w+" can seek
+ -- in "r+" and "w+" a modified block is rewritten before the seek leaves it
+ @param handle - the handle of an open file
+ @param position - the position from the start (SK_FILE_START; POSX moves to the end), or the
+ .. bytes to move from the current position (SK_CURRENT_POSN, may be negative)
+ @param whence - SK_FILE_START or SK_CURRENT_POSN
+ @returns end_position - the new position from the start of the file, or E_NOT_MOUNTED,
+ .. E_BAD_HANDLE, E_NOT_A_DIR_HANDLE, E_BAD_SEEK_ARG (whence is neither origin), E_FILE_MODE
+ .. (the mode cannot seek), E_FILE_SEEK (past either end of the file), E_DRIVE_FULL or
+ .. E_FLASH_TIMEOUT (a modified block was not rewritten; the position is unchanged)
+
+______________________________________________________
+PUB flashSeek(handle, position, whence) : end_position
+
+ Move the position in an open file: seek() under its other name
+ @param handle - the handle of an open file
+ @param position - the position from the start (SK_FILE_START; POSX moves to the end), or the
+ .. bytes to move from the current position (SK_CURRENT_POSN, may be negative)
+ @param whence - SK_FILE_START or SK_CURRENT_POSN
+ @returns end_position - the new position from the start of the file, or a code as seek()
+ .. returns them
+
+_________________________________
+PUB tellHandle(handle) : position
+
+ Return the position in an open file, in every mode, leaving it where it is
+ -- "w" and "a" write only at the end, so the position is the file's size
+ -- in "r+" and "w+" a modified block can be rewritten, as a read at that position would rewrite
+    it
+ @param handle - the handle of an open file
+ @returns position - the position from the start of the file, or E_NOT_MOUNTED, E_BAD_HANDLE,
+ .. E_NOT_A_DIR_HANDLE, E_DRIVE_FULL or E_FLASH_TIMEOUT (a modified block was not rewritten)
+
+______________________________
+PUB eofHandle(handle) : is_eof
+
+ Tell whether the position in an open file is at its end, leaving the position where it is
+ -- a "w" or "a" file is always at its end
+ -- E_BAD_HANDLE has the value of TRUE: when the result is TRUE, error() tells the two apart
+ @param handle - the handle of an open file
+ @returns is_eof - TRUE at the end of the file, FALSE before it, or E_NOT_MOUNTED, E_BAD_HANDLE,
+ .. E_NOT_A_DIR_HANDLE, E_DRIVE_FULL or E_FLASH_TIMEOUT (a modified block was not rewritten)
+
+_________________________________
+PUB fileSizeHandle(handle) : size
+
+ Return the size of an open file, in every mode, counting bytes written and not yet on the flash
+ @param handle - the handle of an open file
+ @returns size - the size in bytes, or E_NOT_MOUNTED, E_BAD_HANDLE or E_NOT_A_DIR_HANDLE
+
+________________________________________
+PUB wr_byte(handle, byte_value) : status
+
+ Write a byte to an open file
+ @param handle - the handle of an open file
+ @param byte_value - the byte to write (its low 8 bits)
+ @returns status - SUCCESS, or E_NOT_MOUNTED, E_BAD_HANDLE, E_NOT_A_DIR_HANDLE, E_FILE_MODE (not
+ .. open for writing), E_DRIVE_FULL (no free block for the byte) or E_FLASH_TIMEOUT
+
+________________________________________
+PUB wr_word(handle, word_value) : status
+
+ Write a WORD (16 bits, little-endian) to an open file
+ -- a write that stops part-way returns the reason; the bytes already written stay in the file
+ @param handle - the handle of an open file
+ @param word_value - the WORD to write (its low 16 bits)
+ @returns status - SUCCESS, or a code as wr_byte() returns them
+
+________________________________________
+PUB wr_long(handle, long_value) : status
+
+ Write a LONG (32 bits, little-endian) to an open file
+ -- a write that stops part-way returns the reason; the bytes already written stay in the file
+ @param handle - the handle of an open file
+ @param long_value - the LONG to write
+ @returns status - SUCCESS, or a code as wr_byte() returns them
+
+__________________________________
+PUB wr_str(handle, p_str) : status
+
+ Write a zstring, with its terminator, to an open file
+ -- a write that stops part-way returns the reason; the bytes already written stay in the file
+ @param handle - the handle of an open file
+ @param p_str - address of the zstring to write
+ @returns status - SUCCESS, or a code as wr_byte() returns them
+
+________________________________
+PUB rd_byte(handle) : byte_value
+
+ Read the next byte from an open file
+ @param handle - the handle of an open file
+ @returns byte_value - the byte (0-255), or E_NOT_MOUNTED, E_BAD_HANDLE, E_NOT_A_DIR_HANDLE,
+ .. E_FILE_MODE (not open for reading), E_END_OF_FILE, E_DRIVE_FULL or E_FLASH_TIMEOUT (a
+ .. modified "r+"/"w+" block was not rewritten)
+
+________________________________
+PUB rd_word(handle) : word_value
+
+ Read the next WORD (16 bits, little-endian) from an open file
+ @param handle - the handle of an open file
+ @returns word_value - the WORD (0-65535), or a code as rd_byte() returns them (E_END_OF_FILE
+ .. when fewer than 2 bytes were left)
+
+________________________________
+PUB rd_long(handle) : long_value
+
+ Read the next LONG (32 bits, little-endian) from an open file
+ -- every LONG is a valid value, so a failure returns 0: check error() before using the value
+ @param handle - the handle of an open file
+ @returns long_value - the LONG, or 0 when it fails; error() then holds a code as rd_byte()
+ .. returns them (E_END_OF_FILE when fewer than 4 bytes were left)
+
+_____________________________________________
+PUB rd_str(handle, p_str, count) : bytes_read
+
+ Read a zstring from an open file into the buffer at p_str
+ -- the string placed in the buffer is always zero terminated (when count is at least 1)
+ -- a failure returns the characters placed so far (0 when none): check error() before using
+    the string
+ @param handle - the handle of an open file
+ @param p_str - address of the buffer that receives the zstring
+ @param count - the size of that buffer in bytes, terminator included (0 reads nothing and is not
+ .. an error)
+ @returns bytes_read - the characters placed in the buffer, not counting the terminator; error()
+ .. holds E_TRUNCATED_STRING when the buffer filled before the terminator, E_INCOMPLETE_STRING
+ .. when the file ended before it, or a code as rd_byte() returns them, or E_BAD_FILE_LENGTH
+ .. when count is negative
+
+_______________________________
+PUB exists(p_filename) : bFound
+
+ Tell whether a file exists
+ -- a file that does not exist is an answer, not an error: the result is FALSE and error() is
+ SUCCESS
+ -- a folder is not a file: a name that only has files below it does not exist
+ @param p_filename - address of a zstring containing the filename, "/"-separated
+ @returns bFound - TRUE when the file exists; FALSE when it does not, or when the call could not
+ .. be made (error() then holds E_NOT_MOUNTED or E_BAD_FILENAME)
+
+_________________________________________
+PUB file_size(p_filename) : size_in_bytes
+
+ Return the size of a file in bytes, as it is on the flash
+ -- bytes an open handle holds and has not yet written are not counted: fileSizeHandle() counts them
+ @param p_filename - address of a zstring containing the filename, "/"-separated
+ @returns size_in_bytes - the size, or E_NOT_MOUNTED, E_BAD_FILENAME when the name is null, names a
+ .. folder, or resolves to over 127 characters, or E_FILE_NOT_FOUND
+
+______________________________________________
+PUB file_size_unused(p_filename) : size_unused
+
+ Return the number of bytes not yet written in the last block a file uses
+ @param p_filename - address of a zstring containing the filename, "/"-separated
+ @returns size_unused - the unwritten bytes, or a code as file_size() returns them
+
+___________________________________________
+PUB rename(p_old_name, p_new_name) : status
+
+ Rename a file; a new name in another folder moves the file there
+ -- a folder is not renamed: only the one file moves, and a folder is gone when its last file is
+ -- the new name must not exist: a file of that name is not replaced
+ -- a rename needs one free block; without it the file keeps its name and the flash is unchanged
+ @param p_old_name - address of a zstring containing the name of the file, "/"-separated
+ @param p_new_name - address of a zstring containing the new name, "/"-separated
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when either name is null, names a folder, or resolves to over 127 characters,
+ .. E_FILE_OPEN when either file is open,
+ .. E_DRIVE_FULL when the flash has no free block,
+ .. E_FILE_EXISTS when the new name is in use,
+ .. E_FILE_NOT_FOUND when the old file does not exist,
+ .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+___________________________________
+PUB deleteFile(p_filename) : status
+
+ Delete a file
+ -- a folder cannot be deleted: it is gone when its last file is
+ @param p_filename - address of a zstring containing the filename, "/"-separated
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when the name is null, names a folder, or resolves to over 127 characters,
+ .. E_FILE_OPEN when the file is open,
+ .. E_FILE_NOT_FOUND when the file does not exist,
+ .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+________________________________________________
+PUB moveFile(p_filename, p_dest_folder) : status
+
+ Move a file to another folder, keeping its bare name: the folder is from the root, whatever the
+ calling cog's folder is
+ -- an empty p_dest_folder is the root
+ -- a move to the folder the file is in is E_FILE_EXISTS: the name is in use
+ @param p_filename - address of a zstring containing the name of the file, "/"-separated
+ @param p_dest_folder - address of a zstring containing the destination folder, "/"-separated
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when a name is null, p_filename names a folder, or the moved name would be over
+    127 characters,
+ .. otherwise a code as rename() returns them
+
+___________________________________
+PUB copyFile(p_src, p_dst) : status
+
+ Copy a file to another name on the flash, replacing any file of that name
+ -- the destination is written as with openFileWrite(): it replaces the file of that name when it is
+    closed
+ -- a copy that fails part-way can leave the destination holding what was copied before the failure
+ @param p_src - address of a zstring containing the name of the file to copy, "/"-separated
+ @param p_dst - address of a zstring containing the name of the copy, "/"-separated
+ @returns status - SUCCESS, or the code of the call that failed, unchanged: a code as open() returns
+ .. them for either name (E_TOO_MANY_FILES, E_NO_HANDLE and E_FILE_OPEN included), as readHandle()
+ .. returns them, as writeHandle() returns them (E_DRIVE_FULL), or as close() returns them
+
+______________________________________
+PUB changeDirectory(p_folder) : status
+
+ Make a folder the calling cog's current folder, the start of its relative paths
+ -- the folder need not exist: a folder exists when a file lies in it, so a program changes to a new
+    folder before it creates the first file there
+ -- ".." from the root stays at the root and is SUCCESS
+ -- the current folder is left as it was when the call fails
+ @param p_folder - address of a zstring containing the folder, "/"-separated: from the root when it
+ .. starts with "/", else from the current folder ("" and "." are the current folder)
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when the folder is null or resolves to over 127 characters
+
+___________________________________
+PUB newDirectory(p_folder) : status
+
+ Check that a folder can be named, and store nothing
+ -- the flash holds files only: a folder exists when a file lies in it, and an empty folder cannot
+    be made
+ @param p_folder - address of a zstring containing the folder, "/"-separated
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when the folder is null or resolves to over 127 characters
+
+_________________________
+PUB getFlashCwd() : p_cwd
+
+ Return the address of the calling cog's current folder, as a zstring
+ -- the stored form: no leading or trailing "/", and "" for the root, for example "dir1/dir2"
+ -- the string is the calling cog's own: changeDirectory() from that cog replaces it
+ @returns p_cwd - address of the zstring
+
+___________________________________________________________
+PUB directory(p_block_id, p_filename, p_file_size) : status
+
+ Get the next file directly in the calling cog's current folder, with its size
+ -- files in folders below it are not returned, and neither are the folders: openDirectory() lists
+ both
+ -- call until the name returned is empty: that call reports SUCCESS and a size of 0
+ -- p_filename receives the bare name, without the folder
+ @param p_block_id - address of a LONG holding the next block ID to check for a file (set it to 0
+ .. before the first call; each call advances it)
+ @param p_filename - address of a 128-byte buffer that receives the bare name, or "" when no file
+ .. is left or the call fails
+ @param p_file_size - address of a LONG that receives the size of the file in bytes (0 when no file
+ .. is left or the call fails)
+ @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted
+
+____________________________________
+PUB openDirectory(p_folder) : handle
+
+ Open a folder to list its files and its subfolders, and return a handle
+ -- "" and "." are the calling cog's current folder, and "/" is the root
+ -- the folder is fixed when the handle is opened: a later changeDirectory() does not move it
+ -- the handle is one of the MAX_OPEN_FILES the files share, and it takes no driver handle
+ -- a folder is listed once, at its first file, however many files it holds
+ @param p_folder - address of a zstring containing the folder, "/"-separated
+ @returns handle - the handle of the open directory, or E_NOT_MOUNTED when the flash is not mounted,
+ .. E_BAD_FILENAME when the folder is null or resolves to over 127 characters,
+ .. E_TOO_MANY_FILES when every handle of the object is in use,
+ .. E_NO_LOCK_AVAIL when the object's lock did not exist and no hub lock was free
+
+_________________________________________
+PUB readDirectoryHandle(handle) : p_entry
+
+ Read the next entry of an open directory: a file in the folder, or a subfolder of it
+ -- a file is listed with its size and the attribute DIR_ATTR_ARCHIVE; a subfolder is listed once,
+    with size 0 and the attribute DIR_ATTR_DIRECTORY, however many files lie in it
+ -- fileName(), fileSize() and attributes() then describe the entry, for the calling cog
+ -- at the end of the folder the result is 0 and error() is SUCCESS
+ -- a handle that cannot be read returns 0 with error() holding why
+ @param handle - the handle of an open directory
+ @returns p_entry - the address of the entry's name, a zstring the same as fileName() returns; or 0
+ .. at the end of the folder, or when the call fails: error() then holds E_NOT_MOUNTED,
+ E_BAD_HANDLE,
+ .. E_NOT_A_DIR_HANDLE (the handle is an open file), or the driver's code for the listing
+
+________________________________
+PUB closeDirectoryHandle(handle)
+
+ Close an open directory and free its handle
+ -- a handle that is not an open directory is not closed: error() holds E_BAD_HANDLE, or
+    E_NOT_A_DIR_HANDLE for an open file, which close() closes
+ @param handle - the handle of an open directory
+
+_______________________
+PUB fileName() : p_name
+
+ Return the name of the calling cog's current directory entry
+ -- the entry is the one readDirectoryHandle() last returned to this cog: the full name relative to
+ the
+    folder that was listed, a file's name or a subfolder's
+ -- the string is the calling cog's own: the next readDirectoryHandle() from that cog replaces it
+ -- before the cog reads an entry the name is empty
+ @returns p_name - address of the zstring
+
+______________________________
+PUB fileSize() : size_in_bytes
+
+ Return the size of the calling cog's current directory entry, in bytes (0 for a subfolder)
+ @returns size_in_bytes - the size
+
+____________________________
+PUB attributes() : attr_byte
+
+ Return the attribute of the calling cog's current directory entry
+ @returns attr_byte - DIR_ATTR_ARCHIVE for a file, or DIR_ATTR_DIRECTORY for a subfolder
+
+____________________
+PUB error() : status
+
+ Return the code of the most recent call the calling cog made
+ -- each cog has its own error(); error(), string_for_error() and mounted() leave it as it was
+ @returns status - the latest code (SUCCESS, for no error)
+
+_______________________________________________
+PUB string_for_error(status) : p_interpretation
+
+ Return the address of a zstring that describes an error code
+ -- a driver code gives the driver's text; a code neither defines gives the driver's text for an
+    unknown code
+ -- does not change error()
+ @param status - the error code to describe
+ @returns p_interpretation - address of the zstring that describes the code
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
