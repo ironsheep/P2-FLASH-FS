@@ -601,6 +601,8 @@ sub check_spin2 {
         for my $nm (sort keys %$cons) {
             next unless exists $oc->{$nm};
             next if $overridden{$nm};
+            # A re-export, NAME = alias.NAME, reads the object's value and cannot drift
+            next if $code[$cons->{$nm} - 1] =~ /(?:^|,)\s*\Q$nm\E\s*=\s*\Q$alias\E\s*\.\s*\Q$nm\E\s*(?:,|$)/i;
             emit('2.4', $f, $cons->{$nm}, "CON constant $nm duplicates $alias.$nm ($path:$oc->{$nm})");
         }
     }

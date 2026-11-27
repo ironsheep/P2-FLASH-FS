@@ -1,0 +1,1278 @@
+'' ================================================================================================
+''
+''   File....... flash_fs_folders.spin2
+''   Purpose.... A folder and file layer over the flash_fs driver: "/"-separated names, one pool of
+''               handles shared by files and directories, and an error() for each cog
+''   Authors.... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Version.... 2.1.1
+''   Started.... NOV 2026
+''   Updated.... 27 NOV 2026
+''
+'' ================================================================================================
+''
+'' Using the object
+'' ----------------
+'' Declare this object on an OBJ line, for example:  OBJ dfs : "flash_fs_folders"
+'' It declares the flash_fs driver itself and runs in the calling cog: no cog is started. Call
+'' init() or mount() first; either creates the object's lock, which is then kept until reset or
+'' power-off. Mount, unmount and format the flash through this object, so that its handle table
+'' follows the driver: a program that mounts or unmounts the driver directly can leave this
+'' object holding handles the driver has freed.
+'' A handle must not be in use in one cog while another cog closes it or unmounts the flash: as
+'' with the driver's own handles, that race is the program's to avoid.
+''
+'' Configuring the object
+'' ----------------------
+'' A program overrides these constants on its OBJ line, for example:
+''   OBJ dfs : "flash_fs_folders" | MAX_OPEN_FILES = 8, MAX_FLASH_BUFFERS = 4
+'' -- MAX_OPEN_FILES: the object's handles, shared by files and directories (default 6). The
+''    handles are 0 .. MAX_OPEN_FILES - 1 whatever FS_HANDLE_BASE is.
+'' -- MAX_FLASH_BUFFERS: the files that can be open at one time (default 3). It is the driver's
+''    MAX_FILES_OPEN: each one takes a driver handle and its 4KB buffer. A directory takes none.
+'' -- FS_FIRST_BLOCK and FS_LAST_BLOCK: the driver's FIRST_BLOCK and LAST_BLOCK (defaults $080
+''    and $FFF, which leave the first 512KB of the flash for the boot image).
+'' -- FS_HANDLE_BASE: the driver's HANDLE_BASE (default 0). The driver's handle inside an object
+''    handle is never returned to the caller.
+''
+'' One driver, one table: give every declaration the same overrides
+'' ----------------------------------------------------------------
+'' Every declaration of an object that is compiled with the same constants shares one copy of
+'' its DAT state. This object keeps all of its state in DAT, so every declaration of it with the
+'' same overrides shares one handle table, and they all share the one driver it declares.
+'' -- A program that also declares flash_fs directly must give that declaration the same
+''    overrides this object forwards: MAX_FILES_OPEN = MAX_FLASH_BUFFERS, FIRST_BLOCK =
+''    FS_FIRST_BLOCK, LAST_BLOCK = FS_LAST_BLOCK and HANDLE_BASE = FS_HANDLE_BASE, at their
+''    values. Otherwise the program builds two drivers, each with its own block tables and lock
+''    over the one flash chip, and the compiler gives no warning.
+'' -- Every declaration of this object in one program must give the same overrides. Otherwise
+''    the program builds two handle tables over the one driver.
+''
+'' Reporting errors
+'' ----------------
+'' Every call except error(), string_for_error() and mounted() sets error() for the calling cog:
+'' SUCCESS, or the reason the call failed. Each cog has its own error().
+'' -- A code the driver returns is passed on unchanged, under the driver's name and value.
+'' -- The object's own codes are -90 and below, clear of the driver's codes: E_TOO_MANY_FILES
+''    (-90), every handle of the object is in use, and E_NOT_A_DIR_HANDLE (-93), a handle open as
+''    a file given to a directory call, or open as a directory given to a file call.
+'' -- A name listed with the error codes that shares a value with another names the same error.
+''    Use the names: the values are not part of the interface.
+'' -- E_BAD_HANDLE has the value of TRUE, so a call whose result can be TRUE (eofHandle()) is
+''    told apart from that error by error().
+''
+'' Version history:
+'' v2.1.1 - initial release of the folder layer over flash_fs 2.1.0
+'' -------------------------------------------------------------------------------------------------
+
+CON ' ---- Version ----
+  {Spin2_Doc_CON}
+    OBJECT_VERSION          = 2_01_01                                   ' this object's version, major * 10000 + minor * 100 + patch
+
+CON ' ---- Configuration ----
+  {Spin2_Doc_CON}
+    ' Constants a program overrides on its OBJ line; the last four are forwarded to the driver
+    MAX_OPEN_FILES          = 6                                         ' handles of this object, shared by files and directories
+    MAX_FLASH_BUFFERS       = 3                                         ' files open at one time: the driver's MAX_FILES_OPEN
+    FS_FIRST_BLOCK          = $080                                      ' the driver's FIRST_BLOCK: first 4KB block of the file system
+    FS_LAST_BLOCK           = $FFF                                      ' the driver's LAST_BLOCK: last 4KB block of the file system
+    FS_HANDLE_BASE          = 0                                         ' the driver's HANDLE_BASE: 0 or 1
+
+CON ' ---- File Modes, Seek Origins and Geometry ----
+  {Spin2_Doc_CON}
+    ' Open modes, for a compiler that does not take the %"r+" and %"w+" forms
+    FILEMODE_READ           = fs.FILEMODE_READ                          ' "r"
+    FILEMODE_WRITE          = fs.FILEMODE_WRITE                         ' "w"
+    FILEMODE_APPEND         = fs.FILEMODE_APPEND                        ' "a"
+    FILEMODE_READ_EXTENDED  = fs.FILEMODE_READ_EXTENDED                 ' "r+"
+    FILEMODE_WRITE_EXTENDED = fs.FILEMODE_WRITE_EXTENDED                ' "w+"
+
+    ' Seek origins
+    SK_FILE_START           = fs.SK_FILE_START                          ' the position is from the start of the file
+    SK_CURRENT_POSN         = fs.SK_CURRENT_POSN                        ' the position is from the current position
+
+    ' Flash geometry
+    BLOCK_SIZE              = fs.BLOCK_SIZE                             ' bytes in one flash block
+    BYTES_IN_HEAD_BLOCK     = fs.BYTES_IN_HEAD_BLOCK                    ' data bytes in the first block of a file
+    BYTES_IN_BODY_BLOCK     = fs.BYTES_IN_BODY_BLOCK                    ' data bytes in every later block of a file
+    LONGS_IN_HEAD_BLOCK     = fs.LONGS_IN_HEAD_BLOCK                    ' data longs in the first block of a file
+    LONGS_IN_BODY_BLOCK     = fs.LONGS_IN_BODY_BLOCK                    ' data longs in every later block of a file
+    FL_FILENAME_SIZE        = fs.FILENAME_SIZE                          ' bytes that hold a stored name: 127 characters and its zero
+
+    ' Directory entry attributes
+    DIR_ATTR_DIRECTORY      = $10                                       ' the entry is a folder
+    DIR_ATTR_ARCHIVE        = $20                                       ' the entry is a file
+
+CON ' ---- Error Codes ----
+  {Spin2_Doc_CON}
+    ' The driver's codes, each passed on unchanged
+    SUCCESS                 = fs.SUCCESS                                ' no error
+    E_BAD_HANDLE            = fs.E_BAD_HANDLE                           ' the handle is not an open handle
+    E_NO_HANDLE             = fs.E_NO_HANDLE                            ' every driver handle is in use: MAX_FLASH_BUFFERS files are open
+    E_FILE_NOT_FOUND        = fs.E_FILE_NOT_FOUND                       ' the file does not exist
+    E_DRIVE_FULL            = fs.E_DRIVE_FULL                           ' the flash has no free block
+    E_FILE_OPEN             = fs.E_FILE_OPEN                            ' the file is open
+    E_FILE_EXISTS           = fs.E_FILE_EXISTS                          ' a file of that name exists
+    E_END_OF_FILE           = fs.E_END_OF_FILE                          ' no more data: at the end of the file
+    E_FILE_MODE             = fs.E_FILE_MODE                            ' the mode is not valid, or the handle is not open in a mode the call serves
+    E_FILE_SEEK             = fs.E_FILE_SEEK                            ' a seek past either end of the file
+    E_BAD_BLOCKS_REMOVED    = fs.E_BAD_BLOCKS_REMOVED                   ' the mount found damaged blocks and removed them
+    E_NO_LOCK_AVAIL         = fs.E_NO_LOCK_AVAIL                        ' no hub lock was free
+    E_TRUNCATED_STRING      = fs.E_TRUNCATED_STRING                     ' the buffer filled before the string terminator
+    E_INCOMPLETE_STRING     = fs.E_INCOMPLETE_STRING                    ' the end of the file came before the string terminator
+    E_NOT_MOUNTED           = fs.E_NOT_MOUNTED                          ' the flash is not mounted
+    E_BAD_FILE_LENGTH       = fs.E_BAD_FILE_LENGTH                      ' a length that is zero or negative
+    E_BAD_SEEK_ARG          = fs.E_BAD_SEEK_ARG                         ' a seek origin that is not valid
+    E_BAD_FILENAME          = fs.E_BAD_FILENAME                         ' a name that is null, empty or longer than 127 characters
+    E_FLASH_TIMEOUT         = fs.E_FLASH_TIMEOUT                        ' the flash chip did not finish in time: the flash is unmounted
+
+    ' Other names for the same errors
+    E_FLASH_BAD_HANDLE      = fs.E_BAD_HANDLE                           ' E_BAD_HANDLE
+    E_INVALID_HANDLE        = fs.E_BAD_HANDLE                           ' E_BAD_HANDLE
+    E_FLASH_NO_BUFFER       = fs.E_NO_HANDLE                            ' E_NO_HANDLE
+    E_FLASH_DRIVE_FULL      = fs.E_DRIVE_FULL                           ' E_DRIVE_FULL
+    E_FLASH_FILE_OPEN       = fs.E_FILE_OPEN                            ' E_FILE_OPEN
+    E_FLASH_FILE_EXISTS     = fs.E_FILE_EXISTS                          ' E_FILE_EXISTS
+    E_FLASH_FILE_MODE       = fs.E_FILE_MODE                            ' E_FILE_MODE
+    E_FLASH_FILE_SEEK       = fs.E_FILE_SEEK                            ' E_FILE_SEEK
+    E_FLASH_BAD_BLOCKS      = fs.E_BAD_BLOCKS_REMOVED                   ' E_BAD_BLOCKS_REMOVED
+    E_NO_LOCK               = fs.E_NO_LOCK_AVAIL                        ' E_NO_LOCK_AVAIL
+    E_FLASH_TRUNCATED_STR   = fs.E_TRUNCATED_STRING                     ' E_TRUNCATED_STRING
+    E_FLASH_INCOMPLETE_STR  = fs.E_INCOMPLETE_STRING                    ' E_INCOMPLETE_STRING
+    E_FLASH_BAD_FILE_LENGTH = fs.E_BAD_FILE_LENGTH                      ' E_BAD_FILE_LENGTH
+    E_FLASH_BAD_SEEK_ARG    = fs.E_BAD_SEEK_ARG                         ' E_BAD_SEEK_ARG
+
+    ' The object's own codes, -90 and below
+    E_TOO_MANY_FILES        = -90                                       ' every handle of this object is in use
+    E_NOT_A_DIR_HANDLE      = -93                                       ' the handle is open as the other kind: a file for a directory call, or a directory for a file call
+    E_FLASH_NO_HANDLE       = E_TOO_MANY_FILES                          ' E_TOO_MANY_FILES
+
+CON ' ---- Handle Table ----
+    ' The kind of each slot of the handle table:
+    '  KIND_FREE     - the slot holds no handle
+    '  KIND_RESERVED - an open() or close() of this slot is under way in one cog; the slot is not an open handle
+    '  KIND_FILE     - the slot is an open file; slotFsHandle holds the driver's handle
+    '  KIND_DIR      - the slot is an open directory
+    #0, KIND_FREE, KIND_RESERVED, KIND_FILE, KIND_DIR
+
+    ' How the file of a KIND_FILE slot was opened, set from the open mode:
+    '  ACCESS_READ   - "r": read only; the driver keeps a seek position
+    '  ACCESS_APPEND - "w" or "a": every write is at the end, so the position is the file's size
+    '  ACCESS_MODIFY - "r+" or "w+": read, write and seek; the driver keeps a seek position
+    #0, ACCESS_READ, ACCESS_APPEND, ACCESS_MODIFY
+
+    NO_LOCK                 = -1                                        ' objLock and objLockCandidate before a lock is created
+    NO_COG                  = -1                                        ' tableChangeCog when no table change runs; init() when it fails
+    NOT_OPEN                = -1                                        ' a driver handle not yet taken from a slot
+    COG_SLOTS               = 8                                         ' entries of a table with one entry for each cog
+    LOCK_SETTLE_MS          = 10                                        ' time a cog creating the first lock waits for other cogs doing the same
+
+    ' The driver's LIB_VERSION holds its version as three decimal digits: major, minor, patch
+    LIB_DIGIT_BASE          = 10
+    FS_MAJOR                = fs.LIB_VERSION / (LIB_DIGIT_BASE * LIB_DIGIT_BASE)
+    FS_MINOR                = fs.LIB_VERSION / LIB_DIGIT_BASE // LIB_DIGIT_BASE
+    FS_PATCH                = fs.LIB_VERSION // LIB_DIGIT_BASE
+    VERSION_MAJOR_UNIT      = 1_00_00                                   ' version(): major * 10000 + minor * 100 + patch
+    VERSION_MINOR_UNIT      = 1_00
+    FS_CORE_VERSION         = FS_MAJOR * VERSION_MAJOR_UNIT + FS_MINOR * VERSION_MINOR_UNIT + FS_PATCH
+
+OBJ
+    fs : "flash_fs" | MAX_FILES_OPEN = MAX_FLASH_BUFFERS, FIRST_BLOCK = FS_FIRST_BLOCK, LAST_BLOCK = FS_LAST_BLOCK, HANDLE_BASE = FS_HANDLE_BASE
+
+DAT ' ---- Object State ----
+
+    ' The object's lock guards the handle table. It is never held across a driver call that waits on
+    ' the driver's lock: under it the object calls only fs.mounted(), which reads one long.
+    objLock             LONG    NO_LOCK                                 ' the object's hub lock, kept for the life of the run once created
+    objLockCandidate    LONG    NO_LOCK                                 ' the lock the latest cog creating the first lock proposed
+    tableChangeCog      LONG    NO_COG                                  ' the cog running a mount(), unmount() or format(), or NO_COG
+
+    cogError            LONG    0[COG_SLOTS]                            ' error(): the last code of each cog's call
+
+    ' The handle table: the handle is the index of its slot
+    slotKind            BYTE    KIND_FREE[MAX_OPEN_FILES]               ' KIND_FREE, KIND_RESERVED, KIND_FILE or KIND_DIR
+    slotAccess          BYTE    ACCESS_READ[MAX_OPEN_FILES]             ' ACCESS_READ, ACCESS_APPEND or ACCESS_MODIFY, for a KIND_FILE slot
+    slotFsHandle        LONG    0[MAX_OPEN_FILES]                       ' the driver's handle of a KIND_FILE slot
+
+    ' versionStr(): the driver's version as "major.minor.patch", built from its LIB_VERSION
+    versionText         BYTE    "0" + FS_MAJOR, ".", "0" + FS_MINOR, ".", "0" + FS_PATCH, 0
+
+CON ' ---- Lifecycle Methods ----
+
+PUB init() : callerCog | status
+'' Prepare the object for use: create its lock if no cog has created it yet
+'' -- the object has no cog of its own: it runs in the cog that calls it
+'' -- calling init() is optional, as mount() creates the lock too
+''
+'' @returns callerCog - the ID of the calling cog (0-7), or -1 when no hub lock was free (error()
+'' .. then holds E_NO_LOCK_AVAIL)
+
+' Local Variables:
+' @local status - SUCCESS, or E_NO_LOCK_AVAIL when no lock could be created
+
+    status := ensure_object_lock()
+    if status == SUCCESS
+        callerCog := COGID()
+    else
+        callerCog := NO_COG
+    set_error(status)
+
+PUB stop()
+'' Unmount the flash if it is mounted; error() then holds what unmount() returned
+'' -- no cog is stopped, and the object's lock is kept for the next mount()
+''
+
+    if fs.mounted()
+        unmount()
+    else
+        set_error(SUCCESS)
+
+PUB mount() : status | bWasMounted
+'' Mount the flash so it is ready to use
+'' -- the first mount() or init() of the run creates the object's lock
+'' -- a flash that is already mounted is left as it is: its files stay open and the call returns
+''    SUCCESS
+'' -- a mount of an unmounted flash frees every handle of the object
+'' -- damage a power loss or a flash error left is repaired, and E_BAD_BLOCKS_REMOVED is returned
+''
+'' @returns status - SUCCESS, or E_BAD_BLOCKS_REMOVED when damaged blocks were removed,
+'' .. E_NO_LOCK_AVAIL when no hub lock was free,
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish in time (the flash stays unmounted),
+'' .. E_NO_HANDLE when MAX_FLASH_BUFFERS is below 1, E_BAD_HANDLE when FS_HANDLE_BASE is not 0 or 1
+
+' Local Variables:
+' @local bWasMounted - TRUE when the flash was mounted before this call
+
+    status := ensure_object_lock()
+    if status == SUCCESS
+        begin_table_change()
+        bWasMounted := fs.mounted()
+        status := fs.mount()                                            ' outside the object's lock: it waits on the driver's lock
+        end_table_change(NOT bWasMounted)                               ' an unmounted flash holds no open file, so no slot left from before is open
+    set_error(status)
+
+PUB unmount() : status
+'' Commit every open file and free every handle, so the flash can be powered off
+'' -- every file open for writing is committed before its handle is freed; every directory
+''    handle is freed
+'' -- no other call reaches the flash until the next mount(), and each returns E_NOT_MOUNTED
+''
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash was not mounted,
+'' .. E_DRIVE_FULL when a file could not be committed for lack of a free block (every handle is
+''    still freed),
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+    status := ensure_object_lock()
+    if status == SUCCESS
+        begin_table_change()
+        status := fs.unmount()                                          ' outside the object's lock: it waits on the driver's lock
+        end_table_change(TRUE)                                          ' the driver has freed every handle on every path
+    else
+        status := fs.unmount()                                          ' with no lock no handle was ever opened here: only the driver has files to commit
+    set_error(status)
+
+PUB mounted() : bMounted
+'' Tell whether the flash is mounted
+'' -- does not change error()
+''
+'' @returns bMounted - TRUE when the flash is mounted, FALSE when it is not
+
+    bMounted := fs.mounted()
+
+PUB canMount() : bMountable | status
+'' Check the whole flash to tell whether mount() would change nothing, without changing any block
+'' -- a flash that is already mounted would not be changed, so the answer is TRUE
+'' -- FALSE with error() E_BAD_BLOCKS_REMOVED: mount() would remove damaged data
+'' -- FALSE with error() SUCCESS: mount() would only tidy up a move a power loss interrupted
+'' -- FALSE with error() E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT, E_NO_HANDLE or E_BAD_HANDLE: the check
+''    could not be made
+''
+'' @returns bMountable - TRUE when mount() would change nothing, FALSE otherwise
+
+' Local Variables:
+' @local status - the driver's code for the check
+
+    bMountable := fs.can_mount()
+    status := fs.error()                                                ' the driver's code for the check, unchanged
+    set_error(status)
+
+PUB format() : status
+'' Format the flash and mount it again: every file is removed
+'' -- every handle of the object is freed, file and directory alike; data a file held that was
+''    not yet on the flash is lost
+'' -- the flash is mounted when format() returns SUCCESS
+''
+'' @returns status - SUCCESS, or E_BAD_BLOCKS_REMOVED when damaged blocks were found and fixed,
+'' .. E_NO_LOCK_AVAIL when no hub lock was free,
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish in time (the flash is left unmounted),
+'' .. E_NO_HANDLE when MAX_FLASH_BUFFERS is below 1, E_BAD_HANDLE when FS_HANDLE_BASE is not 0 or 1
+''    (no block is changed)
+
+    status := ensure_object_lock()
+    if status == SUCCESS
+        begin_table_change()
+        status := fs.format()                                           ' outside the object's lock: it waits on the driver's lock
+        end_table_change(TRUE)                                          ' the driver abandons every handle it holds
+    set_error(status)
+
+PUB version() : flashVersion
+'' Return the version of the flash driver this object runs on, as major * 10000 + minor * 100 +
+'' patch (20100 is 2.1.0)
+'' -- this object's own version is the constant OBJECT_VERSION
+''
+'' @returns flashVersion - the driver's version
+
+    flashVersion := FS_CORE_VERSION
+    set_error(SUCCESS)
+
+PUB versionStr() : p_str
+'' Return the version of the flash driver this object runs on, as a "major.minor.patch" zstring
+''
+'' @returns p_str - address of the zstring, for example "2.1.0"
+
+    p_str := @versionText
+    set_error(SUCCESS)
+
+PUB serial_number() : sn_hi, sn_lo | status
+'' Return the 64-bit unique ID of the flash chip
+''
+'' @returns sn_hi - the high 32 bits of the ID (0 when the call fails)
+'' @returns sn_lo - the low 32 bits of the ID (0 when the call fails; error() then holds
+'' .. E_NOT_MOUNTED)
+
+' Local Variables:
+' @local status - the driver's code for the call
+
+    sn_hi, sn_lo := fs.serial_number()
+    status := fs.error()                                                ' the driver's code for the call, unchanged
+    set_error(status)
+
+PUB stats() : used_blocks, free_blocks, file_count | status
+'' Return the flash's block counts and the number of files on it
+'' -- the counts are for the whole flash: file_count counts every file, in every folder
+''
+'' @returns used_blocks - the blocks in use, or E_NOT_MOUNTED when the flash is not mounted
+'' @returns free_blocks - the free blocks (0 when the call fails)
+'' @returns file_count - the files on the flash (0 when the call fails)
+
+' Local Variables:
+' @local status - the driver's code for the call
+
+    used_blocks, free_blocks, file_count := fs.stats()
+    status := fs.error()                                                ' the driver's code for the call, unchanged
+    set_error(status)
+
+PUB freeSpace() : free_count | status
+'' Return the number of free blocks on the flash
+''
+'' @returns free_count - the free blocks, or 0 when the call fails (error() then holds
+'' .. E_NOT_MOUNTED)
+
+' Local Variables:
+' @local status - the driver's code for the call
+
+    _, free_count, _ := fs.stats()
+    status := fs.error()                                                ' the driver's code for the call, unchanged
+    set_error(status)
+
+CON ' ---- File Methods ----
+
+PUB open(p_filename, mode) : handle | status
+'' Open a file in a mode and return its handle
+'' -- the handle is 0 .. MAX_OPEN_FILES - 1, from the pool that files and directories share
+'' -- a file with no contents does not exist: a "w" or "w+" file closed with nothing written leaves
+''    no file, and an existing file of that name is deleted
+''
+'' @param p_filename - address of a zstring containing the filename, "/"-separated
+'' @param mode - the mode in which to open the file:
+'' -- "r" or FILEMODE_READ reads an existing file
+'' -- "w" or FILEMODE_WRITE writes a new file, which replaces any file of the name when closed
+'' -- "a" or FILEMODE_APPEND appends to a file, or makes a new one as "w" does
+'' -- %"r+" or FILEMODE_READ_EXTENDED reads, seeks and modifies an existing file in place
+'' -- %"w+" or FILEMODE_WRITE_EXTENDED is "w" with reading, seeking and rewriting
+'' @returns handle - the handle of the open file, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when the name is null, empty or longer than 127 characters,
+'' .. E_TOO_MANY_FILES when every handle of the object is in use,
+'' .. E_NO_HANDLE when MAX_FLASH_BUFFERS files are open already,
+'' .. E_FILE_MODE when the mode is not valid,
+'' .. E_FILE_NOT_FOUND when the file does not exist ("r" and "r+"),
+'' .. E_FILE_OPEN when the file is open already,
+'' .. E_DRIVE_FULL when the flash has no room for a new file (any mode but "r"),
+'' .. E_NO_LOCK_AVAIL when the object's lock did not exist and no hub lock was free
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no handle is returned
+
+    handle, status := open_slot(p_filename, mode, 0, FALSE)
+    set_error(status)
+
+PUB open_circular(p_filename, mode, max_file_length) : handle | status
+'' Open a circular file, which keeps its newest max_file_length bytes, and return its handle
+'' -- when the file is committed by close() or flush(), the oldest bytes beyond the limit are
+''    removed from its start
+''
+'' @param p_filename - address of a zstring containing the filename, "/"-separated
+'' @param mode - "a" or FILEMODE_APPEND to append to a circular file (made if it does not exist),
+'' .. or "r" or FILEMODE_READ to read one; any other mode is E_FILE_MODE
+'' @param max_file_length - the most bytes the file keeps (1 or more)
+'' @returns handle - the handle of the open file, or a code as open() returns them, or
+'' .. E_BAD_FILE_LENGTH when max_file_length is zero or negative
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no handle is returned
+
+    handle, status := open_slot(p_filename, mode, max_file_length, TRUE)
+    set_error(status)
+
+PUB openFileRead(p_path) : handle | status
+'' Open an existing file for reading and return its handle: open() in mode "r"
+''
+'' @param p_path - address of a zstring containing the filename, "/"-separated
+'' @returns handle - the handle of the open file, or a code as open() returns them
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no handle is returned
+
+    handle, status := open_slot(p_path, FILEMODE_READ, 0, FALSE)
+    set_error(status)
+
+PUB openFileWrite(p_path) : handle | status
+'' Open a file for writing and return its handle: open() in mode "w", so the file replaces any file
+'' of the name when it is closed
+''
+'' @param p_path - address of a zstring containing the filename, "/"-separated
+'' @returns handle - the handle of the open file, or a code as open() returns them
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no handle is returned
+
+    handle, status := open_slot(p_path, FILEMODE_WRITE, 0, FALSE)
+    set_error(status)
+
+PUB createFileNew(p_path) : handle | status
+'' Create a file for writing and return its handle: open() in mode "w", so the file replaces any
+'' file of the name when it is closed
+''
+'' @param p_path - address of a zstring containing the filename, "/"-separated
+'' @returns handle - the handle of the open file, or a code as open() returns them
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no handle is returned
+
+    handle, status := open_slot(p_path, FILEMODE_WRITE, 0, FALSE)
+    set_error(status)
+
+PUB create_file(p_filename, fill_value, byte_count) : status | pName
+'' Make a file of byte_count bytes, each fill_value; open it with %"r+" to rewrite its contents
+'' -- the flash must have room for the whole file; without it nothing of the file is written
+''
+'' @param p_filename - address of a zstring containing the filename, "/"-separated
+'' @param fill_value - the value of every byte of the new file
+'' @param byte_count - the length of the file in bytes (1 or more)
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_FILENAME when the name is null, empty or longer than 127 characters,
+'' .. E_BAD_FILE_LENGTH when byte_count is zero or negative,
+'' .. E_FILE_OPEN when the file is open,
+'' .. E_FILE_EXISTS when the file exists,
+'' .. E_DRIVE_FULL when the flash has no room for the file,
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+' Local Variables:
+' @local pName - the stored name the path resolves to
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        pName, status := resolve_path(p_filename)
+        if status == SUCCESS
+            status := fs.create_file(pName, fill_value, byte_count)    ' the driver's status, as it returned it
+    set_error(status)
+
+PUB close(handle) : status
+'' Close an open file: commit what was written, then free the handle
+'' -- a "w" or "w+" file replaces any existing file of the same name now; closed with nothing
+''    written, it leaves no file
+'' -- the handle is freed whatever the status
+''
+'' @param handle - the handle of an open file
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_HANDLE when the handle is not an open handle,
+'' .. E_NOT_A_DIR_HANDLE when the handle is open as a directory (the directory stays open),
+'' .. E_DRIVE_FULL when the flash has no free block for the commit,
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+    status := close_slot(handle)
+    set_error(status)
+
+PUB closeFileHandle(handle) : status
+'' Close an open file: close() under its other name
+''
+'' @param handle - the handle of an open file
+'' @returns status - SUCCESS, or a code as close() returns them
+
+    status := close_slot(handle)
+    set_error(status)
+
+PUB flush(handle) : status
+'' Commit what was written to an open file, and keep it open at the same position
+'' -- a handle with nothing written since it was opened or last flushed is left as it is
+'' -- a "w+" file is committed, replacing any existing file of the same name
+'' -- a "w" or "a" file that cannot be committed for lack of a free block stays open as it was,
+''    so a later flush() or close() commits it once a block is free
+''
+'' @param handle - the handle of an open file
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted,
+'' .. E_BAD_HANDLE when the handle is not an open handle,
+'' .. E_NOT_A_DIR_HANDLE when the handle is open as a directory,
+'' .. E_FILE_MODE when the file is open for reading only,
+'' .. E_DRIVE_FULL when the file could not be committed for lack of a free block (it stays open),
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
+
+    status := flush_slot(handle)
+    set_error(status)
+
+PUB syncHandle(handle) : status
+'' Commit what was written to an open file, and keep it open: flush() under its other name
+''
+'' @param handle - the handle of an open file
+'' @returns status - SUCCESS, or a code as flush() returns them
+
+    status := flush_slot(handle)
+    set_error(status)
+
+PUB syncAllHandles() : status | slotIdx, fsHndl, access, slotStatus, flushStatus
+'' Commit what was written to every file open for writing ("w", "a", "r+" and "w+"); each stays open
+'' -- every such file is flushed, and the first failure is the status returned
+''
+'' @returns status - SUCCESS, or E_NOT_MOUNTED when the flash is not mounted, or the first code a
+'' .. flush returned, as flush() returns them
+
+' Local Variables:
+' @local slotIdx - the slot being flushed
+' @local fsHndl - the driver's handle of the file in that slot
+' @local access - how that file was opened
+' @local slotStatus - SUCCESS when the slot holds an open file
+' @local flushStatus - what the flush of that file returned
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        status := SUCCESS
+        repeat MAX_OPEN_FILES with slotIdx
+            fsHndl, access, slotStatus := lookup_file_slot(slotIdx)
+            if slotStatus == SUCCESS AND access <> ACCESS_READ          ' a file open for reading has nothing to commit
+                flushStatus := fs.flush(fsHndl)                         ' outside the object's lock: it waits on the driver's lock
+                if flushStatus <> SUCCESS AND status == SUCCESS
+                    status := flushStatus                               ' the first failure, as the driver returned it; every file is still flushed
+    set_error(status)
+
+PUB readHandle(handle, p_buffer, count) : bytes_read | status, fsHndl
+'' Read up to count bytes from an open file into p_buffer
+'' -- fewer than count bytes are read at the end of the file; error() then holds E_END_OF_FILE
+''
+'' @param handle - the handle of an open file
+'' @param p_buffer - address of the buffer that receives the bytes
+'' @param count - the most bytes to read (0 reads nothing and is not an error)
+'' @returns bytes_read - the bytes read, or E_NOT_MOUNTED, E_BAD_HANDLE or E_NOT_A_DIR_HANDLE when
+'' .. the handle cannot be used; a read the driver stops returns the bytes read so far and error()
+'' .. holds why: E_END_OF_FILE, E_FILE_MODE (not open for reading), E_BAD_FILE_LENGTH (count is
+'' .. negative), E_DRIVE_FULL or E_FLASH_TIMEOUT (a modified "r+"/"w+" block was not rewritten)
+
+' Local Variables:
+' @local status - SUCCESS, or the reason the read stopped
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        bytes_read := fs.read(fsHndl, p_buffer, count)
+        status := fs.error()                                            ' the driver's code for the read, unchanged
+    else
+        bytes_read := status
+    set_error(status)
+
+PUB writeHandle(handle, p_buffer, count) : bytes_written | status, fsHndl
+'' Write count bytes from p_buffer to an open file
+'' -- a write that stops part-way returns the bytes written so far, and error() holds why
+''
+'' @param handle - the handle of an open file
+'' @param p_buffer - address of the bytes to write
+'' @param count - the bytes to write (0 writes nothing and is not an error)
+'' @returns bytes_written - the bytes written, or the code when none were: E_NOT_MOUNTED,
+'' .. E_BAD_HANDLE, E_NOT_A_DIR_HANDLE, E_FILE_MODE (not open for writing), E_BAD_FILE_LENGTH
+'' .. (count is negative), E_DRIVE_FULL (no free block for the next byte) or E_FLASH_TIMEOUT
+
+' Local Variables:
+' @local status - SUCCESS, or the reason the write stopped
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        bytes_written := fs.write(fsHndl, p_buffer, count)
+        status := fs.error()                                            ' the driver's code for the write, unchanged
+    else
+        bytes_written := status
+    set_error(status)
+
+PUB seekHandle(handle, position) : status | fsHndl
+'' Move the position in an open file to a byte position from its start
+''
+'' @param handle - the handle of an open file
+'' @param position - the position from the start of the file (POSX moves to the end)
+'' @returns status - SUCCESS, or a code as seek() returns them
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        fs.seek(fsHndl, position, SK_FILE_START)
+        status := fs.error()                                            ' the driver's code for the seek, unchanged
+    set_error(status)
+
+PUB seek(handle, position, whence) : end_position | status
+'' Move the position in an open file, from its start or from the current position
+'' -- only files open with "r", "r+" or "w+" can seek
+'' -- in "r+" and "w+" a modified block is rewritten before the seek leaves it
+''
+'' @param handle - the handle of an open file
+'' @param position - the position from the start (SK_FILE_START; POSX moves to the end), or the
+'' .. bytes to move from the current position (SK_CURRENT_POSN, may be negative)
+'' @param whence - SK_FILE_START or SK_CURRENT_POSN
+'' @returns end_position - the new position from the start of the file, or E_NOT_MOUNTED,
+'' .. E_BAD_HANDLE, E_NOT_A_DIR_HANDLE, E_BAD_SEEK_ARG (whence is neither origin), E_FILE_MODE
+'' .. (the mode cannot seek), E_FILE_SEEK (past either end of the file), E_DRIVE_FULL or
+'' .. E_FLASH_TIMEOUT (a modified block was not rewritten; the position is unchanged)
+
+' Local Variables:
+' @local status - SUCCESS, or the reason the position was not set
+
+    end_position, status := seek_slot(handle, position, whence)
+    set_error(status)
+
+PUB flashSeek(handle, position, whence) : end_position | status
+'' Move the position in an open file: seek() under its other name
+''
+'' @param handle - the handle of an open file
+'' @param position - the position from the start (SK_FILE_START; POSX moves to the end), or the
+'' .. bytes to move from the current position (SK_CURRENT_POSN, may be negative)
+'' @param whence - SK_FILE_START or SK_CURRENT_POSN
+'' @returns end_position - the new position from the start of the file, or a code as seek()
+'' .. returns them
+
+' Local Variables:
+' @local status - SUCCESS, or the reason the position was not set
+
+    end_position, status := seek_slot(handle, position, whence)
+    set_error(status)
+
+PUB tellHandle(handle) : position | status, fsHndl, access
+'' Return the position in an open file, in every mode, leaving it where it is
+'' -- "w" and "a" write only at the end, so the position is the file's size
+'' -- in "r+" and "w+" a modified block can be rewritten, as a read at that position would rewrite
+''    it
+''
+'' @param handle - the handle of an open file
+'' @returns position - the position from the start of the file, or E_NOT_MOUNTED, E_BAD_HANDLE,
+'' .. E_NOT_A_DIR_HANDLE, E_DRIVE_FULL or E_FLASH_TIMEOUT (a modified block was not rewritten)
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no position is returned
+' @local fsHndl - the driver's handle of the file
+' @local access - how the file was opened
+
+    fsHndl, access, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        position, status := position_in_file(fsHndl, access)
+    if status <> SUCCESS
+        position := status
+    set_error(status)
+
+PUB eofHandle(handle) : is_eof | status, fsHndl, access, position, fileSize
+'' Tell whether the position in an open file is at its end, leaving the position where it is
+'' -- a "w" or "a" file is always at its end
+'' -- E_BAD_HANDLE has the value of TRUE: when the result is TRUE, error() tells the two apart
+''
+'' @param handle - the handle of an open file
+'' @returns is_eof - TRUE at the end of the file, FALSE before it, or E_NOT_MOUNTED, E_BAD_HANDLE,
+'' .. E_NOT_A_DIR_HANDLE, E_DRIVE_FULL or E_FLASH_TIMEOUT (a modified block was not rewritten)
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no answer is returned
+' @local fsHndl - the driver's handle of the file
+' @local access - how the file was opened
+' @local position - the position in the file
+' @local fileSize - the size of the file
+
+    fsHndl, access, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        position, status := position_in_file(fsHndl, access)
+    if status == SUCCESS
+        fileSize := fs.file_size_for_handle(fsHndl)
+        status := fs.error()                                            ' the driver's code for the size, unchanged
+    if status == SUCCESS
+        is_eof := position >= fileSize
+    else
+        is_eof := status
+    set_error(status)
+
+PUB fileSizeHandle(handle) : size | status, fsHndl
+'' Return the size of an open file, in every mode, counting bytes written and not yet on the flash
+''
+'' @param handle - the handle of an open file
+'' @returns size - the size in bytes, or E_NOT_MOUNTED, E_BAD_HANDLE or E_NOT_A_DIR_HANDLE
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no size is returned
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        size := fs.file_size_for_handle(fsHndl)
+        status := fs.error()                                            ' the driver's code for the size, unchanged
+    else
+        size := status
+    set_error(status)
+
+CON ' ---- Byte, Word, Long and String Methods ----
+
+PUB wr_byte(handle, byte_value) : status | fsHndl
+'' Write a byte to an open file
+''
+'' @param handle - the handle of an open file
+'' @param byte_value - the byte to write (its low 8 bits)
+'' @returns status - SUCCESS, or E_NOT_MOUNTED, E_BAD_HANDLE, E_NOT_A_DIR_HANDLE, E_FILE_MODE (not
+'' .. open for writing), E_DRIVE_FULL (no free block for the byte) or E_FLASH_TIMEOUT
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        status := fs.wr_byte(fsHndl, byte_value)                        ' the driver's status, as it returned it
+    set_error(status)
+
+PUB wr_word(handle, word_value) : status | fsHndl
+'' Write a WORD (16 bits, little-endian) to an open file
+'' -- a write that stops part-way returns the reason; the bytes already written stay in the file
+''
+'' @param handle - the handle of an open file
+'' @param word_value - the WORD to write (its low 16 bits)
+'' @returns status - SUCCESS, or a code as wr_byte() returns them
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        status := fs.wr_word(fsHndl, word_value)                        ' the driver's status, as it returned it
+    set_error(status)
+
+PUB wr_long(handle, long_value) : status | fsHndl
+'' Write a LONG (32 bits, little-endian) to an open file
+'' -- a write that stops part-way returns the reason; the bytes already written stay in the file
+''
+'' @param handle - the handle of an open file
+'' @param long_value - the LONG to write
+'' @returns status - SUCCESS, or a code as wr_byte() returns them
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        status := fs.wr_long(fsHndl, long_value)                        ' the driver's status, as it returned it
+    set_error(status)
+
+PUB wr_str(handle, p_str) : status | fsHndl
+'' Write a zstring, with its terminator, to an open file
+'' -- a write that stops part-way returns the reason; the bytes already written stay in the file
+''
+'' @param handle - the handle of an open file
+'' @param p_str - address of the zstring to write
+'' @returns status - SUCCESS, or a code as wr_byte() returns them
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        status := fs.wr_str(fsHndl, p_str)                              ' the driver's status, as it returned it
+    set_error(status)
+
+PUB rd_byte(handle) : byte_value | status, fsHndl
+'' Read the next byte from an open file
+''
+'' @param handle - the handle of an open file
+'' @returns byte_value - the byte (0-255), or E_NOT_MOUNTED, E_BAD_HANDLE, E_NOT_A_DIR_HANDLE,
+'' .. E_FILE_MODE (not open for reading), E_END_OF_FILE, E_DRIVE_FULL or E_FLASH_TIMEOUT (a
+'' .. modified "r+"/"w+" block was not rewritten)
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no byte was read
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        byte_value := fs.rd_byte(fsHndl)
+        status := fs.error()                                            ' the driver's code for the read, unchanged
+    else
+        byte_value := status
+    set_error(status)
+
+PUB rd_word(handle) : word_value | status, fsHndl
+'' Read the next WORD (16 bits, little-endian) from an open file
+''
+'' @param handle - the handle of an open file
+'' @returns word_value - the WORD (0-65535), or a code as rd_byte() returns them (E_END_OF_FILE
+'' .. when fewer than 2 bytes were left)
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no WORD was read
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        word_value := fs.rd_word(fsHndl)
+        status := fs.error()                                            ' the driver's code for the read, unchanged
+    else
+        word_value := status
+    set_error(status)
+
+PUB rd_long(handle) : long_value | status, fsHndl
+'' Read the next LONG (32 bits, little-endian) from an open file
+'' -- every LONG is a valid value, so a failure returns 0: check error() before using the value
+''
+'' @param handle - the handle of an open file
+'' @returns long_value - the LONG, or 0 when it fails; error() then holds a code as rd_byte()
+'' .. returns them (E_END_OF_FILE when fewer than 4 bytes were left)
+
+' Local Variables:
+' @local status - SUCCESS, or the reason no LONG was read
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        long_value := fs.rd_long(fsHndl)
+        status := fs.error()                                            ' the driver's code for the read, unchanged
+    else
+        long_value := 0
+    set_error(status)
+
+PUB rd_str(handle, p_str, count) : bytes_read | status, fsHndl
+'' Read a zstring from an open file into the buffer at p_str
+'' -- the string placed in the buffer is always zero terminated (when count is at least 1)
+'' -- a failure returns the characters placed so far (0 when none): check error() before using
+''    the string
+''
+'' @param handle - the handle of an open file
+'' @param p_str - address of the buffer that receives the zstring
+'' @param count - the size of that buffer in bytes, terminator included (0 reads nothing and is not
+'' .. an error)
+'' @returns bytes_read - the characters placed in the buffer, not counting the terminator; error()
+'' .. holds E_TRUNCATED_STRING when the buffer filled before the terminator, E_INCOMPLETE_STRING
+'' .. when the file ended before it, or a code as rd_byte() returns them, or E_BAD_FILE_LENGTH
+'' .. when count is negative
+
+' Local Variables:
+' @local status - SUCCESS, or the reason the string is not whole
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        bytes_read := fs.rd_str(fsHndl, p_str, count)
+        status := fs.error()                                            ' the driver's code for the read, unchanged
+    else
+        bytes_read := 0
+    set_error(status)
+
+CON ' ---- Error Methods ----
+
+PUB error() : status
+'' Return the code of the most recent call the calling cog made
+'' -- each cog has its own error(); error(), string_for_error() and mounted() leave it as it was
+''
+'' @returns status - the latest code (SUCCESS, for no error)
+
+    status := cogError[COGID()]
+
+PUB string_for_error(status) : p_interpretation
+'' Return the address of a zstring that describes an error code
+'' -- a driver code gives the driver's text; a code neither defines gives the driver's text for an
+''    unknown code
+'' -- does not change error()
+''
+'' @param status - the error code to describe
+'' @returns p_interpretation - address of the zstring that describes the code
+
+    case status
+        E_TOO_MANY_FILES:   p_interpretation := @"E_TOO_MANY_FILES: Every handle of the folder object is in use"
+        E_NOT_A_DIR_HANDLE: p_interpretation := @"E_NOT_A_DIR_HANDLE: The handle is open as the other kind, file or directory"
+        other:              p_interpretation := fs.string_for_error(status)
+
+CON ' ---- Lock and Table Change ----
+
+PRI ensure_object_lock() : status | newLock
+' Create the object's lock when no cog has yet, and tell whether it exists
+' -- each cog that finds no lock creates one and proposes it in objLockCandidate, then waits LOCK_SETTLE_MS for any
+'    other cog doing the same; the proposal still in place after that wait becomes objLock, and every other cog
+'    returns its own lock to the hub
+' -- objLock is written once, and only after the wait, so a cog that finds it set uses it at once
+' -- a cog whose proposal was replaced waits until the cog that replaced it publishes its lock
+'
+' @returns status - SUCCESS when objLock holds the lock, or E_NO_LOCK_AVAIL when no hub lock was free
+
+' Local Variables:
+' @local newLock - the lock the hub gave this cog, negative when none was free
+
+    if objLock == NO_LOCK
+        newLock := LOCKNEW()
+        if newLock >= 0
+            objLockCandidate := newLock                                 ' propose this cog's lock
+        waitms(LOCK_SETTLE_MS)                                          ' let every cog creating the first lock propose its own
+        if newLock >= 0
+            if objLock == NO_LOCK AND objLockCandidate == newLock
+                objLock := newLock                                      ' the last proposal stands
+            else
+                LOCKRET(newLock)                                        ' another cog's proposal stands
+        repeat while objLock == NO_LOCK AND objLockCandidate <> NO_LOCK AND objLockCandidate <> newLock
+
+    if objLock == NO_LOCK
+        status := E_NO_LOCK_AVAIL
+    else
+        status := SUCCESS
+
+PRI begin_table_change() | bClaimed, bDrained, scanIdx
+' Start a mount(), unmount() or format(): wait until no other one runs and claim the table change, then wait until
+' no open() or close() is under way
+' -- while the change runs no slot can be reserved, so the driver call it makes sees no open() or close() of this
+'    object part-way through, and end_table_change() frees the slots without racing one
+' -- the object's lock is held only to read and write the table, never while waiting for the change or a slot
+
+' Local Variables:
+' @local bClaimed - TRUE once this cog holds the table change
+' @local bDrained - TRUE once no slot is KIND_RESERVED
+' @local scanIdx - the slot being checked
+
+    bClaimed := FALSE
+    repeat until bClaimed
+        repeat until LOCKTRY(objLock)
+        if tableChangeCog == NO_COG
+            tableChangeCog := COGID()
+            bClaimed := TRUE
+        LOCKREL(objLock)
+
+    bDrained := FALSE
+    repeat until bDrained
+        repeat until LOCKTRY(objLock)
+        bDrained := TRUE
+        repeat MAX_OPEN_FILES with scanIdx
+            if slotKind[scanIdx] == KIND_RESERVED
+                bDrained := FALSE                                       ' an open() or close() is still in its driver call
+        LOCKREL(objLock)
+
+PRI end_table_change(bFreeEverySlot)
+' End the table change this cog holds, first freeing every slot when the driver no longer holds any file open
+'
+' @param bFreeEverySlot - TRUE to free every slot of the table, file and directory alike
+
+    repeat until LOCKTRY(objLock)
+    if bFreeEverySlot
+        bytefill(@slotKind, KIND_FREE, MAX_OPEN_FILES)
+    tableChangeCog := NO_COG
+    LOCKREL(objLock)
+
+CON ' ---- Handle Slots ----
+
+PRI reserve_free_slot() : slotIdx | bDecided, scanIdx
+' Reserve a free slot of the handle table for an open() that has yet to call the driver
+' -- a cog waits while a table change runs; otherwise the scan and the reservation are one hold of the object's
+'    lock, so two cogs never reserve one slot, and a cog that finds no free slot returns at once
+' -- the flash is checked again under the lock: no slot is reserved while it is not mounted
+'
+' @returns slotIdx - the reserved slot, or E_NOT_MOUNTED when the flash is not mounted, or E_TOO_MANY_FILES when
+' .. no slot is free
+
+' Local Variables:
+' @local bDecided - TRUE once no table change runs and the slot is reserved or refused
+' @local scanIdx - the slot being checked
+
+    slotIdx := E_TOO_MANY_FILES
+    bDecided := FALSE
+    repeat until bDecided
+        repeat until LOCKTRY(objLock)
+        if tableChangeCog == NO_COG
+            bDecided := TRUE
+            ifnot fs.mounted()
+                slotIdx := E_NOT_MOUNTED
+            else
+                repeat MAX_OPEN_FILES with scanIdx
+                    if slotKind[scanIdx] == KIND_FREE
+                        slotKind[scanIdx] := KIND_RESERVED
+                        slotIdx := scanIdx
+                        quit
+        LOCKREL(objLock)
+
+PRI claim_open_slot(handle, wantKind) : fsHndl, status | bDecided
+' Take an open slot of the kind a call needs out of use while the call runs in the driver: the slot becomes
+' KIND_RESERVED, so a second close() of the same handle finds it not open
+' -- a cog waits while a table change runs; the check and the claim are one hold of the object's lock
+'
+' @param handle - the handle the caller gave
+' @param wantKind - the kind the call serves, KIND_FILE or KIND_DIR
+' @returns fsHndl - the driver's handle of a KIND_FILE slot, NOT_OPEN when the slot was not claimed
+' @returns status - SUCCESS when the slot is claimed, or E_NOT_MOUNTED, E_BAD_HANDLE or E_NOT_A_DIR_HANDLE
+
+' Local Variables:
+' @local bDecided - TRUE once no table change runs and the slot is claimed or refused
+
+    fsHndl := NOT_OPEN
+    status := E_BAD_HANDLE                                              ' with no lock no handle was ever opened here
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    elseif objLock <> NO_LOCK
+        bDecided := FALSE
+        repeat until bDecided
+            repeat until LOCKTRY(objLock)
+            if tableChangeCog == NO_COG
+                bDecided := TRUE
+                ifnot fs.mounted()
+                    status := E_NOT_MOUNTED
+                else
+                    status := check_handle(handle, wantKind)
+                    if status == SUCCESS
+                        fsHndl := slotFsHandle[handle]
+                        slotKind[handle] := KIND_RESERVED
+            LOCKREL(objLock)
+
+PRI lookup_file_slot(handle) : fsHndl, access, status
+' Find the driver's handle of an open file, for a call that leaves the table as it is
+' -- the check and the copy are one hold of the object's lock; the driver call that follows runs outside it
+'
+' @param handle - the handle the caller gave
+' @returns fsHndl - the driver's handle of the file, NOT_OPEN when the handle is not an open file
+' @returns access - how the file was opened: ACCESS_READ, ACCESS_APPEND or ACCESS_MODIFY
+' @returns status - SUCCESS, or E_NOT_MOUNTED, E_BAD_HANDLE or E_NOT_A_DIR_HANDLE
+
+    fsHndl := NOT_OPEN
+    access := ACCESS_READ
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    elseif objLock == NO_LOCK
+        status := E_BAD_HANDLE                                          ' with no lock no handle was ever opened here
+    else
+        repeat until LOCKTRY(objLock)
+        status := check_handle(handle, KIND_FILE)
+        if status == SUCCESS
+            fsHndl := slotFsHandle[handle]
+            access := slotAccess[handle]
+        LOCKREL(objLock)
+
+PRI check_handle(handle, wantKind) : status
+' Tell whether a handle is open as the kind a call serves; the caller holds the object's lock
+' -- a handle out of range, free or reserved is not open: E_BAD_HANDLE
+' -- an open handle of the other kind: E_NOT_A_DIR_HANDLE, for a file call and a directory call alike
+'
+' @param handle - the handle the caller gave
+' @param wantKind - the kind the call serves, KIND_FILE or KIND_DIR
+' @returns status - SUCCESS, E_BAD_HANDLE or E_NOT_A_DIR_HANDLE
+
+    status := E_BAD_HANDLE
+    if handle >= 0 AND handle < MAX_OPEN_FILES
+        case slotKind[handle]
+            KIND_FILE, KIND_DIR:
+                if slotKind[handle] == wantKind
+                    status := SUCCESS
+                else
+                    status := E_NOT_A_DIR_HANDLE
+
+PRI finalize_file_slot(slotIdx, fsHndl, access)
+' Make a slot this cog reserved an open file
+' -- a table change waits for every reserved slot, so the reservation is still this cog's
+'
+' @param slotIdx - the slot this cog reserved
+' @param fsHndl - the driver's handle of the file
+' @param access - how the file was opened: ACCESS_READ, ACCESS_APPEND or ACCESS_MODIFY
+
+    repeat until LOCKTRY(objLock)
+    slotFsHandle[slotIdx] := fsHndl
+    slotAccess[slotIdx] := access
+    slotKind[slotIdx] := KIND_FILE
+    LOCKREL(objLock)
+
+PRI free_slot(slotIdx)
+' Return a slot this cog reserved or claimed to the pool
+'
+' @param slotIdx - the slot this cog reserved or claimed
+
+    repeat until LOCKTRY(objLock)
+    slotKind[slotIdx] := KIND_FREE
+    LOCKREL(objLock)
+
+CON ' ---- File Operations ----
+
+PRI open_slot(p_filename, mode, max_file_length, bCircular) : handle, status | pName, slotIdx, fsHndl
+' Open a file in a slot: reserve the slot under the object's lock, open the file in the driver outside it, then
+' make the slot the open file, or free it when the driver's open failed
+'
+' @param p_filename - address of the zstring the caller gave
+' @param mode - the open mode the caller gave
+' @param max_file_length - the length a circular file keeps (bCircular only)
+' @param bCircular - TRUE to open a circular file with the driver's open_circular()
+' @returns handle - the slot of the open file, or the code in place of it
+' @returns status - SUCCESS, or the reason no handle is returned
+
+' Local Variables:
+' @local pName - the stored name the path resolves to
+' @local slotIdx - the slot reserved for the file, or the code when none was
+' @local fsHndl - the driver's handle of the file, or the driver's code when its open failed
+
+    ifnot fs.mounted()
+        status := E_NOT_MOUNTED
+    else
+        pName, status := resolve_path(p_filename)
+        if status == SUCCESS
+            status := ensure_object_lock()
+        if status == SUCCESS
+            slotIdx := reserve_free_slot()
+            if slotIdx < 0
+                status := slotIdx                                       ' no slot was reserved: E_NOT_MOUNTED or E_TOO_MANY_FILES
+            else
+                if bCircular                                            ' outside the object's lock: each open waits on the driver's lock
+                    fsHndl := fs.open_circular(pName, mode, max_file_length)
+                else
+                    fsHndl := fs.open(pName, mode)
+                if fsHndl < 0
+                    free_slot(slotIdx)                                  ' the reserved slot goes back to the pool
+                    status := fsHndl                                    ' the driver's code, as the driver returned it
+                else
+                    finalize_file_slot(slotIdx, fsHndl, access_for_mode(mode))
+
+    if status == SUCCESS
+        handle := slotIdx
+    else
+        handle := status                                                ' a failed open returns its code in place of a handle
+
+PRI access_for_mode(mode) : access
+' Tell how a file is opened from a mode the driver accepted
+' -- the driver refuses every mode but these, so any mode other than a read, write or append is %"r+" or %"w+"
+'
+' @param mode - the open mode the driver accepted
+' @returns access - ACCESS_READ, ACCESS_APPEND or ACCESS_MODIFY
+
+    case mode
+        "r", "R":           access := ACCESS_READ
+        "w", "W", "a", "A": access := ACCESS_APPEND
+        other:              access := ACCESS_MODIFY
+
+PRI close_slot(handle) : status | fsHndl
+' Close the file in a slot: claim the slot under the object's lock, close the file in the driver outside it, then
+' free the slot
+'
+' @param handle - the handle the caller gave
+' @returns status - SUCCESS, or the reason, as close() returns them
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, status := claim_open_slot(handle, KIND_FILE)
+    if status == SUCCESS
+        status := fs.close(fsHndl)                                      ' outside the object's lock; the driver's status as it returned it
+        free_slot(handle)                                               ' the driver frees its handle on every path, so the slot is freed too
+
+PRI flush_slot(handle) : status | fsHndl
+' Commit what was written to the file in a slot, which stays open
+'
+' @param handle - the handle the caller gave
+' @returns status - SUCCESS, or the reason, as flush() returns them
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        status := fs.flush(fsHndl)                                      ' outside the object's lock; the driver's status as it returned it
+
+PRI seek_slot(handle, position, whence) : end_position, status | fsHndl
+' Move the position in the file in a slot
+'
+' @param handle - the handle the caller gave
+' @param position - the position or the bytes to move, as seek() takes them
+' @param whence - SK_FILE_START or SK_CURRENT_POSN
+' @returns end_position - the new position, or the code in place of it
+' @returns status - SUCCESS, or the reason the position was not set
+
+' Local Variables:
+' @local fsHndl - the driver's handle of the file
+
+    fsHndl, _, status := lookup_file_slot(handle)
+    if status == SUCCESS
+        end_position := fs.seek(fsHndl, position, whence)
+        status := fs.error()                                            ' the driver's code for the seek, unchanged
+    else
+        end_position := status
+
+PRI position_in_file(fsHndl, access) : position, status
+' Find the position in an open file without moving it
+' -- "w" and "a" write only at the end, so the position is the size the driver counts, bytes not yet on the flash
+'    included; the driver cannot seek in those modes
+' -- "r", "r+" and "w+": a seek of 0 bytes from the current position returns the position and leaves it there
+'
+' @param fsHndl - the driver's handle of the file
+' @param access - how the file was opened
+' @returns position - the position, or the driver's code in place of it
+' @returns status - SUCCESS, or the driver's code
+
+    if access == ACCESS_APPEND
+        position := fs.file_size_for_handle(fsHndl)
+    else
+        position := fs.seek(fsHndl, 0, SK_CURRENT_POSN)
+    status := fs.error()                                                ' the driver's code for the call, unchanged
+
+CON ' ---- Paths and Errors ----
+
+PRI resolve_path(pPath) : pName, status
+' Resolve a path argument to the stored name of a file: the name is used as given, as a name from the root
+'
+' @param pPath - address of the zstring the caller gave
+' @returns pName - address of the stored name
+' @returns status - SUCCESS
+
+    pName := pPath
+    status := SUCCESS
+
+PRI set_error(status)
+' Leave a call's code in error() for the calling cog, unchanged
+'
+' @param status - the call's code
+
+    cogError[COGID()] := status
+
+CON ' ---- License ----
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
