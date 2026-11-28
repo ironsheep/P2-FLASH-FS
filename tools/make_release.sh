@@ -11,10 +11,15 @@
 #   2. the newest CHANGELOG.md heading is "## <tag> (YYYY-MM-DD)" with a real date,
 #      not the YYYY-MM-DD placeholder
 #   3. the flash_fs.spin2 inside cgsm_flash_file_demo.zip is byte-identical to the root driver
+#   4. the "Version.... X.Y.Z" line of flash_fs.txt is LIB_VERSION's, and that of
+#      flash_fs_folders.txt is OBJECT_VERSION's: each is generated from its source
 #
 # Output, in the output directory:
 #   release-notes.md           the body of the tag's CHANGELOG section, for the release page
-#   cgsm_flash_file_demo.zip   the tracked demo zip, as the release asset
+#   assets/                    the release assets, each copied from the tree:
+#                              flash_fs.spin2, flash_fs.txt, flash_fs_folders.spin2,
+#                              flash_fs_folders.txt, flash_fs_folders_demo.spin2 and
+#                              cgsm_flash_file_demo.zip
 #
 # Usage: tools/make_release.sh <tag> [--out DIR]
 #   <tag>       the release tag, e.g. v2.1.0
@@ -29,6 +34,9 @@ DRIVER="$ROOT/flash_fs.spin2"
 OBJECT="$ROOT/flash_fs_folders.spin2"
 CHANGELOG="$ROOT/CHANGELOG.md"
 ZIP="$ROOT/cgsm_flash_file_demo.zip"
+DRIVERTXT="$ROOT/flash_fs.txt"
+OBJECTTXT="$ROOT/flash_fs_folders.txt"
+ASSETS=("$DRIVER" "$DRIVERTXT" "$OBJECT" "$OBJECTTXT" "$ROOT/flash_fs_folders_demo.spin2" "$ZIP")
 OUT="$ROOT/dist"
 TAG=""
 
@@ -89,14 +97,30 @@ mapfile -t members < <(unzip -Z1 "$ZIP" 2>/dev/null | grep -E '(^|/)flash_fs\.sp
 unzip -p "$ZIP" "${members[0]}" | cmp -s - "$DRIVER" || refuse "$(basename "$ZIP"):${members[0]} differs from flash_fs.spin2"
 echo "ok     $(basename "$ZIP") holds the current driver"
 
+# ---- check 4: each interface document's version ------------------------------------------
+
+# txt_version FILE - the X.Y.Z of the first "Version.... X.Y.Z" line of FILE, or nothing.
+txt_version() {
+    grep -E 'Version\.+[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+' "$1" | head -n 1 | sed -nE 's/.*Version\.+[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p'
+}
+drvtxtv="$(txt_version "$DRIVERTXT")"
+[[ "$drvtxtv" == "$drvv" ]] || refuse "flash_fs.txt says Version ${drvtxtv:-(none)}, LIB_VERSION is $drvv: regenerate it from the driver"
+objtxtv="$(txt_version "$OBJECTTXT")"
+[[ "$objtxtv" == "$objn" ]] || refuse "flash_fs_folders.txt says Version ${objtxtv:-(none)}, OBJECT_VERSION is $objn: regenerate it from the object"
+echo "ok     flash_fs.txt is $drvtxtv and flash_fs_folders.txt is $objtxtv"
+
 # ---- output ---------------------------------------------------------------------------
 
-mkdir -p "$OUT" || refuse "cannot create $OUT"
+mkdir -p "$OUT/assets" || refuse "cannot create $OUT/assets"
 awk -v h="$heading" '
     $0 == h { inside = 1; next }
     inside && /^## / { exit }
     inside { print }
 ' "$CHANGELOG" | sed -e '/./,$!d' > "$OUT/release-notes.md"
 [[ -s "$OUT/release-notes.md" ]] || refuse "the $TAG CHANGELOG section is empty"
-cp "$ZIP" "$OUT/" || refuse "cannot copy $(basename "$ZIP") to $OUT"
-echo "ok     wrote $OUT/release-notes.md ($(wc -l < "$OUT/release-notes.md") lines) and $OUT/$(basename "$ZIP")"
+for f in "${ASSETS[@]}"; do
+    [[ -f "$f" ]] || refuse "release asset $(basename "$f") is missing"
+    cp "$f" "$OUT/assets/" || refuse "cannot copy $(basename "$f") to $OUT/assets"
+done
+echo "ok     wrote $OUT/release-notes.md ($(wc -l < "$OUT/release-notes.md") lines) and ${#ASSETS[@]} assets in $OUT/assets:"
+for f in "${ASSETS[@]}"; do echo "         $(basename "$f")"; done
