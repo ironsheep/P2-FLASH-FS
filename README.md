@@ -38,6 +38,7 @@ Additional pages:
 - [Using the API](USING.md) - the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [API Reference](flash_fs.txt) - every public method, with its parameters and error codes
 - [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
+- [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
 
 **Sizing and speed**
 
@@ -68,6 +69,7 @@ The following files can be found at the top level of this repository:
 | [`flash_fs.spin2`](./flash_fs.spin2) | The complete FLASH driver object
 | [`flash_fs_folders.spin2`](./flash_fs_folders.spin2) | The folder object: `/`-separated paths and a current folder for each cog, over the FLASH driver
 | [`flash_fs.txt`](./flash_fs.txt) | Object Interface Document for the FLASH driver
+| [`flash_fs_folders.txt`](./flash_fs_folders.txt) | Object Interface Document for the folder object
 | [`FOLDERS.md`](./FOLDERS.md) | The folder object's page: its methods, its errors and the move from the dual SD/flash driver
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
 | [`cgsm_flash_file_demo.zip`](./cgsm_flash_file_demo.zip) | Jon McPhalen's latest Interactive Filesystem Demo

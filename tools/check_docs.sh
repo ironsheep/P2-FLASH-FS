@@ -11,7 +11,9 @@
 #      each message begins with its code name), against the E_* names flash_fs.txt uses
 #   The same two checks run for the folder object, flash_fs_folders.spin2, against FOLDERS.md:
 #   1. every PUB (TEST_ methods excluded) against the method-table rows under "## The methods",
-#      whose first cell is a backticked signature; a row with no PUB, or a PUB with no row, differs
+#      whose first cell is a backticked signature; a row with no PUB, or a PUB with no row, differs.
+#      The same PUBs against the flash_fs_folders.txt interface list and per-method headings, as
+#      for the driver
 #   2. each E_* constant of the object is a pass-through (= fs.<same name>), an alias (= fs.<other
 #      name> of a driver constant, or another object constant) or an own code (= a number). A
 #      pass-through or alias must name a constant that exists; an own code must have a
@@ -22,7 +24,8 @@
 #   3. version strings: LIB_VERSION (and its comment), the driver header's "Version...." line and the
 #      same line in flash_fs.txt, which is generated from it, and DOCs/*.md "flash_fs vX.Y.Z" lines,
 #      against LIB_VERSION (decimal digits: 210 is 2.1.0); OBJECT_VERSION (major * 10000 + minor *
-#      100 + patch: 20101 is 2.1.1) against the object's header "Version...." line. The release
+#      100 + patch: 20101 is 2.1.1) against the object's header "Version...." line and the same
+#      line in flash_fs_folders.txt, which is generated from it. The release
 #      version is the higher of the two, compared part by part: CHANGELOG.md's newest version
 #      heading (absent is reported, not an error) must equal it, and every X.Y.Z in README.md
 #      (lines naming a compiler excluded) must equal one of the two
@@ -74,6 +77,7 @@ DEMOCOPY="cgsm_flash_file_demo/flash_fs.spin2"
 CHANGELOG="CHANGELOG.md"
 OBJECT="flash_fs_folders.spin2"
 FOLDERSMD="FOLDERS.md"
+OBJTXT="flash_fs_folders.txt"
 
 drifts=0
 skips=0
@@ -91,7 +95,7 @@ need_file() {
         missing=$((missing + 1))
     fi
 }
-for f in "$DRIVER" "$APITXT" "$README" "$TESTREADME" "$ZIP" "$OBJECT" "$FOLDERSMD"; do need_file "$f"; done
+for f in "$DRIVER" "$APITXT" "$README" "$TESTREADME" "$ZIP" "$OBJECT" "$FOLDERSMD" "$OBJTXT"; do need_file "$f"; done
 if [[ ! -d DOCs ]]; then
     echo "ERROR  required input missing: DOCs/" >&2; missing=$((missing + 1))
 fi
@@ -143,35 +147,47 @@ load_sigs() {
 }
 sigkey() { local k="${1//[[:space:]]/}"; echo "$k"; }
 
+# sigs_vs_txt SIGS ORDER TXT KIND - compare the PUB signatures in SIGS (names in ORDER) with the
+# interface list and the per-method headings of the generated interface document TXT; KIND names
+# the source ("driver", "object") in each finding.
+sigs_vs_txt() {
+    local -n srcsig=$1
+    local -n srcorder=$2
+    local txt=$3 kind=$4
+    local -A listsig=() headsig=()
+    local -a listorder=() headorder=()
+    local n start=$drifts
+    load_sigs listsig listorder < <(awk '/^Object .*Interface/ { inl = 1; next } inl && /^_+[[:space:]]*$/ { exit } inl && /^PUB / { print }' "$txt")
+    load_sigs headsig headorder < <(awk '/^_+[[:space:]]*$/ { seen = 1; next } seen && /^PUB / { print }' "$txt")
+    echo "       ${#srcorder[@]} $kind PUBs, ${#listorder[@]} in the $txt interface list, ${#headorder[@]} method headings"
+    for n in "${srcorder[@]}"; do
+        if [[ -z "${listsig[$n]+x}" ]]; then
+            drift "PUB $n: in the $kind, not in the $txt interface list"
+        elif [[ "$(sigkey "${srcsig[$n]}")" != "$(sigkey "${listsig[$n]}")" ]]; then
+            drift "PUB $n: interface list differs - $kind '${srcsig[$n]}' / txt '${listsig[$n]}'"
+        fi
+        if [[ -z "${headsig[$n]+x}" ]]; then
+            drift "PUB $n: in the $kind, no method heading in $txt"
+        elif [[ "$(sigkey "${srcsig[$n]}")" != "$(sigkey "${headsig[$n]}")" ]]; then
+            drift "PUB $n: method heading differs - $kind '${srcsig[$n]}' / txt '${headsig[$n]}'"
+        fi
+    done
+    for n in "${listorder[@]}"; do
+        [[ -n "${srcsig[$n]+x}" ]] || drift "PUB $n: in the $txt interface list, not in the $kind"
+    done
+    for n in "${headorder[@]}"; do
+        [[ -n "${srcsig[$n]+x}" ]] || drift "PUB $n: has a method heading in $txt, not in the $kind"
+    done
+    [[ $drifts -eq $start ]] && ok "every $kind PUB matches the $txt interface list and its heading"
+}
+
 echo ""
 echo "== 1. PUB signatures: $DRIVER vs $APITXT"
-declare -A DSIG LSIG SSIG
-DORDER=(); LORDER=(); SORDER=()
+declare -A DSIG
+DORDER=()
 load_sigs DSIG DORDER < <(grep -E '^PUB ' "$PROD" | grep -v -E '^PUB[[:space:]]+TEST_')
-load_sigs LSIG LORDER < <(awk '/^Object .*Interface/ { inl = 1; next } inl && /^_+[[:space:]]*$/ { exit } inl && /^PUB / { print }' "$APITXT")
-load_sigs SSIG SORDER < <(awk '/^_+[[:space:]]*$/ { seen = 1; next } seen && /^PUB / { print }' "$APITXT")
-echo "       ${#DORDER[@]} driver PUBs, ${#LORDER[@]} in the interface list, ${#SORDER[@]} method headings"
-c1=$drifts
-for n in "${DORDER[@]}"; do
-    if [[ -z "${LSIG[$n]+x}" ]]; then
-        drift "PUB $n: in the driver, not in the $APITXT interface list"
-    elif [[ "$(sigkey "${DSIG[$n]}")" != "$(sigkey "${LSIG[$n]}")" ]]; then
-        drift "PUB $n: interface list differs - driver '${DSIG[$n]}' / txt '${LSIG[$n]}'"
-    fi
-    if [[ -z "${SSIG[$n]+x}" ]]; then
-        drift "PUB $n: in the driver, no method heading in $APITXT"
-    elif [[ "$(sigkey "${DSIG[$n]}")" != "$(sigkey "${SSIG[$n]}")" ]]; then
-        drift "PUB $n: method heading differs - driver '${DSIG[$n]}' / txt '${SSIG[$n]}'"
-    fi
-done
-for n in "${LORDER[@]}"; do
-    [[ -n "${DSIG[$n]+x}" ]] || drift "PUB $n: in the $APITXT interface list, not in the driver"
-done
-for n in "${SORDER[@]}"; do
-    [[ -n "${DSIG[$n]+x}" ]] || drift "PUB $n: has a method heading in $APITXT, not in the driver"
-done
 [[ ${#DORDER[@]} -gt 0 ]] || drift "no PUB found in $DRIVER"
-[[ $drifts -eq $c1 ]] && ok "every driver PUB matches the interface list and its heading"
+sigs_vs_txt DSIG DORDER "$APITXT" driver
 
 echo "       $OBJECT vs the method tables of $FOLDERSMD"
 declare -A OSIG MSIG
@@ -193,6 +209,8 @@ for n in "${MORDER[@]}"; do
 done
 [[ ${#OORDER[@]} -gt 0 ]] || drift "no PUB found in $OBJECT"
 [[ $drifts -eq $c1o ]] && ok "every object PUB matches its row in $FOLDERSMD"
+echo "       $OBJECT vs $OBJTXT"
+sigs_vs_txt OSIG OORDER "$OBJTXT" object
 
 # ---- check 2: error codes -------------------------------------------------------------
 
@@ -384,6 +402,8 @@ else
         "$DRIVER: the header has no 'Version.... X.Y.Z' line" "$DRIVER: header Version line says"
     version_agrees "$(grep -E 'Version\.+[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+' "$APITXT" | head -n 1 | sed -nE 's/.*Version\.+[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')" \
         "$APITXT: no 'Version.... X.Y.Z' line (regenerate it from the driver)" "$APITXT: Version line says"
+    version_is "$(grep -E 'Version\.+[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+' "$OBJTXT" | head -n 1 | sed -nE 's/.*Version\.+[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')" \
+        "$OBJTXT: no 'Version.... X.Y.Z' line (regenerate it from the object)" "$OBJTXT: Version line says" "$objwant" "OBJECT_VERSION"
     # a line naming a compiler states that tool's version, not the driver's
     mapfile -t rv < <(grep -v -i -E 'pnut|flexspin|propeller tool' "$README" | grep -o -E '\bv?[0-9]+\.[0-9]+\.[0-9]+\b' | sort -u)
     if [[ ${#rv[@]} -eq 0 ]]; then

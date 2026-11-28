@@ -34,7 +34,7 @@ If you want to contribute to our project and make it better, your help is very w
 - Create a new branch to work on! Branch from `main`.
 - Implement/fix your feature, comment your code.
 - Follow the code style of the project, including indentation.
-- Build the driver and the demo with **pnut-ts**: `pnut-ts flash_fs.spin2 && pnut-ts -d flash_fs_demo.spin2`. Both should compile with no warnings.
+- Build the driver, the folder object and the two demos with **pnut-ts**: `pnut-ts flash_fs.spin2 && pnut-ts flash_fs_folders.spin2 && pnut-ts -d flash_fs_demo.spin2 && pnut-ts -d flash_fs_folders_demo.spin2`. Each should compile with no warnings.
 - Run the regression tests (see [Running the regression tests](#running-the-regression-tests)): `tools/run_tests.sh` compiles every program in **RegresssionTests/**, and on a Mac with a P2 Edge attached it also downloads and runs each one, capturing its log. `tools/run_tests.sh --help` shows the options.
 - Write or adapt tests as needed.
 - Add or change the documentation as needed.

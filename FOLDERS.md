@@ -30,6 +30,7 @@ Additional pages:
 - [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, and a complete first program
 - [Using the API](USING.md) - the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [Migrating](MIGRATING.md) - what a program written for an earlier release may notice
+- [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
 - [API Reference](flash_fs.txt) - every public method of the driver, with its parameters and error codes
 
 ## What the object is
@@ -324,7 +325,7 @@ A handle used by one cog while another cog closes it, or unmounts the flash, is 
 
 ## The methods
 
-The calls below take the dual driver's names and parameter order. Every call except `error()`, `string_for_error()` and `mounted()` sets `error()` for the calling cog to SUCCESS or the reason it failed. Where a call returns a code in place of a value (a handle, a count, a position, a size), the code is negative, so test the result with `< 0`. A code the driver returns is passed on unchanged, under the driver's name. Every `p_` parameter is the address of a zstring unless it says otherwise. [flash_fs_folders.spin2](flash_fs_folders.spin2) has the full doc comment of each method.
+The calls below take the dual driver's names and parameter order. Every call except `error()`, `string_for_error()` and `mounted()` sets `error()` for the calling cog to SUCCESS or the reason it failed. Where a call returns a code in place of a value (a handle, a count, a position, a size), the code is negative, so test the result with `< 0`. A code the driver returns is passed on unchanged, under the driver's name. Every `p_` parameter is the address of a zstring unless it says otherwise. The [Folder API Reference](flash_fs_folders.txt), generated from the doc comments in [flash_fs_folders.spin2](flash_fs_folders.spin2), gives each method in full.
 
 ### Lifecycle
 
