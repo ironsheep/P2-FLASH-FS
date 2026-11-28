@@ -1,8 +1,8 @@
 # RegresssionTests
 
-The regression test programs for the Flash FS driver, and the log of each program's last run. [Running the regression tests](../CONTRIBUTING.md#running-the-regression-tests) says how to build and run them.
+The regression test programs for the Flash FS driver and for its folder object, and the log of each program's last run. [Running the regression tests](../CONTRIBUTING.md#running-the-regression-tests) says how to build and run them.
 
-Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on v2.1.0 on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. Every program passed: 2,126 tests in 21 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
+Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. The driver's programs ran on the v2.1.0 driver, which v2.1.1 ships unchanged. The folder object's programs ran on v2.1.1. Every program passed: 2,600 tests in 26 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
 
 | Filename | Purpose | Description |
 | --- | --- | --- |
@@ -31,5 +31,22 @@ Each program prints a `RESULT:` line with its pass and fail counts when it ends,
 | [RT\_power\_loss\_tests.spin2](RT_power_loss_tests.spin2) | The block states a power cut can leave, built straight on the flash, and an injected flash timeout at each step of a commit | PASS 163/163 - [log](RT_power_loss_tests.log) |
 | [RT\_single\_handle\_smoke\_tests.spin2](RT_single_handle_smoke_tests.spin2) | A driver built with whatever `MAX_FILES_OPEN` it was given: a build with none refuses to mount, one with one or more works and holds every handle at once | PASS 12/12 - [log](RT_single_handle_smoke_tests.log) |
 | [RT\_performance\_baseline.spin2](RT_performance_baseline.spin2) | Times the driver (not a pass/fail suite): 4 KB, 64 KB and 690 KB writes and reads, `open()` with 1, 50 and 100 files, a block-programming write, a far seek, `mount()`, `can_mount()` and `format()`, as a table in system clock ticks and µs with clkfreq stated | PASS 19/19, and the table - [log](RT_performance_baseline.log) |
+| [RT\_folders\_utilities.spin2](RT_folders_utilities.spin2) | Utility methods common to the folder object's test files | The `RT_utilities` methods over the folder object, with every failure naming its codes by the object's texts, the object's own codes included |
+| [RT\_folders\_cwd\_tests.spin2](RT_folders_cwd_tests.spin2) | The current folder: `changeDirectory()`, `getFlashCwd()`, relative and absolute paths, `..` and the 127-character limit, as the dual driver's own program tests them | PASS 36/36 - [log](RT_folders_cwd_tests.log) |
+| [RT\_folders\_dirhandle\_tests.spin2](RT_folders_dirhandle_tests.spin2) | Directory handles: `openDirectory()`, `readDirectoryHandle()` and `closeDirectoryHandle()`, with file handles open beside them, as the dual driver's own program tests them | PASS 21/21 - [log](RT_folders_dirhandle_tests.log) |
+| [RT\_folders\_api\_tests.spin2](RT_folders_api_tests.spin2) | Every method of the folder object on its success path and on each of its error paths, and the handle table: kinds, a full pool, bad handles and the order handles come back in | PASS 293/293 - [log](RT_folders_api_tests.log) |
+| [RT\_folders\_fixes\_tests.spin2](RT_folders_fixes_tests.spin2) | Each behaviour the folder object fixes relative to the dual driver, each with its negative case, and every route to E\_DRIVE\_FULL on a full flash | PASS 51/51 - [log](RT_folders_fixes_tests.log) |
+| [RT\_folders\_8cog\_tests.spin2](RT_folders_8cog_tests.spin2) | Per-cog state across eight cogs: each cog's own current folder, `error()` and directory entry, and two cogs racing for the last handle, where exactly one wins | PASS 73/73 - [log](RT_folders_8cog_tests.log) |
+
+## The folder object's programs
+
+The five `RT_folders_` programs test [`flash_fs_folders.spin2`](../flash_fs_folders.spin2), the folder object described in [FOLDERS.md](../FOLDERS.md). They declare the object and `RT_folders_utilities.spin2` and nothing else, so each call they make goes through the object as a user's program would. Together they certify:
+
+- that a program written for the dual SD/flash driver's flash side runs on the object: the current-folder and directory-handle programs are ports of the dual driver's own;
+- every method, error code and handle rule of the object's interface;
+- each fix the object makes relative to the dual driver;
+- that each cog keeps its own current folder, error code and directory entry, and that the handle table holds when two cogs open at once.
+
+They run on the same board, clock and compiler as the driver's programs, and each one formats the flash at its start.
 
 - [Top README](../README.md) - Return to the top-level README for this repository
