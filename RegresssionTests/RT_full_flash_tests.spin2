@@ -13,7 +13,8 @@
 ''               a flush that finds no block and a later close that commits the file, an
 ''               r+ read that must rewrite a modified block to go on, the flush of an r+ handle whose
 ''               rewrite finds no block, the flush of a circular file whose trim finds no block and the
-''               later close that trims it, an
+''               later close that trims it, a sync() whose first file finds no block and whose second
+''               file is committed all the same, an
 ''               unmount whose first close fails, rename and create_file with exactly the free blocks and
 ''               one block more, and create_file() running out inside its block loop with its space checks
 ''               skipped.
@@ -21,7 +22,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 26 NOV 2026
+''   Updated.... 28 NOV 2026
 ''
 '' =================================================================================================
 
@@ -127,12 +128,13 @@ CON ' ---- Fixed Mode Steps ----
     '  STEP_RMW_READ     - an r+ read that must rewrite a modified block with no block free, then the read once one is
     '  STEP_FLUSH_RMW    - the flush of an r+ handle with no block for the rewrite, then its close once a block is free
     '  STEP_FLUSH_CIRC   - the flush of a circular file with no block for the trim, then its close once a block is free
+    '  STEP_SYNC         - sync() over a "w" handle that finds no block and a "w+" handle that needs none, then sync() again once a block is free
     '  STEP_UNMOUNT      - unmount with a close that finds no block, then a close that succeeds
     '  STEP_RENAME       - rename with one free block and with none
     '  STEP_CREATE       - create_file with one block too many and with exactly enough
     '  STEP_CREATE_LOOP  - create_file with its space checks skipped, running out inside its block loop
     '  STEP_COUNT        - the number of steps
-    #0, STEP_SURVIVORS, STEP_MAIN_FILL, STEP_EXACT_FILL, STEP_MID_BLOCK, STEP_ROUTES, STEP_RECOVERY, STEP_SHORT_WRITES, STEP_APPEND, STEP_RMW, STEP_CIRCULAR, STEP_NEW_CLOSE, STEP_CHAIN_CLOSE, STEP_FLUSH, STEP_RMW_READ, STEP_FLUSH_RMW, STEP_FLUSH_CIRC, STEP_UNMOUNT, STEP_RENAME, STEP_CREATE, STEP_CREATE_LOOP, STEP_COUNT
+    #0, STEP_SURVIVORS, STEP_MAIN_FILL, STEP_EXACT_FILL, STEP_MID_BLOCK, STEP_ROUTES, STEP_RECOVERY, STEP_SHORT_WRITES, STEP_APPEND, STEP_RMW, STEP_CIRCULAR, STEP_NEW_CLOSE, STEP_CHAIN_CLOSE, STEP_FLUSH, STEP_RMW_READ, STEP_FLUSH_RMW, STEP_FLUSH_CIRC, STEP_SYNC, STEP_UNMOUNT, STEP_RENAME, STEP_CREATE, STEP_CREATE_LOOP, STEP_COUNT
 
 CON ' ---- Case Sizes ----
 
@@ -170,7 +172,8 @@ CON ' ---- Case Sizes ----
     CHAIN_FREE_BLOCKS     = 3                                                        ' blocks free when a chain-close case starts: one for each block the handle writes, and the last one, which another call takes
     CHAIN_WRITTEN_BLOCKS  = 2                                                        ' blocks the handle writes: the inactive copy of its first block, and one body block
     CHAIN_TAKEN_IDS       = 2                                                        ' block IDs the handle takes: the body block's and the buffered block's
-    CREATE_BLOCKS         = 3                                                        ' blocks create_file() has free in its case
+    SYNC_FREE_BLOCKS      = 2                                                        ' blocks free when the sync case starts: the head block and the body block the w+ file writes
+    CREATE_BLOCKS         = 3                                                       ' blocks create_file() has free in its case
     CREATE_BYTES          = HEAD_BYTES + ((CREATE_BLOCKS - ONE_BLOCK) * BODY_BYTES)  ' bytes that fill those blocks
     WORD_VALUE            = $BEEF                                                    ' value of the short wr_word()
     LONG_VALUE            = $DEAD_BEEF                                               ' value of the short wr_long()
@@ -366,6 +369,7 @@ PRI runFixed() | stepIdx
             STEP_RMW_READ: testReadRewriteFull()
             STEP_FLUSH_RMW: testFlushRewriteFull()
             STEP_FLUSH_CIRC: testFlushCircularFull()
+            STEP_SYNC: testSyncFull()
             STEP_UNMOUNT: testUnmountFailure()
             STEP_RENAME: testRename()
             STEP_CREATE: testCreate()
@@ -1146,6 +1150,70 @@ PRI testFlushCircularFull() | handle, status, writeCount, closeStatus, closeErro
         expectStatus(@"error() after close()", closeError, flash.SUCCESS)
     ' the trim keeps the last CIRC_LIMIT_BYTES bytes written
     checkFileHolds(@caseFile, @writeBuf + CIRC_BYTES - CIRC_LIMIT_BYTES, CIRC_LIMIT_BYTES)
+    checkWitness()
+
+PRI testSyncFull() | existingHandle, plusHandle, status, writeCount, seekStatus, syncStatus, syncError, closeStatus
+' Sync a "w" handle that finds no block for its commit and, on the next handle, a new "w+" file that needs none, then sync again once a block is free.
+' -- the "w" handle is the lower one, so sync() reaches it first: a sync() that stopped at its failure would never commit the "w+" file
+' -- the "w+" file wrote its head block and, by the seek to its start, its body block, so its head copy on the flash is current and the commit only activates it
+
+' Local Variables:
+' @local existingHandle - handle of the "w" file over an existing file, whose bytes stay in its buffer
+' @local plusHandle - handle of the new "w+" file, positioned at its start with every block written
+' @local status - status of each open
+' @local writeCount - what write() returned
+' @local seekStatus - what seek() returned
+' @local syncStatus - what sync() returned
+' @local syncError - error() after sync()
+' @local closeStatus - what close() returned
+
+    utils.startTestGroup(@"sync with no block left for one of two files")
+    utils.startTest(@"sync() of a w file with no free block returns E_DRIVE_FULL, still commits the w+ file after it, and commits the w file once a block is free")
+    clearWorkspace()
+    fillPattern(@modelBuf, FIRST_OFFSET, RENAME_BYTES, SEED_RENAME)
+    expectStatus(@"write of the existing file", writeBufferFile(@caseFile, @modelBuf, RENAME_BYTES), flash.SUCCESS)
+    ' the pad leaves the blocks the w+ file writes: its head block and its body block
+    expectStatus(@"pad of the workspace", padTo(SYNC_FREE_BLOCKS, @padFile), flash.SUCCESS)
+    fillPattern(@writeBuf, FIRST_OFFSET, NEW_CLOSE_BYTES, SEED_NEW_CLOSE)
+    fillPattern(@padBuf, FIRST_OFFSET, NEW_SPAN_BYTES, SEED_SHORT)
+    existingHandle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_WRITE)
+    expectStatus(@"open(,w) over the existing file", status, flash.SUCCESS)
+    if status == flash.SUCCESS
+        plusHandle, status := utils.openWaitOnHandle(@otherFile, flash.FILEMODE_WRITE_EXTENDED)
+        expectStatus(@"open(,w+) of a new file", status, flash.SUCCESS)
+        if status == flash.SUCCESS
+            ' sync() flushes the handles in order, so the handle that cannot be committed comes before the one that can
+            expectValue(@"the handle whose commit finds no block is the lower one", existingHandle < plusHandle, TRUE)
+            writeCount := flash.write(existingHandle, @writeBuf, NEW_CLOSE_BYTES)
+            expectValue(@"bytes write() to the w file returned", writeCount, NEW_CLOSE_BYTES)
+            writeCount := flash.write(plusHandle, @padBuf, NEW_SPAN_BYTES)
+            expectValue(@"bytes write() to the w+ file returned", writeCount, NEW_SPAN_BYTES)
+            ' the seek writes the body block that is in the buffer and brings the head block back, which takes the last free block
+            seekStatus := flash.seek(plusHandle, FIRST_OFFSET, flash.SK_FILE_START)
+            expectStatus(@"seek() of the w+ file to its start", seekStatus, flash.SUCCESS)
+            expectValue(@"free blocks before sync()", freeBlockCount(), NO_BLOCKS)
+            expectValue(@"free block IDs before sync()", flash.TEST_freeBlockIdCount(), NO_BLOCK_IDS)
+            expectValue(@"exists() of the w+ file before sync()", flash.exists(@otherFile), FALSE)
+            syncStatus := flash.sync()
+            syncError := flash.error()
+            expectStatus(@"sync()", syncStatus, flash.E_DRIVE_FULL)
+            expectStatus(@"error() after sync()", syncError, flash.E_DRIVE_FULL)
+            expectValue(@"exists() of the w+ file the sync committed", flash.exists(@otherFile), TRUE)
+            expectValue(@"file_size() of the w+ file the sync committed", flash.file_size(@otherFile), NEW_SPAN_BYTES)
+            expectValue(@"file_size() of the file the sync did not replace", flash.file_size(@caseFile), RENAME_BYTES)
+            expectStatus(@"delete() of the pad file frees its blocks", flash.delete(@padFile), flash.SUCCESS)
+            ' the failed commit left the w handle open with its bytes, so the next sync() commits them
+            syncStatus := flash.sync()
+            syncError := flash.error()
+            expectStatus(@"sync() once a block is free", syncStatus, flash.SUCCESS)
+            expectStatus(@"error() after that sync()", syncError, flash.SUCCESS)
+            expectValue(@"file_size() of the w file the sync replaced", flash.file_size(@caseFile), NEW_CLOSE_BYTES)
+            closeStatus := utils.closeHandle(plusHandle)
+            expectStatus(@"close() of the w+ file", closeStatus, flash.SUCCESS)
+        closeStatus := utils.closeHandle(existingHandle)
+        expectStatus(@"close() of the w file", closeStatus, flash.SUCCESS)
+    checkFileHolds(@caseFile, @writeBuf, NEW_CLOSE_BYTES)
+    checkFileHolds(@otherFile, @padBuf, NEW_SPAN_BYTES)
     checkWitness()
 
 PRI testUnmountFailure() | writeHandle, readHandle, status, writeCount, unmountStatus, unmountError

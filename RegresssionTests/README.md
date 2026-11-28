@@ -2,7 +2,7 @@
 
 The regression test programs for the Flash FS driver and for its folder object, and the log of each program's last run. [Running the regression tests](../CONTRIBUTING.md#running-the-regression-tests) says how to build and run them.
 
-Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. The driver's programs ran on the v2.1.0 driver, which v2.1.1 ships unchanged. The folder object's programs ran on v2.1.1. Every program passed: 2,600 tests in 26 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
+Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. The driver's programs ran on the v2.1.0 driver, which v2.1.1 ships unchanged. The folder object's programs ran on v2.1.1. Every program passed: 2,610 tests in 26 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
 
 | Filename | Purpose | Description |
 | --- | --- | --- |
@@ -25,9 +25,9 @@ Each program prints a `RESULT:` line with its pass and fail counts when it ends,
 | [RT\_typed\_boundary\_tests.spin2](RT_typed_boundary_tests.spin2) | Byte, WORD and LONG writes and reads whose bytes cross the end of a block, in "w", "r", "r+" and "a" | PASS 14/14 - [log](RT_typed_boundary_tests.log) |
 | [RT\_filename\_tests.spin2](RT_filename_tests.spin2) | The names the driver accepts and refuses, and `directory()` with a 127-character name | PASS 53/53 - [log](RT_filename_tests.log) |
 | [RT\_rename\_delete\_tests.spin2](RT_rename_delete_tests.spin2) | `rename()` and `delete()` on a mounted filesystem, and their effect on `stats()` | PASS 79/79 - [log](RT_rename_delete_tests.log) |
-| [RT\_error\_paths\_tests.spin2](RT_error_paths_tests.spin2) | The `error()` contract, handle misuse, and the refusal of a bad `HANDLE_BASE` | PASS 241/241 - [log](RT_error_paths_tests.log) |
+| [RT\_error\_paths\_tests.spin2](RT_error_paths_tests.spin2) | The `error()` contract, handle misuse, and the refusal of a bad `HANDLE_BASE` | PASS 250/250 - [log](RT_error_paths_tests.log) |
 | [RT\_mount\_state\_tests.spin2](RT_mount_state_tests.spin2) | The mount state: the first mount with no free lock, `mounted()`, `can_mount()`, the handle pool, `unmount()` with writers open, and mount, unmount and format across cogs | PASS 33/33 - [log](RT_mount_state_tests.log) |
-| [RT\_full\_flash\_tests.spin2](RT_full_flash_tests.spin2) | Fills the flash and checks every route to E\_DRIVE\_FULL, in a guard-only mode and a fixed mode | PASS 42/42 - [log](RT_full_flash_tests.log) |
+| [RT\_full\_flash\_tests.spin2](RT_full_flash_tests.spin2) | Fills the flash and checks every route to E\_DRIVE\_FULL, in a guard-only mode and a fixed mode | PASS 43/43 - [log](RT_full_flash_tests.log) |
 | [RT\_power\_loss\_tests.spin2](RT_power_loss_tests.spin2) | The block states a power cut can leave, built straight on the flash, and an injected flash timeout at each step of a commit | PASS 163/163 - [log](RT_power_loss_tests.log) |
 | [RT\_single\_handle\_smoke\_tests.spin2](RT_single_handle_smoke_tests.spin2) | A driver built with whatever `MAX_FILES_OPEN` it was given: a build with none refuses to mount, one with one or more works and holds every handle at once | PASS 12/12 - [log](RT_single_handle_smoke_tests.log) |
 | [RT\_performance\_baseline.spin2](RT_performance_baseline.spin2) | Times the driver (not a pass/fail suite): 4 KB, 64 KB and 690 KB writes and reads, `open()` with 1, 50 and 100 files, a block-programming write, a far seek, `mount()`, `can_mount()` and `format()`, as a table in system clock ticks and µs with clkfreq stated | PASS 19/19, and the table - [log](RT_performance_baseline.log) |
