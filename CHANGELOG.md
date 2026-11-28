@@ -11,7 +11,7 @@ A folder object gives the flash the dual SD/flash driver's file API, with paths 
 - `openDirectory()`, `readDirectoryHandle()` and `closeDirectoryHandle()` list a folder's files and subfolders. Files and directories share one pool of six handles, counted from 0
 - Each cog keeps its own current folder, `error()` and directory entry
 - New error codes: `E_TOO_MANY_FILES` (-90), `E_NOT_A_DIR_HANDLE` (-93)
-- `flash_fs_folders_shell.spin2`: an interactive terminal demo of folders, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write`, `move` and `unmount`. The prompt shows the current folder
+- `flash_fs_folders_shell.spin2`: an interactive terminal demo of folders, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount`. Its `mv` renames a file or moves it into a folder, as on Unix. The prompt shows the current folder
 - `flash_fs_folders_demo.spin2`: a short demo that builds a folder tree, lists it, and moves, copies and renames files between folders
 - Each release offers two zips, each with a `_README_.txt` listing its files, the CHANGELOG, the copyright and the license. `cgsm_flash_file_demo.zip` holds the driver, its interface document and Jon McPhalen's interactive demo. `flash_fs_folders.zip` holds the driver, the folder object, both interface documents and the two folder demos
 

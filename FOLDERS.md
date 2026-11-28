@@ -145,7 +145,7 @@ Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps y
 
 The [folder demo](flash_fs_folders_demo.spin2) takes the next steps in one run: it builds a small folder tree, lists every folder, and renames, moves, copies and deletes files between folders. It erases the flash first.
 
-The [folder shell](flash_fs_folders_shell.spin2) lets you try each step yourself. It is an interactive terminal at 230,400 baud on the programming port, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write`, `move` and `unmount` added. The prompt shows the current folder. Type `help`, then `mount`, then `demo` to write a small tree of folders and files, and try `tree /`, `cd logs/2026`, `dir` and `move feb.txt /archive`.
+The [folder shell](flash_fs_folders_shell.spin2) lets you try each step yourself. It is an interactive terminal at 230,400 baud on the programming port, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount` added. Its `mv` works as on Unix: to a new name, to a name in another folder, or into a folder, keeping the file's name. A name ending in `/` is a folder, even one that holds no file yet. The prompt shows the current folder. Type `help`, then `mount`, then `demo` to write a small tree of folders and files, and try `tree /`, `cd logs/2026`, `dir` and `mv feb.txt /archive/`.
 
 The shell changes nothing on the flash until a command does: `format` erases every file, after it asks.
 
