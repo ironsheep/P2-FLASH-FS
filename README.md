@@ -8,11 +8,11 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 **Latest Changes**
 
 ```text
-v2.1.0 (2026-11-26)
-- Every call reports its error through error(), and the open modes behave as documented
-- read(), write() and the typed calls are faster; the timings are tabled in the CHANGELOG
-- New: HANDLE_BASE, and the error codes E_BAD_FILENAME and E_FLASH_TIMEOUT
-- A flash chip that does not finish an erase or program returns E_FLASH_TIMEOUT instead of hanging
+v2.1.1 (2026-11-27)
+- New: flash_fs_folders.spin2, folders and the dual SD/flash driver's file API over the flash
+- Each cog has its own current folder, error() and directory entry
+- A dual-driver flash program builds once the dev parameter is dropped; see FOLDERS.md
+- The driver, flash_fs.spin2, is unchanged at v2.1.0
 - Upgrading from v2.0? See MIGRATING.md
 ```
 

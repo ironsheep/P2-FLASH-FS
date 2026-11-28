@@ -1,6 +1,25 @@
 # Changelog
 
-## v2.1.1 (YYYY-MM-DD)
+## v2.1.1 (2026-11-27)
+
+A folder object gives the flash the dual SD/flash driver's file API, with paths and a current folder for each cog. The driver is unchanged at v2.1.0.
+
+### New Features
+
+- `flash_fs_folders.spin2`: `/`-separated paths, a current folder for each cog, and folder listings over the flash. [FOLDERS.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/FOLDERS.md) describes it
+- The flash half of the dual SD/flash driver's API: the same method names, parameter order and return shapes, without `dev`. A dual-driver flash program builds once `dev` is dropped
+- `openDirectory()`, `readDirectoryHandle()` and `closeDirectoryHandle()` list a folder's files and subfolders. Files and directories share one pool of six handles, counted from 0
+- Each cog keeps its own current folder, `error()` and directory entry
+- New error codes: `E_TOO_MANY_FILES` (-90), `E_NOT_A_DIR_HANDLE` (-93)
+
+### Improvements
+
+- Unlike the dual driver, `close()`, `unmount()`, `mount()`, `copyFile()`, `syncAllHandles()`, `rd_str()` and a write that fills the flash report their failures. FOLDERS.md lists each
+- `format()` leaves the flash mounted, and `unmount()` commits every file open for writing before it frees the handles
+- `tellHandle()`, `eofHandle()` and `fileSizeHandle()` leave the position where it is, and work in every open mode
+- `fileName()` gives the full name with no 8.3 padding, from a buffer for each cog, and a listing shows each folder once
+- A path that cannot be stored, or a file call on a folder's path, returns E_BAD_FILENAME
+- A file handle given to a directory call, or a directory handle to a file call, returns E_NOT_A_DIR_HANDLE and leaves the handle open
 
 ## v2.1.0 (2026-11-26)
 
