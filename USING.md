@@ -152,6 +152,8 @@ PRI writeChunks(handle, pData, byteCount) : status | offset, chunkSize
 
 How the lock works inside, and what a device fault leaves on the flash, is in [Locking](THEOPSv2.md#locking-how-cogs-share-the-filesystem-k) and [Device faults](THEOPSv2.md#device-faults-d) of the Theory of Operations.
 
+With the folder object, each cog also keeps its own current folder and its own current directory entry. [Handles and cogs](FOLDERS.md#handles-and-cogs) has what is shared and what each cog keeps.
+
 ## How to Contribute
 
 This is a project supporting our P2 Development Community. Please feel free to contribute to this project. You can contribute in the following ways:

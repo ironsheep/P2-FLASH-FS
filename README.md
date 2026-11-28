@@ -37,8 +37,12 @@ Additional pages:
 
 - [Using the API](USING.md) - the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [API Reference](flash_fs.txt) - every public method, with its parameters and error codes
-- [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
+
+**Using the folder object**
+
+- [Folders](FOLDERS.md) - adding the object, a first program, paths, folders, every method and the move from the dual SD/flash driver
 - [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
+- [Folder demo](flash_fs_folders_demo.spin2) - builds a folder tree, lists it, and moves, copies and renames files between folders
 
 **Sizing and speed**
 
@@ -74,6 +78,7 @@ The following files can be found at the top level of this repository:
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
 | [`cgsm_flash_file_demo.zip`](./cgsm_flash_file_demo.zip) | Jon McPhalen's latest Interactive Filesystem Demo
 | [`flash_fs_demo.spin2`](./flash_fs_demo.spin2) | Chip's original light-weight non-interactive demo
+| [`flash_fs_folders_demo.spin2`](./flash_fs_folders_demo.spin2) | A light-weight non-interactive demo of the folder object
 
 Will it fit your project?
 
@@ -82,7 +87,7 @@ Will it fit your project?
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
 | How much hub RAM? | 33,052 bytes at the default of 2 open files ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The Parallax P2 Edge Module; the driver uses pins P58 to P61 |
-| Which compilers? | pnut-ts v1.55.12: driver, demos and the full regression suite, run on a P2 Edge. FlexSpin 7.6.1: the driver compiles with no warning or error. Propeller Tool: not tested. |
+| Which compilers? | pnut-ts v1.55.12: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos compile with no warning. FlexSpin 7.6.1: the driver compiles with no warning or error; the folder object was not compiled with it. Propeller Tool: not tested. |
 
 ## Flash Filesystem Features
 
@@ -120,7 +125,22 @@ PRI main() | status
     status := flash.mount()                 ' start up the FLASH filesystem
 ```
 
-[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). For folders (`/`-separated paths and a current folder for each cog), declare **flash_fs_folders.spin2** in place of flash_fs: [Folders](FOLDERS.md) has its constants and the rules for a program that uses both.
+[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md).
+
+For folders (`/`-separated paths and a current folder for each cog), download **flash_fs_folders.spin2** as well, and declare it in place of flash_fs. It declares the driver itself:
+
+```spin2
+OBJ { Objects Used by this Object }
+
+    dfs : "flash_fs_folders"    ' folders and files over the Flash Filesystem
+
+PRI main() | status
+
+    status := dfs.mount()                       ' start up the FLASH filesystem
+    status := dfs.changeDirectory(@"logs")      ' relative names are now in logs/
+```
+
+[Adding the object](FOLDERS.md#adding-the-object) and the first program after it take it from there.
 
 Please Enjoy!  
 *Stephen*

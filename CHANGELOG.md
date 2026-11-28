@@ -11,6 +11,7 @@ A folder object gives the flash the dual SD/flash driver's file API, with paths 
 - `openDirectory()`, `readDirectoryHandle()` and `closeDirectoryHandle()` list a folder's files and subfolders. Files and directories share one pool of six handles, counted from 0
 - Each cog keeps its own current folder, `error()` and directory entry
 - New error codes: `E_TOO_MANY_FILES` (-90), `E_NOT_A_DIR_HANDLE` (-93)
+- `flash_fs_folders_demo.spin2`: a short demo that builds a folder tree, lists it, and moves, copies and renames files between folders
 
 ### Improvements
 

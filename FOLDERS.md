@@ -12,11 +12,12 @@ This page covers **flash_fs_folders.spin2**, the object that adds `/`-separated 
 On this Page:
 
 - [What the object is](#what-the-object-is) - what it adds to flash_fs, and what it leaves alone
-- [Declaring the object](#declaring-the-object) - the constants, the matching-override rule and the hub RAM it takes
-- [A first program](#a-first-program) - mount, write a file in a folder, read it back, list a folder
+- [Adding the object](#adding-the-object) - the two files, the OBJ line and the mount
+- [A first program](#a-first-program) - mount, write a file in a folder, read it back, list a folder, and the folder demo
 - [Paths](#paths) - absolute and relative forms, `.` and `..`, the 127-character limit and the current folder
 - [Folders](#folders) - what a folder is on a flash that stores files only
 - [Handles and cogs](#handles-and-cogs) - one pool for files and directories, and what each cog keeps for itself
+- [Declaring the object](#declaring-the-object) - the constants, the matching-override rule and the hub RAM it takes
 - [The methods](#the-methods) - every public method, by group, with its return
 - [Errors](#errors) - every error name, its text and the other names the object accepts
 - [Mixing with direct flash_fs calls](#mixing-with-direct-flash_fs-calls) - one driver, one set of names, two kinds of handle
@@ -52,92 +53,20 @@ Additional pages:
 
 Versions: `version()` returns the version of the flash_fs driver the object runs on, as major * 10000 + minor * 100 + patch (20100 is 2.1.0). `versionStr()` returns it as "2.1.0". The object's own version is the constant `OBJECT_VERSION`, 2.1.1.
 
-## Declaring the object
+## Adding the object
 
-Put **flash_fs_folders.spin2** and **flash_fs.spin2** in your project, and declare the object. You do not declare flash_fs yourself:
+1. **Get the two files.** Download **flash_fs_folders.spin2** and **flash_fs.spin2** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases) and put both in your project.
+2. **Declare the object** in your top-level file. It declares flash_fs itself, so you do not:
 
-```spin2
-OBJ { Objects Used by this Object }
+   ```spin2
+   OBJ { Objects Used by this Object }
 
-    dfs : "flash_fs_folders"                    ' folders and files over the Flash Filesystem
-```
+       dfs : "flash_fs_folders"                    ' folders and files over the Flash Filesystem
+   ```
 
-Call `init()` or `mount()` first. Either creates the object's lock, which is kept until reset or power-off. Mount, unmount and format the flash through this object, so that its handle table follows the driver.
+3. **Mount the flash through the object.** Call `dfs.mount()` when your program starts, or `dfs.format()` once on a flash that has never been formatted (it mounts for you). Mount, unmount and format through the object, so that its handle table follows the driver.
 
-### The constants
-
-You override these on the OBJ line, as you do for flash_fs:
-
-```spin2
-OBJ { Objects Used by this Object }
-
-    dfs : "flash_fs_folders" | MAX_OPEN_FILES = 8, MAX_FLASH_BUFFERS = 4    ' 8 handles, 4 of them files at one time
-```
-
-| Constant | Default | What it sets |
-| --- | --- | --- |
-| `MAX_OPEN_FILES` | 6 | The object's handles, shared by files and directories. The handles are 0 to `MAX_OPEN_FILES` - 1 whatever `FS_HANDLE_BASE` is |
-| `MAX_FLASH_BUFFERS` | 3 | The files open at one time. It is the driver's `MAX_FILES_OPEN`: each open file takes a driver handle and its 4 KB buffer. A directory takes none |
-| `FS_FIRST_BLOCK` | `$080` | The driver's `FIRST_BLOCK`: the first 4 KB block the filesystem uses. The default leaves the first 512 KB for the boot image |
-| `FS_LAST_BLOCK` | `$FFF` | The driver's `LAST_BLOCK`: the last block it uses |
-| `FS_HANDLE_BASE` | 0 | The driver's `HANDLE_BASE`, 0 or 1. The driver's handle inside an object handle is never returned to you |
-
-The compiler checks none of the values. `mount()` and `format()` check `MAX_FLASH_BUFFERS` (1 or more) and `FS_HANDLE_BASE` (0 or 1) when they run, and return E_NO_HANDLE or E_BAD_HANDLE for a build outside them. The block limits are the driver's: `FS_LAST_BLOCK - FS_FIRST_BLOCK + 1` can be no more than 4,095 blocks.
-
-At the defaults, six handles are three files plus three directories, or any mix with at most three files.
-
-The object also defines the names a program uses with its calls:
-
-| Names | What they are |
-| --- | --- |
-| `FILEMODE_READ`, `FILEMODE_WRITE`, `FILEMODE_APPEND`, `FILEMODE_READ_EXTENDED`, `FILEMODE_WRITE_EXTENDED` | The open modes "r", "w", "a", "r+" and "w+", for a compiler that does not take the `%"r+"` form |
-| `SK_FILE_START`, `SK_CURRENT_POSN` | The seek origins |
-| `DIR_ATTR_DIRECTORY`, `DIR_ATTR_ARCHIVE` | The attribute `attributes()` returns for a subfolder and for a file |
-| `BLOCK_SIZE`, `BYTES_IN_HEAD_BLOCK`, `BYTES_IN_BODY_BLOCK`, `LONGS_IN_HEAD_BLOCK`, `LONGS_IN_BODY_BLOCK` | The flash geometry, as the driver defines it |
-| `FL_FILENAME_SIZE` | The bytes that hold a stored name: 127 characters and the zero |
-| `OBJECT_VERSION` | The object's own version |
-| The error names | See [Errors](#errors) |
-
-### Matching overrides: one driver or two
-
-**WARNING:** *If your program also declares flash_fs directly, that declaration must carry the overrides the object forwards: `MAX_FILES_OPEN = MAX_FLASH_BUFFERS`, `FIRST_BLOCK = FS_FIRST_BLOCK`, `LAST_BLOCK = FS_LAST_BLOCK` and `HANDLE_BASE = FS_HANDLE_BASE`, each at its value. If any one differs, the compiler builds a second copy of the driver, with its own block tables and its own lock, over the one flash chip. It gives no warning.*
-
-Declarations that agree share one driver. Declarations that disagree build two, and neither knows what the other has written or holds open, and the lock of one does not hold off the other. A program built that way is not safe to run on a flash that holds files.
-
-A declaration whose overrides equal the driver's defaults builds the same image as one with no overrides, so you can leave out an override that is at its default.
-
-```spin2
-OBJ { Objects Used by this Object }
-
-    dfs   : "flash_fs_folders" | MAX_FLASH_BUFFERS = 4, FS_FIRST_BLOCK = $100, FS_LAST_BLOCK = $FFF, FS_HANDLE_BASE = 0
-    flash : "flash_fs"         | MAX_FILES_OPEN = 4, FIRST_BLOCK = $100, LAST_BLOCK = $FFF, HANDLE_BASE = 0
-```
-
-The same holds for the object itself: every declaration of **flash_fs_folders.spin2** in one program, in any of your objects, must give the same overrides. Otherwise the program builds two handle tables over the one driver.
-
-### What it costs in hub RAM
-
-Measured with pnut-ts 1.55.12 and its `-m` map, on a program that declares the object, calls `mount()` and does nothing else, at the defaults:
-
-| Part | Bytes |
-| --- | --- |
-| Code and DAT, all images | 46,184 |
-| VAR | 16 |
-| **Total** | **46,200** |
-| Of the code and DAT: the image of **flash_fs_folders.spin2** | 8,846 |
-| Of the code and DAT: the image of **flash_fs.spin2** at `MAX_FLASH_BUFFERS` 3 | 37,308 |
-
-The object defaults to three open files and flash_fs to two, so a program that uses only the object holds one more 4 KB file buffer than a program that uses flash_fs alone. The next table sets the same measurement beside the other ways of declaring them:
-
-| Program | Drivers built | Code and DAT | VAR | Total |
-| --- | --- | --- | --- | --- |
-| flash_fs alone, default 2 open files | 1 | 33,072 | 12 | 33,084 |
-| flash_fs alone, 3 open files | 1 | 37,336 | 12 | 37,348 |
-| The object alone, defaults | 1 | 46,184 | 16 | 46,200 |
-| The object and flash_fs with `MAX_FILES_OPEN = 3` (matching) | 1 | 46,196 | 24 | 46,220 |
-| The object and flash_fs at its defaults (mismatched) | 2 | 79,240 | 24 | 79,264 |
-
-Each program in the table is a `main()` that calls `mount()` of what it declares. The mismatched build holds a whole second copy of the driver.
+At its defaults the object has six handles, at most three of them files at one time. [Declaring the object](#declaring-the-object) lists the constants you can change and what the object costs in hub RAM. A program that also declares flash_fs directly must follow [Matching overrides](#matching-overrides-one-driver-or-two).
 
 ## A first program
 
@@ -213,6 +142,8 @@ PRI showError(pCaller, errorCode)
 ```
 
 Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps your files.
+
+The [folder demo](flash_fs_folders_demo.spin2) takes the next steps in one run: it builds a small folder tree, lists every folder, and renames, moves, copies and deletes files between folders. It erases the flash first.
 
 To list a folder, open it, read entries until `readDirectoryHandle()` returns 0, and close it. A subfolder is an entry of its own, listed once however many files lie in it. A return of 0 is the end of the folder or a failure, and `error()` tells which:
 
@@ -322,6 +253,85 @@ A handle used by one cog while another cog closes it, or unmounts the flash, is 
 | The current folder | For each cog |
 | `error()` | For each cog |
 | The current directory entry: what `fileName()`, `fileSize()` and `attributes()` describe | For each cog |
+
+## Declaring the object
+
+Call `init()` or `mount()` first. Either creates the object's lock, which is kept until reset or power-off. Mount, unmount and format the flash through this object, so that its handle table follows the driver.
+
+### The constants
+
+You override these on the OBJ line, as you do for flash_fs:
+
+```spin2
+OBJ { Objects Used by this Object }
+
+    dfs : "flash_fs_folders" | MAX_OPEN_FILES = 8, MAX_FLASH_BUFFERS = 4    ' 8 handles, 4 of them files at one time
+```
+
+| Constant | Default | What it sets |
+| --- | --- | --- |
+| `MAX_OPEN_FILES` | 6 | The object's handles, shared by files and directories. The handles are 0 to `MAX_OPEN_FILES` - 1 whatever `FS_HANDLE_BASE` is |
+| `MAX_FLASH_BUFFERS` | 3 | The files open at one time. It is the driver's `MAX_FILES_OPEN`: each open file takes a driver handle and its 4 KB buffer. A directory takes none |
+| `FS_FIRST_BLOCK` | `$080` | The driver's `FIRST_BLOCK`: the first 4 KB block the filesystem uses. The default leaves the first 512 KB for the boot image |
+| `FS_LAST_BLOCK` | `$FFF` | The driver's `LAST_BLOCK`: the last block it uses |
+| `FS_HANDLE_BASE` | 0 | The driver's `HANDLE_BASE`, 0 or 1. The driver's handle inside an object handle is never returned to you |
+
+The compiler checks none of the values. `mount()` and `format()` check `MAX_FLASH_BUFFERS` (1 or more) and `FS_HANDLE_BASE` (0 or 1) when they run, and return E_NO_HANDLE or E_BAD_HANDLE for a build outside them. The block limits are the driver's: `FS_LAST_BLOCK - FS_FIRST_BLOCK + 1` can be no more than 4,095 blocks.
+
+At the defaults, six handles are three files plus three directories, or any mix with at most three files.
+
+The object also defines the names a program uses with its calls:
+
+| Names | What they are |
+| --- | --- |
+| `FILEMODE_READ`, `FILEMODE_WRITE`, `FILEMODE_APPEND`, `FILEMODE_READ_EXTENDED`, `FILEMODE_WRITE_EXTENDED` | The open modes "r", "w", "a", "r+" and "w+", for a compiler that does not take the `%"r+"` form |
+| `SK_FILE_START`, `SK_CURRENT_POSN` | The seek origins |
+| `DIR_ATTR_DIRECTORY`, `DIR_ATTR_ARCHIVE` | The attribute `attributes()` returns for a subfolder and for a file |
+| `BLOCK_SIZE`, `BYTES_IN_HEAD_BLOCK`, `BYTES_IN_BODY_BLOCK`, `LONGS_IN_HEAD_BLOCK`, `LONGS_IN_BODY_BLOCK` | The flash geometry, as the driver defines it |
+| `FL_FILENAME_SIZE` | The bytes that hold a stored name: 127 characters and the zero |
+| `OBJECT_VERSION` | The object's own version |
+| The error names | See [Errors](#errors) |
+
+### Matching overrides: one driver or two
+
+**WARNING:** *If your program also declares flash_fs directly, that declaration must carry the overrides the object forwards: `MAX_FILES_OPEN = MAX_FLASH_BUFFERS`, `FIRST_BLOCK = FS_FIRST_BLOCK`, `LAST_BLOCK = FS_LAST_BLOCK` and `HANDLE_BASE = FS_HANDLE_BASE`, each at its value. If any one differs, the compiler builds a second copy of the driver, with its own block tables and its own lock, over the one flash chip. It gives no warning.*
+
+Declarations that agree share one driver. Declarations that disagree build two, and neither knows what the other has written or holds open, and the lock of one does not hold off the other. A program built that way is not safe to run on a flash that holds files.
+
+A declaration whose overrides equal the driver's defaults builds the same image as one with no overrides, so you can leave out an override that is at its default.
+
+```spin2
+OBJ { Objects Used by this Object }
+
+    dfs   : "flash_fs_folders" | MAX_FLASH_BUFFERS = 4, FS_FIRST_BLOCK = $100, FS_LAST_BLOCK = $FFF, FS_HANDLE_BASE = 0
+    flash : "flash_fs"         | MAX_FILES_OPEN = 4, FIRST_BLOCK = $100, LAST_BLOCK = $FFF, HANDLE_BASE = 0
+```
+
+The same holds for the object itself: every declaration of **flash_fs_folders.spin2** in one program, in any of your objects, must give the same overrides. Otherwise the program builds two handle tables over the one driver.
+
+### What it costs in hub RAM
+
+Measured with pnut-ts 1.55.12 and its `-m` map, on a program that declares the object, calls `mount()` and does nothing else, at the defaults:
+
+| Part | Bytes |
+| --- | --- |
+| Code and DAT, all images | 46,184 |
+| VAR | 16 |
+| **Total** | **46,200** |
+| Of the code and DAT: the image of **flash_fs_folders.spin2** | 8,846 |
+| Of the code and DAT: the image of **flash_fs.spin2** at `MAX_FLASH_BUFFERS` 3 | 37,308 |
+
+The object defaults to three open files and flash_fs to two, so a program that uses only the object holds one more 4 KB file buffer than a program that uses flash_fs alone. The next table sets the same measurement beside the other ways of declaring them:
+
+| Program | Drivers built | Code and DAT | VAR | Total |
+| --- | --- | --- | --- | --- |
+| flash_fs alone, default 2 open files | 1 | 33,072 | 12 | 33,084 |
+| flash_fs alone, 3 open files | 1 | 37,336 | 12 | 37,348 |
+| The object alone, defaults | 1 | 46,184 | 16 | 46,200 |
+| The object and flash_fs with `MAX_FILES_OPEN = 3` (matching) | 1 | 46,196 | 24 | 46,220 |
+| The object and flash_fs at its defaults (mismatched) | 2 | 79,240 | 24 | 79,264 |
+
+Each program in the table is a `main()` that calls `mount()` of what it declares. The mismatched build holds a whole second copy of the driver.
 
 ## The methods
 
