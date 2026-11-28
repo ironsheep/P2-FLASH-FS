@@ -27,6 +27,12 @@ CON { terminal }
     PGM_TX          = 62                                    ' programming port: data to the terminal
     UART_BITS       = 8                                     ' data bits in each serial character
     RX_DATA_SHIFT   = 32 - UART_BITS                        ' the received character is in the top bits of RDPIN
+    RX_BUF_SIZE     = 256                                   ' characters received and not yet read
+    TX_BUF_SIZE     = 128                                   ' characters waiting to be sent
+
+    ' the longs of serialLink, which the serial cog reads through PTRA
+    #0, LINK_RX_HEAD, LINK_RX_TAIL, LINK_TX_HEAD, LINK_TX_TAIL, LINK_RX_BUF, LINK_TX_BUF, LINK_TIMING
+    LINK_LONGS
 
     ' characters the terminal sends or understands
     CH_BACKSPACE    = 8
@@ -84,6 +90,12 @@ VAR { the command line }
     BYTE    folderText[NAME_BYTES + 1]                      ' a folder from the root, built for move
     LONG    wordAt[MAX_TOKENS]                              ' where each word starts in the line
     LONG    wordCount                                       ' the words in the line
+
+VAR { the serial link, shared with the serial cog }
+
+    BYTE    rxBuf[RX_BUF_SIZE]                              ' characters received: the serial cog writes at the head
+    BYTE    txBuf[TX_BUF_SIZE]                              ' characters to send: the serial cog sends from the tail
+    LONG    serialLink[LINK_LONGS]                          ' the buffer indexes, the buffers' addresses and the bit timing
 
 PUB main() | command
 '' Start the terminal, wait for a key, then read and run commands
@@ -825,45 +837,46 @@ PRI to_lower(charValue) : lowerValue
     if charValue >= "A" AND charValue <= "Z"
         lowerValue += CASE_OFFSET
 
-PRI start_terminal() | bitTiming
-' Set up the programming port pins as the terminal's serial link.
+PRI start_terminal()
+' Start the serial cog, which runs the terminal's link through a receive and a transmit buffer.
 
-' Local Variables:
-' @local bitTiming - the smart pins' bit period and word size
-
-    bitTiming := (muldiv64(clkfreq, $1_0000, BR_TERM) & $FFFF_FC00) | (UART_BITS - 1)
-    pinstart(PGM_RX, P_ASYNC_RX, bitTiming, 0)
-    pinstart(PGM_TX, P_ASYNC_TX | P_OE, bitTiming, 0)
+    longfill(@serialLink, 0, LINK_LONGS)
+    serialLink[LINK_RX_BUF] := @rxBuf
+    serialLink[LINK_TX_BUF] := @txBuf
+    serialLink[LINK_TIMING] := (muldiv64(clkfreq, $1_0000, BR_TERM) & $FFFF_FC00) | (UART_BITS - 1)
+    coginit(COGEXEC_NEW, @serialCog, @serialLink)
 
 PRI wait_for_terminal()
 ' Discard anything received, then wait for a key, so the terminal is open before the first text.
 
-    repeat while pinr(PGM_RX)
-        akpin(PGM_RX)                                       ' acknowledge the character, dropping it
+    serialLink[LINK_RX_TAIL] := serialLink[LINK_RX_HEAD]
     rx()
 
-PRI rx() : charValue
+PRI rx() : charValue | tail
 ' Wait for a character from the terminal and return it.
 
 ' @returns charValue - the character
 
-    repeat until pinr(PGM_RX)
-    charValue := rdpin(PGM_RX) >> RX_DATA_SHIFT
+' Local Variables:
+' @local tail - where the character is in the receive buffer
 
-PRI tx(charValue) | busy
-' Send a character to the terminal, and wait until it is sent.
+    tail := serialLink[LINK_RX_TAIL]
+    repeat while tail == serialLink[LINK_RX_HEAD]
+    charValue := rxBuf[tail]
+    serialLink[LINK_RX_TAIL] := (tail + 1) // RX_BUF_SIZE
+
+PRI tx(charValue) | head
+' Put a character in the transmit buffer, waiting while it is full.
 
 ' @param charValue - the character
 
 ' Local Variables:
-' @local busy - the smart pin's state: C holds its busy flag
+' @local head - where the character goes in the transmit buffer
 
-    org
-                wypin   charValue, #PGM_TX
-                waitx   #1                                  ' the busy flag can be read three clocks after WYPIN
-.wait           rdpin   busy, #PGM_TX               wc
-        if_c    jmp     #.wait
-    end
+    head := serialLink[LINK_TX_HEAD]
+    repeat while (head + 1) // TX_BUF_SIZE == serialLink[LINK_TX_TAIL]
+    txBuf[head] := charValue
+    serialLink[LINK_TX_HEAD] := (head + 1) // TX_BUF_SIZE
 
 PRI str(p_text)
 ' Send a zstring to the terminal; each CR in it ends a line.
@@ -994,6 +1007,63 @@ DAT { demo file contents }
     textP2          BYTE    "Propeller 2 from Parallax", 0
     textUsa         BYTE    "Made in the United States of America", 0
     textFruits      BYTE    "Apples, Oranges, Pears", 0
+
+DAT { the serial cog }
+
+' Started with PTRA at serialLink. It loops: a character received goes into the receive buffer at
+' its head (a full buffer drops the oldest characters), and once the transmit pin is not busy, the
+' character at the transmit buffer's tail goes to the pin.
+
+                alignl                                      ' the cog code follows byte data
+                org
+serialCog       rdlong  bitClocks, ptra[LINK_TIMING]
+                rdlong  rxBase, ptra[LINK_RX_BUF]
+                rdlong  txBase, ptra[LINK_TX_BUF]
+                wrpin   rxMode, #PGM_RX
+                wxpin   bitClocks, #PGM_RX
+                dirh    #PGM_RX
+                wrpin   txMode, #PGM_TX
+                wxpin   bitClocks, #PGM_TX
+                dirh    #PGM_TX
+
+uartLoop        call    #rxSerial
+                call    #txSerial
+                jmp     #uartLoop
+
+rxSerial        testp   #PGM_RX                     wc      ' a character received?
+        if_nc   ret
+                rdpin   pinChar, #PGM_RX
+                shr     pinChar, #RX_DATA_SHIFT
+                rdlong  bufIndex, ptra[LINK_RX_HEAD]
+                mov     bufAddr, rxBase
+                add     bufAddr, bufIndex
+                wrbyte  pinChar, bufAddr                    ' rxBuf[head] := the character
+                incmod  bufIndex, #RX_BUF_SIZE - 1
+        _ret_   wrlong  bufIndex, ptra[LINK_RX_HEAD]
+
+txSerial        rdpin   bufAddr, #PGM_TX            wc      ' the busy flag into C
+        if_c    ret
+                rdlong  bufIndex, ptra[LINK_TX_TAIL]
+                rdlong  bufAddr, ptra[LINK_TX_HEAD]
+                cmp     bufAddr, bufIndex           wz      ' a character to send?
+        if_z    ret
+                mov     bufAddr, txBase
+                add     bufAddr, bufIndex
+                rdbyte  pinChar, bufAddr                    ' the character at txBuf[tail]
+                wypin   pinChar, #PGM_TX
+                incmod  bufIndex, #TX_BUF_SIZE - 1
+        _ret_   wrlong  bufIndex, ptra[LINK_TX_TAIL]
+
+rxMode          LONG    P_ASYNC_RX
+txMode          LONG    P_ASYNC_TX | P_OE
+
+bitClocks       RES     1                                   ' the bit period and word size
+rxBase          RES     1                                   ' the address of rxBuf
+txBase          RES     1                                   ' the address of txBuf
+pinChar         RES     1                                ' the character moved
+bufIndex        RES     1                                   ' a buffer's head or tail
+bufAddr         RES     1                                   ' a buffer address, or a scratch value
+                fit     $1F0
 
 CON { license }
 
