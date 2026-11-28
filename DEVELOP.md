@@ -28,9 +28,14 @@ Additional pages:
 
 ## Step 1: Download the latest flash_fs.spin2 file
 
-Every time you wish to start a project using the flash filesystem you will want to download the latest version from the repository [ironsheep/P2-FLASH-FS](https://github.com/ironsheep/P2-FLASH-FS). In the list of files on the top page you will see the file `flash_fs.spin2`. You can download this single file to get the latest or you can navigate to the [releases](https://github.com/ironsheep/P2-FLASH-FS/releases) page, where each release offers `flash_fs.spin2`, `flash_fs_folders.spin2`, their interface documents and the demos as separate downloads.
+Every time you wish to start a project using the flash filesystem you will want to download the latest version from the repository [ironsheep/P2-FLASH-FS](https://github.com/ironsheep/P2-FLASH-FS). In the list of files on the top page you will see the file `flash_fs.spin2`. You can download this single file to get the latest, or you can navigate to the [releases](https://github.com/ironsheep/P2-FLASH-FS/releases) page. Each release offers two zips, and each holds the driver with its interface document, `flash_fs.txt`:
 
-For folders, download **flash_fs_folders.spin2** as well. It needs `flash_fs.spin2` beside it, and [Adding the object](FOLDERS.md#adding-the-object) takes you from there.
+| Release zip | Download it for |
+| --- | --- |
+| `cgsm_flash_file_demo.zip` | The driver alone, with Jon McPhalen's interactive demo |
+| `flash_fs_folders.zip` | Folders: the driver and the folder object, **flash_fs_folders.spin2**, with its interface document and two folder demos |
+
+The folder object needs `flash_fs.spin2` beside it, and [Adding the object](FOLDERS.md#adding-the-object) takes you from there.
 
 ## Step 2: Include the Flash FS object in your top file
 
@@ -179,7 +184,7 @@ Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps y
 
 Now that your filesystem is mounted you are free to do normal file operations. The filesystem API is very similar to the ANSI-C file handling API so this all should feel pretty natural to you. Where it differs, [Differences from ANSI C](USING.md#differences-from-ansi-c) says how and why. The driver does not check some things, such as another user of the flash pins, and the README lists them under [Known limits](README.md#known-limits).
 
-Review the [Flash FS Object I/F Documentation](flash_fs.txt) then start reading and writing files! With the folder object, its [Object I/F Documentation](flash_fs_folders.txt) and the [folder demo](flash_fs_folders_demo.spin2) are the next steps.
+Review the [Flash FS Object I/F Documentation](flash_fs.txt) then start reading and writing files! With the folder object, its [Object I/F Documentation](flash_fs_folders.txt), the [folder shell](flash_fs_folders_shell.spin2) and the [folder demo](flash_fs_folders_demo.spin2) are the next steps.
 
 That's all there is to it! Please Enjoy!
 

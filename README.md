@@ -11,6 +11,8 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 v2.1.1 (2026-11-27)
 - New: flash_fs_folders.spin2, folders and the dual SD/flash driver's file API over the flash
 - Each cog has its own current folder, error() and directory entry
+- New: flash_fs_folders_shell.spin2, an interactive terminal demo of folders
+- Each release offers two zips: cgsm_flash_file_demo.zip and flash_fs_folders.zip
 - A dual-driver flash program builds once the dev parameter is dropped; see FOLDERS.md
 - The driver, flash_fs.spin2, is unchanged at v2.1.0
 - Upgrading from v2.0? See MIGRATING.md
@@ -42,6 +44,7 @@ Additional pages:
 
 - [Folders](FOLDERS.md) - adding the object, a first program, paths, folders, every method and the move from the dual SD/flash driver
 - [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
+- [Folder shell](flash_fs_folders_shell.spin2) - an interactive terminal demo: the flash file demo's commands, with folders, `cd`, `pwd` and `tree`
 - [Folder demo](flash_fs_folders_demo.spin2) - builds a folder tree, lists it, and moves, copies and renames files between folders
 
 **Sizing and speed**
@@ -76,9 +79,17 @@ The following files can be found at the top level of this repository:
 | [`flash_fs_folders.txt`](./flash_fs_folders.txt) | Object Interface Document for the folder object
 | [`FOLDERS.md`](./FOLDERS.md) | The folder object's page: its methods, its errors and the move from the dual SD/flash driver
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
-| [`cgsm_flash_file_demo.zip`](./cgsm_flash_file_demo.zip) | Jon McPhalen's latest Interactive Filesystem Demo
+| [`packages/cgsm_flash_file_demo/`](./packages/cgsm_flash_file_demo/) | Jon McPhalen's Interactive Filesystem Demo
 | [`flash_fs_demo.spin2`](./flash_fs_demo.spin2) | Chip's original light-weight non-interactive demo
+| [`flash_fs_folders_shell.spin2`](./flash_fs_folders_shell.spin2) | An interactive terminal demo of the folder object
 | [`flash_fs_folders_demo.spin2`](./flash_fs_folders_demo.spin2) | A light-weight non-interactive demo of the folder object
+
+Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one folder, with a `_README_.txt` that lists them, the `CHANGELOG.md`, the `copyright` and the `LICENSE`:
+
+| Release zip | What it holds |
+| --- | --- |
+| `cgsm_flash_file_demo.zip` | The driver, `flash_fs.spin2`, its interface document, and Jon McPhalen's interactive demo with its objects |
+| `flash_fs_folders.zip` | The driver and the folder object, `flash_fs_folders.spin2`, with both interface documents, the folder shell and the folder demo |
 
 Will it fit your project?
 
@@ -109,7 +120,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 
 ## Quick start
 
-Download `flash_fs.spin2` from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases), put it in your project, and include it in your top-level object. You simply include the file with something like:
+Download `cgsm_flash_file_demo.zip` from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases), copy the `flash_fs.spin2` it holds into your project, and include it in your top-level object. You simply include the file with something like:
 
 ```spin2
 OBJ { Objects Used by this Object }

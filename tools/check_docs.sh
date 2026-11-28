@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # check_docs.sh - documentation-drift checker: compares the driver with the files that
-# describe it. Shell tools only (bash, awk, sed, grep, unzip, cmp).
+# describe it. Shell tools only (bash, awk, sed, grep).
 #
 # Checks, each reported under its own heading:
 #   1. every PUB signature in flash_fs.spin2 (TEST_ methods excluded) against the
@@ -34,9 +34,7 @@
 #      the same run sorted by cog, carries the row's count), against
 #      the last `RESULT: PASS|FAIL <program> P/T` line of each RegresssionTests/*.log;
 #      a log with no RESULT line is reported
-#   5. the flash_fs.spin2 inside cgsm_flash_file_demo.zip (and cgsm_flash_file_demo/
-#      flash_fs.spin2 when present, else reported as skipped) byte-identical to the
-#      root driver
+# The release zips are built from the tree by tools/make_release.sh, which checks them.
 #
 # Line prefixes: DRIFT a mismatch, INFO a fact worth knowing that is not drift,
 # SKIP a check that could not run on an optional input, ok a clean comparison.
@@ -72,8 +70,6 @@ DRIVER="flash_fs.spin2"
 APITXT="flash_fs.txt"
 README="README.md"
 TESTREADME="RegresssionTests/README.md"
-ZIP="cgsm_flash_file_demo.zip"
-DEMOCOPY="cgsm_flash_file_demo/flash_fs.spin2"
 CHANGELOG="CHANGELOG.md"
 OBJECT="flash_fs_folders.spin2"
 FOLDERSMD="FOLDERS.md"
@@ -95,24 +91,17 @@ need_file() {
         missing=$((missing + 1))
     fi
 }
-for f in "$DRIVER" "$APITXT" "$README" "$TESTREADME" "$ZIP" "$OBJECT" "$FOLDERSMD" "$OBJTXT"; do need_file "$f"; done
+for f in "$DRIVER" "$APITXT" "$README" "$TESTREADME" "$OBJECT" "$FOLDERSMD" "$OBJTXT"; do need_file "$f"; done
 if [[ ! -d DOCs ]]; then
     echo "ERROR  required input missing: DOCs/" >&2; missing=$((missing + 1))
-fi
-if ! command -v unzip >/dev/null 2>&1; then
-    echo "ERROR  required tool missing: unzip" >&2; missing=$((missing + 1))
-fi
-if ! command -v cmp >/dev/null 2>&1; then
-    echo "ERROR  required tool missing: cmp" >&2; missing=$((missing + 1))
 fi
 if [[ $missing -gt 0 ]]; then
     echo "check_docs: $missing required input(s) missing under $ROOT - nothing was judged" >&2
     exit 3
 fi
 
-TMP="$(mktemp)" || die 3 "cannot create a temporary file"
 PROD="$(mktemp)" || die 3 "cannot create a temporary file"
-trap 'rm -f "$TMP" "$PROD"' EXIT
+trap 'rm -f "$PROD"' EXIT
 
 # The regression-test block (from the REMOVE BEFORE FLIGHT line to the end) ships commented out
 # and is not part of the public interface, so checks 1-3 read only the lines before it.
@@ -479,37 +468,6 @@ for base in "${!RPASS[@]}"; do
     [[ -n "${SEEN[$base]+x}" ]] || drift "$base: the README lists counts for it, no such log in RegresssionTests/"
 done
 [[ $drifts -eq $c4 ]] && ok "README counts match every log"
-
-# ---- check 5: demo driver copies ------------------------------------------------------
-
-echo ""
-echo "== 5. demo driver copies vs $DRIVER"
-c5=$drifts
-mapfile -t members < <(unzip -Z1 "$ZIP" 2>/dev/null | grep -E '(^|/)flash_fs\.spin2$' | grep -v -E '^__MACOSX/')
-if [[ ${#members[@]} -ne 1 ]]; then
-    echo "ERROR  $ZIP holds ${#members[@]} flash_fs.spin2 members (need exactly 1) or cannot be listed" >&2
-    exit 3
-fi
-if ! unzip -p "$ZIP" "${members[0]}" > "$TMP" 2>/dev/null; then
-    echo "ERROR  cannot extract ${members[0]} from $ZIP" >&2
-    exit 3
-fi
-out="$(cmp - "$DRIVER" < "$TMP" 2>&1)"
-if [[ $? -eq 0 ]]; then
-    ok "$ZIP:${members[0]} is byte-identical"
-else
-    drift "$ZIP:${members[0]} differs from $DRIVER - cmp: ${out#cmp: }"
-fi
-if [[ -f "$DEMOCOPY" ]]; then
-    out="$(cmp "$DEMOCOPY" "$DRIVER" 2>&1)"
-    if [[ $? -eq 0 ]]; then
-        ok "$DEMOCOPY is byte-identical"
-    else
-        drift "$DEMOCOPY differs from $DRIVER - cmp: ${out#cmp: }"
-    fi
-else
-    skip "$DEMOCOPY is absent (not compared)"
-fi
 
 # ---- summary --------------------------------------------------------------------------
 

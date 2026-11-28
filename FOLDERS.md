@@ -55,7 +55,7 @@ Versions: `version()` returns the version of the flash_fs driver the object runs
 
 ## Adding the object
 
-1. **Get the two files.** Download **flash_fs_folders.spin2** and **flash_fs.spin2** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases) and put both in your project.
+1. **Get the two files.** Download **flash_fs_folders.zip** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases) and copy the **flash_fs_folders.spin2** and **flash_fs.spin2** it holds into your project. The zip also holds both interface documents and the two folder demos.
 2. **Declare the object** in your top-level file. It declares flash_fs itself, so you do not:
 
    ```spin2
@@ -144,6 +144,10 @@ PRI showError(pCaller, errorCode)
 Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps your files.
 
 The [folder demo](flash_fs_folders_demo.spin2) takes the next steps in one run: it builds a small folder tree, lists every folder, and renames, moves, copies and deletes files between folders. It erases the flash first.
+
+The [folder shell](flash_fs_folders_shell.spin2) lets you try each step yourself. It is an interactive terminal at 230,400 baud on the programming port, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write`, `move` and `unmount` added. The prompt shows the current folder. Type `help`, then `mount`, then `demo` to write a small tree of folders and files, and try `tree /`, `cd logs/2026`, `dir` and `move feb.txt /archive`.
+
+The shell changes nothing on the flash until a command does: `format` erases every file, after it asks.
 
 To list a folder, open it, read entries until `readDirectoryHandle()` returns 0, and close it. A subfolder is an entry of its own, listed once however many files lie in it. A return of 0 is the end of the folder or a failure, and `error()` tells which:
 

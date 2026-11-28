@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # make_release.sh - prepare the assets of a GitHub release from the committed tree.
-# Shell tools only (bash, awk, sed, grep, unzip, cmp).
+# Shell tools only (bash, awk, sed, grep, cmp, zip, unzip).
 #
 # Checks, each a refusal when it fails:
 #   1. the tag is vX.Y.Z and is the release version: the higher of LIB_VERSION in
@@ -10,16 +10,23 @@
 #      part by part; its major.minor must also be LIB_VERSION's
 #   2. the newest CHANGELOG.md heading is "## <tag> (YYYY-MM-DD)" with a real date,
 #      not the YYYY-MM-DD placeholder
-#   3. the flash_fs.spin2 inside cgsm_flash_file_demo.zip is byte-identical to the root driver
-#   4. the "Version.... X.Y.Z" line of flash_fs.txt is LIB_VERSION's, and that of
+#   3. the "Version.... X.Y.Z" line of flash_fs.txt is LIB_VERSION's, and that of
 #      flash_fs_folders.txt is OBJECT_VERSION's: each is generated from its source
+#   4. each package's _README_.txt lists, under "Files:", exactly the files its zip holds
+#   5. each zip, read back, holds every file byte-identical to its source in the tree
 #
 # Output, in the output directory:
 #   release-notes.md           the body of the tag's CHANGELOG section, for the release page
-#   assets/                    the release assets, each copied from the tree:
-#                              flash_fs.spin2, flash_fs.txt, flash_fs_folders.spin2,
-#                              flash_fs_folders.txt, flash_fs_folders_demo.spin2 and
-#                              cgsm_flash_file_demo.zip
+#   assets/                    the release assets, two zips built from the tree:
+#     cgsm_flash_file_demo.zip   the driver and Jon McPhalen's interactive demo:
+#                                packages/cgsm_flash_file_demo/*, flash_fs.spin2, flash_fs.txt
+#     flash_fs_folders.zip       the driver, the folder object and its two demos:
+#                                packages/flash_fs_folders/*, flash_fs.spin2, flash_fs.txt,
+#                                flash_fs_folders.spin2, flash_fs_folders.txt,
+#                                flash_fs_folders_shell.spin2, flash_fs_folders_demo.spin2
+#                              each with CHANGELOG.md, copyright and LICENSE, under a folder
+#                              of the zip's name
+#   stage/                     the folders the zips were built from
 #
 # Usage: tools/make_release.sh <tag> [--out DIR]
 #   <tag>       the release tag, e.g. v2.1.0
@@ -33,10 +40,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DRIVER="$ROOT/flash_fs.spin2"
 OBJECT="$ROOT/flash_fs_folders.spin2"
 CHANGELOG="$ROOT/CHANGELOG.md"
-ZIP="$ROOT/cgsm_flash_file_demo.zip"
 DRIVERTXT="$ROOT/flash_fs.txt"
 OBJECTTXT="$ROOT/flash_fs_folders.txt"
-ASSETS=("$DRIVER" "$DRIVERTXT" "$OBJECT" "$OBJECTTXT" "$ROOT/flash_fs_folders_demo.spin2" "$ZIP")
+PACKAGES="$ROOT/packages"
+# Each zip: its name, then the tree files it takes beside packages/<name>/*, paths from the root
+PAPERS=(CHANGELOG.md copyright LICENSE)
+FLASH_ZIP=cgsm_flash_file_demo
+FLASH_FILES=(flash_fs.spin2 flash_fs.txt "${PAPERS[@]}")
+FOLDER_ZIP=flash_fs_folders
+FOLDER_FILES=(flash_fs.spin2 flash_fs.txt flash_fs_folders.spin2 flash_fs_folders.txt
+              flash_fs_folders_shell.spin2 flash_fs_folders_demo.spin2 "${PAPERS[@]}")
 OUT="$ROOT/dist"
 TAG=""
 
@@ -90,14 +103,7 @@ date="${BASH_REMATCH[2]}"
 [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || refuse "the $TAG CHANGELOG heading has no date yet: ($date)"
 echo "ok     CHANGELOG heading: $heading"
 
-# ---- check 3: the demo zip's driver copy -------------------------------------------------
-
-mapfile -t members < <(unzip -Z1 "$ZIP" 2>/dev/null | grep -E '(^|/)flash_fs\.spin2$' | grep -v -E '^__MACOSX/')
-[[ ${#members[@]} -eq 1 ]] || refuse "$(basename "$ZIP") holds ${#members[@]} flash_fs.spin2 members (need exactly 1)"
-unzip -p "$ZIP" "${members[0]}" | cmp -s - "$DRIVER" || refuse "$(basename "$ZIP"):${members[0]} differs from flash_fs.spin2"
-echo "ok     $(basename "$ZIP") holds the current driver"
-
-# ---- check 4: each interface document's version ------------------------------------------
+# ---- check 3: each interface document's version ------------------------------------------
 
 # txt_version FILE - the X.Y.Z of the first "Version.... X.Y.Z" line of FILE, or nothing.
 txt_version() {
@@ -109,18 +115,56 @@ objtxtv="$(txt_version "$OBJECTTXT")"
 [[ "$objtxtv" == "$objn" ]] || refuse "flash_fs_folders.txt says Version ${objtxtv:-(none)}, OBJECT_VERSION is $objn: regenerate it from the object"
 echo "ok     flash_fs.txt is $drvtxtv and flash_fs_folders.txt is $objtxtv"
 
-# ---- output ---------------------------------------------------------------------------
+# ---- output: the release notes ---------------------------------------------------------
 
-mkdir -p "$OUT/assets" || refuse "cannot create $OUT/assets"
+command -v zip >/dev/null 2>&1 || refuse "required tool missing: zip"
+mkdir -p "$OUT/assets" "$OUT/stage" || refuse "cannot create $OUT/assets and $OUT/stage"
+OUT="$(cd "$OUT" && pwd)"
+rm -f "$OUT"/assets/*                   # only this run's assets are uploaded
 awk -v h="$heading" '
     $0 == h { inside = 1; next }
     inside && /^## / { exit }
     inside { print }
 ' "$CHANGELOG" | sed -e '/./,$!d' > "$OUT/release-notes.md"
 [[ -s "$OUT/release-notes.md" ]] || refuse "the $TAG CHANGELOG section is empty"
-for f in "${ASSETS[@]}"; do
-    [[ -f "$f" ]] || refuse "release asset $(basename "$f") is missing"
-    cp "$f" "$OUT/assets/" || refuse "cannot copy $(basename "$f") to $OUT/assets"
-done
-echo "ok     wrote $OUT/release-notes.md ($(wc -l < "$OUT/release-notes.md") lines) and ${#ASSETS[@]} assets in $OUT/assets:"
-for f in "${ASSETS[@]}"; do echo "         $(basename "$f")"; done
+echo "ok     wrote $OUT/release-notes.md ($(wc -l < "$OUT/release-notes.md") lines)"
+
+# ---- checks 4 and 5, per zip: build it, then read it back ------------------------------
+
+# build_zip NAME FILE... - stage packages/NAME/* and each FILE (a path from the root) in
+# $OUT/stage/NAME, check the staged README's file list (check 4), zip the folder to
+# $OUT/assets/NAME.zip, and compare every member with its source (check 5).
+build_zip() {
+    local name="$1"; shift
+    local stage="$OUT/stage/$name" zipfile="$OUT/assets/$name.zip"
+    local -a sources=()
+    local src base listed held member
+    [[ -d "$PACKAGES/$name" ]] || refuse "packages/$name/ is missing"
+    for src in "$PACKAGES/$name"/*; do [[ -f "$src" ]] && sources+=("$src"); done
+    for src in "$@"; do sources+=("$ROOT/$src"); done
+    rm -rf "$stage" && mkdir -p "$stage" || refuse "cannot create $stage"
+    for src in "${sources[@]}"; do
+        base="$(basename "$src")"
+        [[ -f "$src" ]] || refuse "$name.zip: ${src#"$ROOT"/} is missing"
+        [[ -e "$stage/$base" ]] && refuse "$name.zip: two sources are named $base"
+        cp "$src" "$stage/" || refuse "cannot stage $base"
+    done
+    [[ -f "$stage/_README_.txt" ]] || refuse "packages/$name/_README_.txt is missing"
+    listed="$(awk '/^Files:/ { inside = 1; next } inside && /^[[:space:]]*$/ { exit }
+                   inside && /^  [^ ]/ { print $1 }' "$stage/_README_.txt" | sort)"
+    held="$(cd "$stage" && ls -1 | grep -v -x '_README_.txt' | sort)"
+    [[ "$listed" == "$held" ]] || refuse "packages/$name/_README_.txt lists files the zip does not hold, or misses one: listed [$(echo $listed)], held [$(echo $held)]"
+    echo "ok     packages/$name/_README_.txt lists every other file of $name.zip"
+    (cd "$OUT/stage" && zip -q -X -r "$zipfile" "$name") || refuse "cannot write $name.zip"
+    [[ "$(unzip -Z1 "$zipfile" | grep -c -v '/$')" -eq ${#sources[@]} ]] || refuse "$name.zip holds other than its ${#sources[@]} files"
+    for src in "${sources[@]}"; do
+        member="$name/$(basename "$src")"
+        unzip -p "$zipfile" "$member" | cmp -s - "$src" || refuse "$name.zip:$member differs from ${src#"$ROOT"/}"
+    done
+    echo "ok     $name.zip: ${#sources[@]} files, each byte-identical to the tree"
+}
+
+build_zip "$FLASH_ZIP" "${FLASH_FILES[@]}"
+build_zip "$FOLDER_ZIP" "${FOLDER_FILES[@]}"
+echo "ok     assets in $OUT/assets:"
+for f in "$OUT"/assets/*; do echo "         $(basename "$f")"; done
