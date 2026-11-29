@@ -2,7 +2,7 @@
 
 The regression test programs for the Flash FS driver and for its folder object, and the log of each program's last run. [Running the regression tests](../CONTRIBUTING.md#running-the-regression-tests) says how to build and run them.
 
-Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. The driver's programs ran on the v2.1.0 driver, which v2.1.1 ships unchanged. The folder object's programs ran on v2.1.1. Every program passed: 2,636 tests in 26 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
+Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. The driver's programs ran on the v2.1.0 driver, except `RT_filename_tests` and `RT_read_write_8cog_tests`, which ran on the v2.2.0 driver with the file-or-folder rule. The folder object's programs ran on v2.1.1. Every program passed: 2,637 tests in 26 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
 
 | Filename | Purpose | Description |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ Each program prints a `RESULT:` line with its pass and fail counts when it ends,
 | [RT\_read\_seek\_tests.spin2](RT_read_seek_tests.spin2) | The open for read seek test suite, with `SK_CURRENT_POSN` | PASS 88/88 - [log](RT_read_seek_tests.log) |
 | [RT\_write\_append\_tests.spin2](RT_write_append_tests.spin2) | The open for append test suite, with `flush()` | PASS 129/129 - [log](RT_write_append_tests.log) |
 | [RT\_read\_write\_circular\_tests.spin2](RT_read_write_circular_tests.spin2) | `open_circular()` for read and append: blocks are added and removed as they should be, and a read starts at the byte it should | PASS 279/279 - [log](RT_read_write_circular_tests.log) |
-| [RT\_read\_write\_8cog\_tests.spin2](RT_read_write_8cog_tests.spin2) | The multi-cog test suite | PASS 277/277, with two cogs racing for a name and a name under it; the total varies from run to run, with the random lengths the cogs draw - [log](RT_read_write_8cog_tests.log), [sorted by cog](RT_read_write_8cog_tests_byCog.log) |
+| [RT\_read\_write\_8cog\_tests.spin2](RT_read_write_8cog_tests.spin2) | The multi-cog test suite | PASS 278/278, with two cogs racing for a name and a name under it; the total varies from run to run, with the random lengths the cogs draw - [log](RT_read_write_8cog_tests.log), [sorted by cog](RT_read_write_8cog_tests_byCog.log) |
 | [RT\_read\_modify\_write\_tests.spin2](RT_read_modify_write_tests.spin2) | Read/modify/write with "r+" and "w+" | PASS 103/103 - [log](RT_read_modify_write_tests.log) |
 | [RT\_read\_circular\_compat\_tests.spin2](RT_read_circular_compat_tests.spin2) | Reading circular files written by v1.4 (an old-format head block) through `open_circular()`, with `seek()` and `file_size_for_handle()` | PASS 94/94 - [log](RT_read_circular_compat_tests.log) |
 | [RT\_rmw\_extended\_tests.spin2](RT_rmw_extended_tests.spin2) | Every open mode on a new and on an existing file; "r+" and "w+" reads, seeks, flushes, remounts and writes at and past the end; delete on empty close | PASS 132/132 - [log](RT_rmw_extended_tests.log) |
