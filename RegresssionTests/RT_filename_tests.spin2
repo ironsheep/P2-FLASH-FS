@@ -5,12 +5,14 @@
 ''               of 1 and 127 characters work end to end, names that differ only by case are separate
 ''               files, directory() returns a 127 character name intact and stays inside the name
 ''               buffer it is given, and a name of no characters, a NULL name and a name of 128 or
-''               more characters are refused by every call that takes a name and create nothing
+''               more characters are refused by every call that takes a name and create nothing, and
+''               a name is a file or a folder, never both: a call that creates a name under a file,
+''               or a name that files lie under, is refused
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 24 NOV 2026
+''   Updated.... 29 NOV 2026
 ''
 '' =================================================================================================
 
@@ -26,6 +28,11 @@
   fill the name field (the terminator and the fill value of the unused part of the field).
 
   At the end of the list directory() returns an empty name, and the size it reports is zero.
+
+  A name is a file or a folder, never both.  A call that creates a name is refused with E_NOT_A_DIR
+  when a folder of the name is a file, and with E_NOT_A_FILE when files lie under the name.  The
+  names of the files open for writing count, though their first commit has not reached the flash.
+  A refused call changes nothing.
 
   The calls that pass a NULL name run last: a driver that does not check the name reads from
   address 0 of the hub.
@@ -110,6 +117,16 @@ CON ' ---- Bad Names and Calls ----
     '  NP_COUNT                             - the number of calls
     #0, NP_OPEN, NP_OPEN_CIRCULAR, NP_RENAME_OLD, NP_RENAME_NEW, NP_DELETE, NP_CREATE_FILE, NP_EXISTS, NP_FILE_SIZE, NP_FILE_SIZE_UNUSED, NP_COUNT
 
+CON ' ---- File or Folder Calls ----
+
+    ' The calls that create a name, in the order ruleCall() dispatches them:
+    '  RC_OPEN_W, RC_OPEN_A, RC_OPEN_WP     - open() in modes "w", "a" and "w+"
+    '  RC_OPEN_CIRC                         - open_circular() in mode "a"
+    '  RC_CREATE                            - create_file()
+    '  RC_RENAME                            - rename() of a file to the name
+    '  RC_COUNT                             - the number of calls
+    #0, RC_OPEN_W, RC_OPEN_A, RC_OPEN_WP, RC_OPEN_CIRC, RC_CREATE, RC_RENAME, RC_COUNT
+
 CON ' ---- Pointers ----
 
     NULL_POINTER  = 0                                               ' an address of no string
@@ -132,6 +149,16 @@ DAT  ' ---- Names ----
     renamedFile     BYTE    "dst_name.bin", 0                       ' a good name for rename() to rename to
     zeroLenFile     BYTE    "len_zero.bin", 0                       ' a name create_file() is given with a length of zero
     negLenFile      BYTE    "len_negative.bin", 0                   ' a name create_file() is given with a length below zero
+    ruleFile        BYTE    "rule_a", 0                             ' a name that is a file, and the folder of ruleChild and ruleSibling
+    ruleChild       BYTE    "rule_a/b", 0                           ' a name under ruleFile
+    ruleSibling     BYTE    "rule_a/c", 0                           ' another name in the folder ruleFile names
+    ruleNear        BYTE    "rule_ab", 0                            ' a name that starts with the characters of ruleFile and has no "/"
+    ruleSource      BYTE    "rule_src", 0                           ' the file the rename cases rename
+    ruleOpenFile    BYTE    "rule_x", 0                             ' a name opened for writing and not committed
+    ruleOpenChild   BYTE    "rule_x/y", 0                           ' a name under ruleOpenFile
+    ruleDeepTop     BYTE    "rule_p", 0                             ' the first folder of ruleDeepMid and ruleDeepLeaf
+    ruleDeepMid     BYTE    "rule_p/q", 0                           ' a name two levels down, a folder of ruleDeepLeaf
+    ruleDeepLeaf    BYTE    "rule_p/q/r", 0                         ' a name three levels down
 
 DAT  ' ---- Buffers ----
 
@@ -171,6 +198,7 @@ PUB go() | status, pFailedCall
         testCaseOnlyDifferences()
         testDirectoryNames()
         testCreateFileLengths()
+        testFileOrFolderRule()
         testBadNames(NAME_EMPTY)
         testBadNames(NAME_LONG)
         testBadNames(NAME_LONGER)
@@ -452,6 +480,218 @@ PRI createLengthCase(pTitle, pFilename, byteCount) | filesBefore, filesAfter, bL
     utils.evaluateSubValue(bListed, @"the name is listed by directory()", FALSE)
     utils.evaluateSubValue(flash.exists(pFilename), @"exists() of the name", FALSE)
     flash.delete(pFilename)                             ' removes the file a driver that accepts the length makes
+
+PRI testFileOrFolderRule() | callIdx
+' A name is a file or a folder, never both: every call that creates a name is refused when a folder of the name is a file or files lie under the name.
+
+' Local Variables:
+' @local callIdx - number of the call being made
+
+    utils.startTestGroup(@"a name is a file or a folder, never both")
+    repeat RC_COUNT WITH callIdx                        ' a file "rule_a" exists: a name under it is refused
+        ruleCase(ruleTitle(callIdx, FALSE), callIdx, @ruleFile, @ruleChild, flash.E_NOT_A_DIR)
+    repeat RC_COUNT WITH callIdx                        ' a file "rule_a/b" exists: the name "rule_a" is refused
+        ruleCase(ruleTitle(callIdx, TRUE), callIdx, @ruleChild, @ruleFile, flash.E_NOT_A_FILE)
+    ruleOpenHandleCase(@"open(,w) of a name under a name that is open for writing and not committed is refused", @ruleOpenFile, @ruleOpenChild, flash.E_NOT_A_DIR)
+    ruleOpenHandleCase(@"open(,w) of a folder of a name that is open for writing and not committed is refused", @ruleOpenChild, @ruleOpenFile, flash.E_NOT_A_FILE)
+    ruleDeepCase()
+    ruleDeepFolderCase()
+    ruleRenameOntoChildCase()
+    ruleNoSlashCase()
+    ruleSiblingsCase()
+    ruleExistingFileCase()
+
+PRI ruleCase(pTitle, callIdx, pExisting, pNew, expectedCode) | returned, errCode, filesBefore, filesAfter
+' Make a file, create a name that breaks the rule with one call, and check the call was refused and changed nothing, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param callIdx - number of the call to make, one of the RC_ values
+' @param pExisting - address of zstring with the name of the file made first
+' @param pNew - address of zstring with the name the call creates
+' @param expectedCode - E_NOT_A_DIR or E_NOT_A_FILE, the code the call must return
+
+' Local Variables:
+' @local returned - what the call returned
+' @local errCode - error() after the call
+' @local filesBefore - files in the directory before the call
+' @local filesAfter - files in the directory after the call
+
+    utils.startTest(pTitle)
+    makeFile(pExisting)
+    if callIdx == RC_RENAME
+        makeFile(@ruleSource)
+
+    _, _, filesBefore := flash.stats()
+    returned, errCode := ruleCall(callIdx, pNew)
+    _, _, filesAfter := flash.stats()
+
+    utils.evaluateSubStatus(returned, @"the call was refused", expectedCode)
+    utils.evaluateSubStatus(errCode, @"error() after the call", expectedCode)
+    utils.evaluateSubValue(filesAfter, @"files in the directory", filesBefore)
+    utils.evaluateSubValue(flash.exists(pNew), @"exists() of the refused name", FALSE)
+    flash.delete(pNew)                                  ' removes the file a driver that accepts the name makes
+    flash.delete(pExisting)
+    if callIdx == RC_RENAME
+        flash.delete(@ruleSource)
+
+PRI ruleCall(callIdx, pName) : returned, errCode
+' Make one call that creates a name, and give a file that was opened a byte and a close so a driver that accepts the name makes a directory entry.
+
+' @param callIdx - number of the call to make, one of the RC_ values
+' @param pName - address of zstring with the name the call creates
+' @returns returned - what the call returned
+' @returns errCode - error() right after the call
+
+    case callIdx
+        RC_OPEN_W: returned := flash.open(pName, flash.FILEMODE_WRITE)
+        RC_OPEN_A: returned := flash.open(pName, flash.FILEMODE_APPEND)
+        RC_OPEN_WP: returned := flash.open(pName, flash.FILEMODE_WRITE_EXTENDED)
+        RC_OPEN_CIRC: returned := flash.open_circular(pName, flash.FILEMODE_APPEND, CIRC_LIMIT_BYTES)
+        RC_CREATE: returned := flash.create_file(pName, CREATE_FILL, CREATE_BYTES)
+        other: returned := flash.rename(@ruleSource, pName)
+    errCode := flash.error()
+
+    if callIdx <= RC_OPEN_CIRC
+        if isUsableHandle(returned)
+            flash.wr_byte(returned, DATA_BASE)
+            utils.closeHandle(returned)
+
+PRI ruleTitle(callIdx, bFolderCase) : pTitle
+' Give the title of the case of one call that creates a name.
+
+' @param callIdx - number of the call, one of the RC_ values
+' @param bFolderCase - FALSE for a name under a file, TRUE for a name that files lie under
+' @returns pTitle - address of zstring with the title
+
+    if bFolderCase
+        case callIdx
+            RC_OPEN_W: pTitle := @"open(,w) of a name that files lie under is refused"
+            RC_OPEN_A: pTitle := @"open(,a) of a name that files lie under is refused"
+            RC_OPEN_WP: pTitle := @"open(,w+) of a name that files lie under is refused"
+            RC_OPEN_CIRC: pTitle := @"open_circular(,a) of a name that files lie under is refused"
+            RC_CREATE: pTitle := @"create_file() of a name that files lie under is refused"
+            other: pTitle := @"rename() to a name that files lie under is refused"
+    else
+        case callIdx
+            RC_OPEN_W: pTitle := @"open(,w) of a name under a file is refused"
+            RC_OPEN_A: pTitle := @"open(,a) of a name under a file is refused"
+            RC_OPEN_WP: pTitle := @"open(,w+) of a name under a file is refused"
+            RC_OPEN_CIRC: pTitle := @"open_circular(,a) of a name under a file is refused"
+            RC_CREATE: pTitle := @"create_file() of a name under a file is refused"
+            other: pTitle := @"rename() to a name under a file is refused"
+
+PRI ruleOpenHandleCase(pTitle, pFirst, pSecond, expectedCode) | handle, returned, errCode
+' Open a new name for writing and leave it uncommitted, open a name that breaks the rule with it, and check the second open was refused, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param pFirst - address of zstring with the name opened first, which stays open with nothing written
+' @param pSecond - address of zstring with the name that breaks the rule with the first
+' @param expectedCode - E_NOT_A_DIR or E_NOT_A_FILE, the code the second open must return
+
+' Local Variables:
+' @local handle - handle of the first name
+' @local returned - what the second open() returned
+' @local errCode - error() after the second open()
+
+    utils.startTest(pTitle)
+    handle := openSub(pFirst, flash.FILEMODE_WRITE)     ' no write and no close: the name is not on the flash
+    utils.evaluateSubValue(flash.exists(pFirst), @"exists() of the name open for writing", FALSE)
+
+    returned := flash.open(pSecond, flash.FILEMODE_WRITE)
+    errCode := flash.error()
+    if isUsableHandle(returned)
+        utils.closeHandle(returned)                     ' a driver that accepts the name
+    utils.evaluateSubStatus(returned, @"open() of the name that breaks the rule", expectedCode)
+    utils.evaluateSubStatus(errCode, @"error() after the open", expectedCode)
+
+    closeSub(handle)                                    ' nothing was written: no file is left
+    utils.evaluateSubValue(flash.exists(pFirst), @"exists() of the first name after close()", FALSE)
+    utils.evaluateSubValue(flash.exists(pSecond), @"exists() of the second name after close()", FALSE)
+    flash.delete(pSecond)
+
+PRI ruleDeepCase()
+' A file "rule_p/q" exists: a name two folders below it is refused, as it is under a file.
+
+    utils.startTest(@"create_file() of rule_p/q/r is refused when the file rule_p/q exists")
+    makeFile(@ruleDeepMid)
+    checkStatus(flash.create_file(@ruleDeepLeaf, CREATE_FILL, CREATE_BYTES), flash.E_NOT_A_DIR, flash.E_NOT_A_DIR)
+    utils.evaluateSubValue(flash.exists(@ruleDeepLeaf), @"exists() of the refused name", FALSE)
+    utils.evaluateSubValue(flash.exists(@ruleDeepMid), @"exists() of the file", TRUE)
+    flash.delete(@ruleDeepLeaf)
+    flash.delete(@ruleDeepMid)
+
+PRI ruleDeepFolderCase()
+' A file "rule_p/q/r" exists: the names of its folders, one and two levels up, are refused.
+
+    utils.startTest(@"create_file() of rule_p/q and of rule_p is refused when the file rule_p/q/r exists")
+    makeFile(@ruleDeepLeaf)
+    checkStatus(flash.create_file(@ruleDeepMid, CREATE_FILL, CREATE_BYTES), flash.E_NOT_A_FILE, flash.E_NOT_A_FILE)
+    checkStatus(flash.create_file(@ruleDeepTop, CREATE_FILL, CREATE_BYTES), flash.E_NOT_A_FILE, flash.E_NOT_A_FILE)
+    utils.evaluateSubValue(flash.exists(@ruleDeepMid), @"exists() of the first refused name", FALSE)
+    utils.evaluateSubValue(flash.exists(@ruleDeepTop), @"exists() of the second refused name", FALSE)
+    flash.delete(@ruleDeepMid)
+    flash.delete(@ruleDeepTop)
+    flash.delete(@ruleDeepLeaf)
+
+PRI ruleRenameOntoChildCase()
+' Rename a file to a name under its own name: the file is a file, so its name cannot be a folder.
+
+    utils.startTest(@"rename() of rule_a to rule_a/b is refused, and the file keeps its name")
+    makeFile(@ruleFile)
+    checkStatus(flash.rename(@ruleFile, @ruleChild), flash.E_NOT_A_DIR, flash.E_NOT_A_DIR)
+    utils.evaluateSubValue(flash.exists(@ruleFile), @"exists() of the old name", TRUE)
+    utils.evaluateSubValue(flash.exists(@ruleChild), @"exists() of the new name", FALSE)
+    flash.delete(@ruleChild)
+    flash.delete(@ruleFile)
+
+PRI ruleNoSlashCase()
+' A name with no "/" is a file whatever the other names are: a name that starts with the characters of another is no folder of it.
+
+    utils.startTest(@"a name that starts with another name and has no / is not refused")
+    makeFile(@ruleFile)
+    checkStatus(flash.create_file(@ruleNear, CREATE_FILL, CREATE_BYTES), flash.SUCCESS, flash.SUCCESS)
+    checkStatus(flash.rename(@ruleNear, @ruleSource), flash.SUCCESS, flash.SUCCESS)
+    utils.evaluateSubValue(flash.exists(@ruleFile), @"exists() of the first name", TRUE)
+    utils.evaluateSubValue(flash.exists(@ruleSource), @"exists() of the renamed name", TRUE)
+    flash.delete(@ruleSource)
+    flash.delete(@ruleNear)
+    flash.delete(@ruleFile)
+
+PRI ruleSiblingsCase()
+' Two files in one folder are no clash: the folder is a name under neither of them.
+
+    utils.startTest(@"two names in one folder are not refused")
+    makeFile(@ruleChild)
+    checkStatus(flash.create_file(@ruleSibling, CREATE_FILL, CREATE_BYTES), flash.SUCCESS, flash.SUCCESS)
+    utils.evaluateSubValue(flash.exists(@ruleChild), @"exists() of the first name", TRUE)
+    utils.evaluateSubValue(flash.exists(@ruleSibling), @"exists() of the second name", TRUE)
+    flash.delete(@ruleSibling)
+    flash.delete(@ruleChild)
+
+PRI ruleExistingFileCase() | handle
+' A file that exists opens as it did: the rule checks only a name the call creates.
+
+' Local Variables:
+' @local handle - handle of the file being opened
+
+    utils.startTest(@"open() of a file that exists in modes w, a and r+ is not refused")
+    makeFile(@ruleFile)
+    handle := openSub(@ruleFile, flash.FILEMODE_WRITE)
+    flash.wr_byte(handle, DATA_BASE)
+    closeSub(handle)
+    handle := openSub(@ruleFile, flash.FILEMODE_APPEND)
+    closeSub(handle)
+    handle := openSub(@ruleFile, flash.FILEMODE_READ_EXTENDED)
+    closeSub(handle)
+    utils.evaluateSubValue(flash.exists(@ruleFile), @"exists() of the file", TRUE)
+    flash.delete(@ruleFile)
+
+PRI makeFile(pName)
+' Make a file with create_file() inside a running test, and check create_file() and error() both report SUCCESS.
+
+' @param pName - address of zstring with the name of the file
+
+    checkStatus(flash.create_file(pName, CREATE_FILL, CREATE_BYTES), flash.SUCCESS, flash.SUCCESS)
 
 PRI testBadNames(kindIdx) | pubIdx
 ' Call every call that takes a name with one kind of bad name.

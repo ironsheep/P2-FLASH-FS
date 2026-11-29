@@ -2,7 +2,7 @@
 
 The regression test programs for the Flash FS driver and for its folder object, and the log of each program's last run. [Running the regression tests](../CONTRIBUTING.md#running-the-regression-tests) says how to build and run them.
 
-Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. The driver's programs ran on the v2.1.0 driver, which v2.1.1 ships unchanged. The folder object's programs ran on v2.1.1. Every program passed: 2,610 tests in 26 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
+Each program prints a `RESULT:` line with its pass and fail counts when it ends, and the runner reads that line. The counts were measured on a P2 Edge at a 320 MHz system clock, built with pnut-ts v1.55.12. The driver's programs ran on the v2.1.0 driver, which v2.1.1 ships unchanged. The folder object's programs ran on v2.1.1. Every program passed: 2,636 tests in 26 programs, plus the 19 checks of the timing program. The log beside each program is the log of that run.
 
 | Filename | Purpose | Description |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ Each program prints a `RESULT:` line with its pass and fail counts when it ends,
 | [RT\_read\_seek\_tests.spin2](RT_read_seek_tests.spin2) | The open for read seek test suite, with `SK_CURRENT_POSN` | PASS 88/88 - [log](RT_read_seek_tests.log) |
 | [RT\_write\_append\_tests.spin2](RT_write_append_tests.spin2) | The open for append test suite, with `flush()` | PASS 129/129 - [log](RT_write_append_tests.log) |
 | [RT\_read\_write\_circular\_tests.spin2](RT_read_write_circular_tests.spin2) | `open_circular()` for read and append: blocks are added and removed as they should be, and a read starts at the byte it should | PASS 279/279 - [log](RT_read_write_circular_tests.log) |
-| [RT\_read\_write\_8cog\_tests.spin2](RT_read_write_8cog_tests.spin2) | The multi-cog test suite | PASS 271/271; the total varies from run to run, with the random lengths the cogs draw - [log](RT_read_write_8cog_tests.log), [sorted by cog](RT_read_write_8cog_tests_byCog.log) |
+| [RT\_read\_write\_8cog\_tests.spin2](RT_read_write_8cog_tests.spin2) | The multi-cog test suite | PASS 277/277, with two cogs racing for a name and a name under it; the total varies from run to run, with the random lengths the cogs draw - [log](RT_read_write_8cog_tests.log), [sorted by cog](RT_read_write_8cog_tests_byCog.log) |
 | [RT\_read\_modify\_write\_tests.spin2](RT_read_modify_write_tests.spin2) | Read/modify/write with "r+" and "w+" | PASS 103/103 - [log](RT_read_modify_write_tests.log) |
 | [RT\_read\_circular\_compat\_tests.spin2](RT_read_circular_compat_tests.spin2) | Reading circular files written by v1.4 (an old-format head block) through `open_circular()`, with `seek()` and `file_size_for_handle()` | PASS 94/94 - [log](RT_read_circular_compat_tests.log) |
 | [RT\_rmw\_extended\_tests.spin2](RT_rmw_extended_tests.spin2) | Every open mode on a new and on an existing file; "r+" and "w+" reads, seeks, flushes, remounts and writes at and past the end; delete on empty close | PASS 132/132 - [log](RT_rmw_extended_tests.log) |
@@ -23,7 +23,7 @@ Each program prints a `RESULT:` line with its pass and fail counts when it ends,
 | [RT\_boundary\_size\_tests.spin2](RT_boundary_size_tests.spin2) | File sizes at the block edges, 64 KB and 1 MB files by CRC, reads and writes across block boundaries from every offset | PASS 28/28 - [log](RT_boundary_size_tests.log) |
 | [RT\_rd\_str\_boundary\_tests.spin2](RT_rd_str_boundary_tests.spin2) | The buffer size edges of `rd_str()` | PASS 39/39 - [log](RT_rd_str_boundary_tests.log) |
 | [RT\_typed\_boundary\_tests.spin2](RT_typed_boundary_tests.spin2) | Byte, WORD and LONG writes and reads whose bytes cross the end of a block, in "w", "r", "r+" and "a" | PASS 14/14 - [log](RT_typed_boundary_tests.log) |
-| [RT\_filename\_tests.spin2](RT_filename_tests.spin2) | The names the driver accepts and refuses, and `directory()` with a 127-character name | PASS 53/53 - [log](RT_filename_tests.log) |
+| [RT\_filename\_tests.spin2](RT_filename_tests.spin2) | The names the driver accepts and refuses, `directory()` with a 127-character name, and the rule that a name is a file or a folder, never both | PASS 73/73 - [log](RT_filename_tests.log) |
 | [RT\_rename\_delete\_tests.spin2](RT_rename_delete_tests.spin2) | `rename()` and `delete()` on a mounted filesystem, and their effect on `stats()` | PASS 79/79 - [log](RT_rename_delete_tests.log) |
 | [RT\_error\_paths\_tests.spin2](RT_error_paths_tests.spin2) | The `error()` contract, handle misuse, and the refusal of a bad `HANDLE_BASE` | PASS 250/250 - [log](RT_error_paths_tests.log) |
 | [RT\_mount\_state\_tests.spin2](RT_mount_state_tests.spin2) | The mount state: the first mount with no free lock, `mounted()`, `can_mount()`, the handle pool, `unmount()` with writers open, and mount, unmount and format across cogs | PASS 33/33 - [log](RT_mount_state_tests.log) |

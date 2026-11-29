@@ -2,12 +2,13 @@
 ''
 ''   File....... RT_read_write_8cog_tests.spin2
 ''   Purpose.... This object exercises the all cogs writing to the filesystem, then all eight cogs at
-''               once writing strings with wr_str() and reading them back with rd_str(), timing each call
+''               once writing strings with wr_str() and reading them back with rd_str(), timing each call,
+''               then two cogs at once opening a name and a name under it, where exactly one succeeds
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 24 NOV 2026
+''   Updated.... 29 NOV 2026
 ''
 '' =================================================================================================
 
@@ -61,10 +62,25 @@ CON ' ---- String Stress Run ----
     LETTER_COUNT           = 26                                     ' letters the string pattern cycles through
     MICROS_PER_SECOND      = 1_000_000                              ' converts a clock frequency to ticks per microsecond
 
+CON ' ---- Name Race ----
+
+    RACE_ROUNDS            = 6                                      ' rounds of the race: half start the cog of the name under the other first, half the other cog first
+    RACE_CHECKS            = 4                                      ' checks of each round
+    RACE_START_LIMIT_MS    = 5_000                                  ' time the two cogs have to start and report ready
+    RACE_DONE_LIMIT_MS     = 10_000                                 ' time the two cogs have to finish their one open
+    RACE_POLL_MS           = 10                                     ' pause between looks at the ready and done counts
+    NO_RESULT              = NEGX                                   ' what a race result holds before its cog has opened: below every handle, and no code the driver returns
+
+    ' The two names of the race and the cog that opens each, which index raceResult:
+    '  SLOT_CHILD  - the cog that opens the name under the other
+    '  SLOT_PARENT - the cog that opens the name that the first lies under
+    '  RACE_SLOTS  - the number of cogs in the race
+    #0, SLOT_CHILD, SLOT_PARENT, RACE_SLOTS
+
 DAT
 
 record
-    recordMARK      LONG    $beadfeed                               ' visual start of record marker
+    recordMARK     LONG    $beadfeed                               ' visual start of record marker
     recordID        LONG    0
     recordData      LONG    0[RECORD_DATA_LEN/4]
     recordCRC       LONG    0
@@ -91,6 +107,16 @@ DAT  ' ---- String Stress Run ----
     stressWrBuf     BYTE    0[STRESS_BUF * COG_COUNT]               ' the string each cog writes, and expects to read back
     stressRdBuf     BYTE    0[STRESS_BUF * COG_COUNT]               ' the string each cog reads
     stressTemplate  BYTE    "ss-0-strs.txt", 0                      ' the name of a string file, before the cog digit is put in
+
+DAT  ' ---- Name Race ----
+
+    raceStart       LONG    FALSE                                   ' set by the main cog to release both cogs of a round together
+    raceReady       LONG    0                                       ' cogs waiting for raceStart, guarded by doneLock
+    raceDone        LONG    0                                       ' cogs that have made their open, guarded by doneLock
+    raceResult      LONG    NO_RESULT[RACE_SLOTS]                   ' what the open of each cog returned
+    raceStack       LONG    0[STACK_SIZE_PER_COG * RACE_SLOTS]
+    raceChildName   BYTE    "race/x", 0                             ' the name under the other
+    raceParentName  BYTE    "race", 0                               ' the name the first lies under
 
 PUB go() | cogIdx, totalFiles, status, workerCog, workersStarted, waitLimit
 
@@ -147,6 +173,11 @@ PUB go() | cogIdx, totalFiles, status, workerCog, workersStarted, waitLimit
     ' TEST SCENARIO 2: read/write tests by all cogs individually but at same time
     ' ---------------------------------------------------------------------
     runStringStress()
+
+    ' ---------------------------------------------------------------------
+    ' TEST SCENARIO 3: two cogs at once open a name and a name under it
+    ' ---------------------------------------------------------------------
+    runNameRace()
 
     DEBUG("TESTs complete")
     utils.ShowTestEndCounts()
@@ -362,6 +393,101 @@ PRI runStringStress() | cogIdx, workerCog, workersStarted, waitLimit, worstTicks
             worstTicks := worstWait[cogIdx]
     ticksPerMicro := clkfreq +/ MICROS_PER_SECOND
     DEBUG("* string stress run: worst lock wait observed (one wr_str() or rd_str() call) ", udec_(worstTicks), " ticks = ", udec_(worstTicks +/ ticksPerMicro), " us at ", udec_(clkfreq), " Hz")
+
+CON ' ---- name race ---
+
+PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, waitLimit, bChildFirst, bChildWon, winners, pLoserResult, expectedCode
+' Race two cogs for a name and a name under it: both cogs open their name for writing together, and neither writes or closes
+' before both have tried. A name is a file or a folder, never both, so exactly one open succeeds and the other is refused:
+' E_NOT_A_DIR for the name under the other, E_NOT_A_FILE for the name the other lies under. Each round starts the cogs in
+' the other order.
+
+' Local Variables:
+' @local roundIdx - number of the round
+' @local startIdx - number of the cog being started, in the order started
+' @local slot - which of the two names the cog being started opens
+' @local workerCog - cog the worker started in, negative when none was free
+' @local workersStarted - workers that started in the round
+' @local waitLimit - time at which the wait being made ends
+' @local bChildFirst - TRUE when the cog of the name under the other starts first
+' @local bChildWon - TRUE when the cog of the name under the other opened its name
+' @local winners - cogs whose open returned a handle
+' @local pLoserResult - address of the result of the cog that did not open its name
+' @local expectedCode - the code the refused cog must have been given
+
+    utils.setCheckCountPerTest(RACE_CHECKS)
+    flash.delete(@raceChildName)                        ' no file of either name is left from an earlier run
+    flash.delete(@raceParentName)
+    repeat RACE_ROUNDS with roundIdx
+        bChildFirst := (roundIdx & 1) == 0
+        raceStart := FALSE
+        raceReady := 0
+        raceDone := 0
+        longfill(@raceResult, NO_RESULT, RACE_SLOTS)
+
+        workersStarted := 0
+        repeat RACE_SLOTS with startIdx
+            slot := bChildFirst ? startIdx : SLOT_PARENT - startIdx
+            workerCog := cogspin(NEWCOG, raceWorker(slot), @raceStack[slot * STACK_SIZE_PER_COG])
+            if workerCog >= 0
+                workersStarted++
+
+        waitLimit := getms() + RACE_START_LIMIT_MS
+        repeat while raceReady < workersStarted
+            if getms() - waitLimit > 0                  ' signed difference, so a wrap of the millisecond count is harmless
+                quit
+            waitms(RACE_POLL_MS)
+        raceStart := TRUE                               ' both cogs open together
+
+        waitLimit := getms() + RACE_DONE_LIMIT_MS
+        repeat while raceDone < workersStarted
+            if getms() - waitLimit > 0
+                quit
+            waitms(RACE_POLL_MS)
+
+        if bChildFirst
+            utils.startTest(@"Two cogs open race/x and race together, the cog of race/x started first: exactly one opens")
+        else
+            utils.startTest(@"Two cogs open race/x and race together, the cog of race started first: exactly one opens")
+        bChildWon := raceResult[SLOT_CHILD] >= utils.FIRST_HANDLE
+        winners := 0
+        repeat RACE_SLOTS with slot
+            if raceResult[slot] >= utils.FIRST_HANDLE
+                winners++
+        if bChildWon
+            pLoserResult := @raceResult[SLOT_PARENT]
+            expectedCode := flash.E_NOT_A_FILE
+        else
+            pLoserResult := @raceResult[SLOT_CHILD]
+            expectedCode := flash.E_NOT_A_DIR
+        utils.evaluateSubValue(workersStarted, @"cogs that started", RACE_SLOTS)
+        utils.evaluateSubValue(winners, @"cogs whose open returned a handle", 1)
+        utils.evaluateSubStatus(LONG[pLoserResult], @"the open of the other cog", expectedCode)
+
+        repeat RACE_SLOTS with slot                     ' neither cog wrote: closing the handle that opened leaves no file
+            if raceResult[slot] >= utils.FIRST_HANDLE
+                flash.close(raceResult[slot])
+        utils.evaluateSubValue(flash.exists(@raceChildName) OR flash.exists(@raceParentName), @"a file of either name is left", FALSE)
+        flash.delete(@raceChildName)
+        flash.delete(@raceParentName)
+
+PRI raceWorker(slot) | pName
+' Run in its own cog: report ready, wait for the main cog's release, open this cog's name for writing once, keep the handle open, then report done.
+
+' @param slot - SLOT_CHILD for the name under the other, SLOT_PARENT for the other name
+
+' Local Variables:
+' @local pName - address of the name this cog opens
+
+    pName := slot == SLOT_CHILD ? @raceChildName : @raceParentName
+    repeat while LOCKTRY(doneLock) == 0
+    raceReady++
+    LOCKREL(doneLock)
+    repeat until raceStart
+    raceResult[slot] := flash.open(pName, flash.FILEMODE_WRITE)
+    repeat while LOCKTRY(doneLock) == 0
+    raceDone++
+    LOCKREL(doneLock)
 
 PRI stressWorker()
 ' Run in its own cog: report ready, wait for the main cog's release, run the string stress run, then report done.

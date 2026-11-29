@@ -56,17 +56,16 @@
 '' Every call except error() and string_for_error() sets error() for the calling cog: SUCCESS, or
 '' the reason the call failed. Each cog has its own error().
 '' -- a code the driver returns is passed on unchanged, under the driver's name and value
-'' -- the object's own codes are -90 and below: E_NOT_A_DIR (-91), a folder of the path is a file,
-''    and E_NOT_A_FILE (-92), the name is a folder where a file is needed
+'' -- the file-or-folder codes are the driver's: E_NOT_A_DIR, a folder of the path is a file, and
+''    E_NOT_A_FILE, the name is a folder where a file is needed
 '' -- use the names: the values are not part of the interface
 ''
 '' Names and folders
 '' -----------------
 '' The flash holds files only, and a file's name is its path, so a folder exists while a file lies in it.
-'' -- a name is a file or a folder, never both. Every call of this object that creates a name checks
-''    it first: a folder of the path that is a file is E_NOT_A_DIR, and a name that files lie under
-''    is E_NOT_A_FILE. A name the driver creates directly is not checked, so create names in
-''    folders through this object
+'' -- a name is a file or a folder, never both. The driver enforces it for every caller, this object's
+''    or the program's own: a call that creates a name is refused when a folder of the path is a file
+''    (E_NOT_A_DIR), or when files lie under the name (E_NOT_A_FILE)
 '' -- there are no empty folders, and a folder is gone with its last file
 '' -- there is no folder rename and no folder delete: rename() and moveFile() move one file
 '' -- a path that starts with "/" is from the root; any other is from the calling cog's folder, which
@@ -130,22 +129,13 @@ CON ' ---- Error Codes ----
     E_BAD_FILE_LENGTH        = fs.E_BAD_FILE_LENGTH                 ' a length that is zero or negative
     E_BAD_FILENAME           = fs.E_BAD_FILENAME                    ' a path that is null, names a folder where a file is needed, or resolves to over 127 characters
     E_FLASH_TIMEOUT          = fs.E_FLASH_TIMEOUT                   ' the flash chip did not finish in time: the flash is unmounted
-
-    ' The object's own codes, -90 and below
-    E_NOT_A_DIR              = -91                                  ' a folder of the path is a file
-    E_NOT_A_FILE             = -92                                  ' the name is a folder where a file is needed
+    E_NOT_A_DIR              = fs.E_NOT_A_DIR                       ' a folder of the path is a file
+    E_NOT_A_FILE             = fs.E_NOT_A_FILE                      ' the name is a folder where a file is needed
 
 CON ' ---- Locks and Names ----
     NO_LOCK             = -1                                        ' objLock and objLockCandidate before a lock is created
     COG_SLOTS           = 8                                         ' entries of a table with one entry for each cog
     LOCK_SETTLE_MS      = 10                                        ' time a cog creating the first lock waits for other cogs doing the same
-
-    ' The driver calls that can create a name, which make_name() runs under the object's lock:
-    '  OP_OPEN     - fs.open(): a new name for modes "w", "a" and "w+"
-    '  OP_CIRCULAR - fs.open_circular(): a new name for mode "a"
-    '  OP_CREATE   - fs.create_file()
-    '  OP_RENAME   - fs.rename(): the new name
-    #0, OP_OPEN, OP_CIRCULAR, OP_CREATE, OP_RENAME
 
 CON ' ---- Paths and Listing ----
     ' Where a stored file name lies, as locate_child() finds it relative to a folder:
@@ -169,9 +159,8 @@ OBJ
 
 DAT  ' ---- Object State ----
 
-    ' The object's lock: it guards the listing table, and it is held across the driver call of every call that
-    ' creates a name, so that the file-or-folder check and the create are one step. The order is always the object's
-    ' lock, then the driver's: the driver never takes the object's lock.
+    ' The object's lock: it guards the listing table. A listing call may call the driver while it holds it, and the
+    ' driver never takes the object's lock, so the order is always the object's lock, then the driver's.
     objLock             LONG                    NO_LOCK                               ' the object's hub lock, kept for the life of the run once created
     objLockCandidate    LONG                    NO_LOCK                               ' the lock the latest cog creating the first lock proposed
 
@@ -220,10 +209,9 @@ PUB open(p_filename, mode) : handle
 '' .. E_FILE_MODE when the mode is not valid,
 '' .. E_FILE_NOT_FOUND when the file does not exist ("r" and "r+"),
 '' .. E_FILE_OPEN when the file is open already,
-'' .. E_DRIVE_FULL when the flash has no room for a new file (any mode but "r"),
-'' .. E_NO_LOCK_AVAIL when the object's lock did not exist and no hub lock was free
+'' .. E_DRIVE_FULL when the flash has no room for a new file (any mode but "r")
 
-    handle := open_path(p_filename, mode, 0, OP_OPEN)
+    handle := open_path(p_filename, mode, 0, FALSE)
     set_error(handle <# SUCCESS)                        ' a handle is SUCCESS, a code is itself
 
 PUB open_circular(p_filename, mode, max_file_length) : handle
@@ -240,7 +228,7 @@ PUB open_circular(p_filename, mode, max_file_length) : handle
 '' @returns handle - the driver's handle of the open file, or a code as open() returns them, or
 '' .. E_BAD_FILE_LENGTH when max_file_length is zero or negative
 
-    handle := open_path(p_filename, mode, max_file_length, OP_CIRCULAR)
+    handle := open_path(p_filename, mode, max_file_length, TRUE)
     set_error(handle <# SUCCESS)                        ' a handle is SUCCESS, a code is itself
 
 PUB create_file(p_filename, fill_value, byte_count) : status | pathBuf[NAME_LONGS]
@@ -259,8 +247,7 @@ PUB create_file(p_filename, fill_value, byte_count) : status | pathBuf[NAME_LONG
 '' .. E_FILE_OPEN when the file is open,
 '' .. E_FILE_EXISTS when the file exists,
 '' .. E_DRIVE_FULL when the flash has no room for the file,
-'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time,
-'' .. E_NO_LOCK_AVAIL when the object's lock did not exist and no hub lock was free
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
 
 ' Local Variables:
 ' @local pathBuf - the stored name the path resolves to
@@ -270,7 +257,7 @@ PUB create_file(p_filename, fill_value, byte_count) : status | pathBuf[NAME_LONG
     else
         status := resolve_path(p_filename, @pathBuf, TRUE)
         if status == SUCCESS
-            status := make_name(OP_CREATE, @pathBuf, fill_value, byte_count)
+            status := fs.create_file(@pathBuf, fill_value, byte_count)          ' the driver checks the new name
     set_error(status)
 
 CON ' ---- Name Methods ----
@@ -413,8 +400,7 @@ PUB rename(p_old_name, p_new_name) : status | oldBuf[NAME_LONGS], newBuf[NAME_LO
 '' .. E_DRIVE_FULL when the flash has no free block,
 '' .. E_FILE_EXISTS when the new name is in use,
 '' .. E_FILE_NOT_FOUND when the old file does not exist,
-'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time,
-'' .. E_NO_LOCK_AVAIL when the object's lock did not exist and no hub lock was free
+'' .. E_FLASH_TIMEOUT when the flash chip did not finish a write in time
 
 ' Local Variables:
 ' @local oldBuf - the stored name of the file
@@ -427,7 +413,7 @@ PUB rename(p_old_name, p_new_name) : status | oldBuf[NAME_LONGS], newBuf[NAME_LO
         if status == SUCCESS
             status := resolve_path(p_new_name, @newBuf, TRUE)
         if status == SUCCESS
-            status := make_name(OP_RENAME, @newBuf, @oldBuf, 0)
+            status := fs.rename(@oldBuf, @newBuf)                               ' the driver checks the new name
     set_error(status)
 
 PUB deleteFile(p_filename) : status | pathBuf[NAME_LONGS]
@@ -513,7 +499,7 @@ PUB moveFile(p_filename, p_dest_folder) : status | srcBuf[NAME_LONGS], builtBuf[
                 bytemove(@builtBuf + idx, pBare, bareLen)
                 status := resolve_path(@builtBuf, @dstBuf, TRUE)                ' a doubled or leading "/" in the folder is dropped here
                 if status == SUCCESS
-                    status := make_name(OP_RENAME, @dstBuf, @srcBuf, 0)
+                    status := fs.rename(@srcBuf, @dstBuf)                       ' the driver checks the new name
     set_error(status)
 
 PUB copyFile(p_src, p_dst) : status | srcHandle, dstHandle, bytesRead, bytesWritten, readStatus, closeStatus, copyBuf[COPY_LONGS]
@@ -538,10 +524,10 @@ PUB copyFile(p_src, p_dst) : status | srcHandle, dstHandle, bytesRead, bytesWrit
 ' @local closeStatus - the code a close returned
 ' @local copyBuf - the bytes read and not yet written
 
-    srcHandle := open_path(p_src, FILEMODE_READ, 0, OP_OPEN)
+    srcHandle := open_path(p_src, FILEMODE_READ, 0, FALSE)
     status := srcHandle <# SUCCESS                                              ' a handle is SUCCESS, a code is itself
     if status == SUCCESS
-        dstHandle := open_path(p_dst, FILEMODE_WRITE, 0, OP_OPEN)
+        dstHandle := open_path(p_dst, FILEMODE_WRITE, 0, FALSE)
         status := dstHandle <# SUCCESS
         if status == SUCCESS
             repeat
@@ -789,17 +775,14 @@ PUB error() : status
 
 PUB string_for_error(status) : p_interpretation
 '' Return the address of a zstring that describes an error code
-'' -- a driver code gives the driver's text; a code neither defines gives the driver's text for an
-''    unknown code
+'' -- every code of this object is the driver's, so the text is the driver's; a code the driver does
+''    not define gives its text for an unknown code
 '' -- does not change error()
 ''
 '' @param status - the error code to describe
 '' @returns p_interpretation - address of the zstring that describes the code
 
-    case status
-        E_NOT_A_DIR:    p_interpretation := @"E_NOT_A_DIR: A folder of the path is a file"
-        E_NOT_A_FILE:   p_interpretation := @"E_NOT_A_FILE: The name is a folder, not a file"
-        other:          p_interpretation := fs.string_for_error(status)
+    p_interpretation := fs.string_for_error(status)
 
 CON ' ---- Lock and Names ----
 
@@ -833,15 +816,15 @@ PRI ensure_object_lock() : status | newLock
     else
         status := SUCCESS
 
-PRI open_path(p_filename, mode, max_file_length, op) : handle | status, pathBuf[NAME_LONGS]
+PRI open_path(p_filename, mode, max_file_length, bCircular) : handle | status, pathBuf[NAME_LONGS]
 ' Open a file by its path in the driver, and return the driver's handle
-' -- a name opened to read that has no file is told apart: a folder is E_NOT_A_FILE, and a name below a file is
-'    E_NOT_A_DIR
+' -- the driver refuses a new name that breaks the file-or-folder rule; a name opened to read that has no file is told
+'    apart here: a folder is E_NOT_A_FILE, and a name below a file is E_NOT_A_DIR
 '
 ' @param p_filename - address of the zstring the caller gave
 ' @param mode - the open mode the caller gave
-' @param max_file_length - the length a circular file keeps (OP_CIRCULAR only)
-' @param op - OP_OPEN for the driver's open(), OP_CIRCULAR for its open_circular()
+' @param max_file_length - the length a circular file keeps (bCircular only)
+' @param bCircular - TRUE for the driver's open_circular(), FALSE for its open()
 ' @returns handle - the driver's handle of the open file, or the code in place of it
 
 ' Local Variables:
@@ -853,48 +836,17 @@ PRI open_path(p_filename, mode, max_file_length, op) : handle | status, pathBuf[
     else
         handle := resolve_path(p_filename, @pathBuf, TRUE)
         if handle == SUCCESS
-            handle := make_name(op, @pathBuf, mode, max_file_length)
+            if bCircular
+                handle := fs.open_circular(@pathBuf, mode, max_file_length)
+            else
+                handle := fs.open(@pathBuf, mode)
             if handle == E_FILE_NOT_FOUND
-                status := check_name(@pathBuf)                                  ' outside the object's lock: nothing is created
+                status := check_name(@pathBuf)                                  ' nothing is created: this only names the reason
                 if status <> SUCCESS
                     handle := status
 
-PRI make_name(op, pName, argA, argB) : outcome | status
-' Run a driver call that can create a name, under the object's lock, once the name passes the file-or-folder rule
-' -- the lock is held across the driver call, so no other call of this object creates a name between the check and
-'    the create; the driver never takes the object's lock, so the order object lock, then driver lock, is the only one
-' -- an open checks the name only for a mode that creates it, and only when no file has the name yet
-'
-' @param op - OP_OPEN, OP_CIRCULAR, OP_CREATE or OP_RENAME
-' @param pName - address of the stored name the call creates
-' @param argA - the open mode (OP_OPEN, OP_CIRCULAR), the fill value (OP_CREATE), or the stored name of the file
-' .. renamed (OP_RENAME)
-' @param argB - the length a circular file keeps (OP_CIRCULAR), or the byte count (OP_CREATE)
-' @returns outcome - what the driver call returned: a handle or a status; or the code that kept it from running
-
-' Local Variables:
-' @local status - SUCCESS, or the reason the driver call did not run
-
-    status := ensure_object_lock()
-    if status == SUCCESS
-        repeat until LOCKTRY(objLock)
-        if op > OP_CIRCULAR
-            status := check_name(pName)
-        elseif lookdown(argA : "w", "W", "a", "A", FILEMODE_WRITE_EXTENDED, fs.FILEMODE_WRITE_EXTENDED_UC)
-            ifnot fs.exists(pName)                                              ' a name with a file is not new
-                status := check_name(pName)
-        if status == SUCCESS
-            case op
-                OP_OPEN:        outcome := fs.open(pName, argA)
-                OP_CIRCULAR:    outcome := fs.open_circular(pName, argA, argB)
-                OP_CREATE:      outcome := fs.create_file(pName, argA, argB)
-                OP_RENAME:      outcome := fs.rename(argA, pName)
-        LOCKREL(objLock)
-    if status <> SUCCESS
-        outcome := status
-
 PRI check_name(pName) : status | scanId, scanSize, scanName[NAME_LONGS], nameLen, childKind, segStart, segLen
-' Apply the file-or-folder rule to a stored name, in one pass over the driver's files
+' Tell why a stored name that opened for reading has no file: a folder, or a name below a file
 ' -- a file under the name makes the name a folder: E_NOT_A_FILE
 ' -- a file whose name is a folder of the path makes that folder a file: E_NOT_A_DIR
 '

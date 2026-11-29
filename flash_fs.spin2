@@ -51,6 +51,20 @@
 '' E_FILE_WRITING (-5), E_FILE_READING (-6) and E_SHORT_TRANSER (-16) are reserved: the driver never
 '' returns them. Their values are kept so the numbering of the other codes does not change.
 ''
+'' Names and folders
+'' ------------------
+'' The flash holds files only. A "/" in a name makes a folder of the characters before it, and a folder exists while
+'' a file lies in it. A name is a file or a folder, never both: a call that creates a name is refused with
+'' E_NOT_A_DIR when a folder of the name ("a" in "a/b") is a file, and with E_NOT_A_FILE when a file lies under the
+'' name (the file "a/b", the name "a"). The names of files open for writing count, whether or not their first
+'' commit has reached the flash. A call that creates no name (an open of a file that exists, a delete) is not checked.
+''
+'' Using the driver from several cogs
+'' ----------------------------------
+'' A cog that uses the file system is stopped (COGSTOP) or restarted (COGINIT) only between its calls, never
+'' during one: stopping a cog frees the lock it holds, and a call cut off partway leaves the driver's
+'' tables half changed for the next cog that takes the lock.
+''
 '' Constants
 '' ---------
 '' YES is 1, not TRUE (TRUE is -1, as ON is); NO is 0, as FALSE and OFF are.
@@ -92,7 +106,8 @@
 '' v2.0.0 - Add read/modify/write, non-destructive mount check can_mount(), and create_file()
 '' v2.1.0 - Every call reports its error, open modes behave as documented, faster read() and write(),
 ''          HANDLE_BASE, E_BAD_FILENAME and E_FLASH_TIMEOUT
-'' v2.2.0 - Add sync(), which commits every file open for writing
+'' v2.2.0 - Add sync(), which commits every file open for writing, and the file-or-folder rule of names
+''          (E_NOT_A_DIR and E_NOT_A_FILE)
 '' -------------------------------------------------------------------------------------------------
 
 CON { version }
@@ -157,8 +172,10 @@ CON { PUBLIC driver constants }
     E_BAD_SEEK_ARG        = -19                                     ' Error: Invalid seek argument
     E_BAD_FILENAME        = -20                                     ' Error: Filename is a null pointer, empty or longer than 127 characters
     E_FLASH_TIMEOUT       = -21                                     ' Error: Flash chip did not finish an erase or program in time, filesystem unmounted
+    E_NOT_A_DIR           = -22                                     ' Error: A folder of the name is a file (a name is a file or a folder, never both)
+    E_NOT_A_FILE          = -23                                     ' Error: The name is a folder: files lie under it
 
-    BYTES_IN_HEAD_BLOCK   = 3956                                    ' first block in file contains 3956 bytes, 140 bytes overhead
+    BYTES_IN_HEAD_BLOCK   = 3956                                   ' first block in file contains 3956 bytes, 140 bytes overhead
     WORDS_IN_HEAD_BLOCK   = BYTES_IN_HEAD_BLOCK/2
     LONGS_IN_HEAD_BLOCK   = BYTES_IN_HEAD_BLOCK/4
 
@@ -741,7 +758,9 @@ PUB open(p_filename, mode) : handle | status, bFileExists, signature
 '' .. E_DRIVE_FULL if the flash has no room for a new file (any mode but "r"),
 ' (that is: no free block, or no free block ID for the head of a new file)
 '' .. E_FILE_OPEN if file is already open,
-'' .. E_FILE_NOT_FOUND if file does not exist (read mode, "r" or "r+")
+'' .. E_FILE_NOT_FOUND if file does not exist (read mode, "r" or "r+"),
+'' .. E_NOT_A_DIR if a new name has a folder that is a file ("a/b" when the file "a" exists),
+'' .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists)
 
 ' Local Variables:
 ' @local status - SUCCESS, or the reason no handle is returned
@@ -800,6 +819,8 @@ PUB open(p_filename, mode) : handle | status, bFileExists, signature
             elseif lookdown(mode : "r", "R", FILEMODE_READ_EXTENDED, FILEMODE_READ_EXTENDED_UC) AND NOT bFileExists
                 ' debug("open() filename=[", zstr_(p_filename), "]")
                 status := E_FILE_NOT_FOUND                                         ' the file to read does not exist, abort with error
+            elseif lookdown(mode : "a", "A", "w", "W", FILEMODE_WRITE_EXTENDED, FILEMODE_WRITE_EXTENDED_UC) AND NOT bFileExists
+                status := name_clash(p_filename)                                   ' a new name is a file or a folder, never both
 
         if status == SUCCESS AND is_file_open(p_filename, H_READ_WRITE)            ' if file is already open, abort
             status := E_FILE_OPEN
@@ -858,7 +879,9 @@ PUB open_circular(p_filename, mode, max_file_length) : handle | status, bFileExi
 '' .. E_FILE_MODE if mode letter(s) is/are invalid,
 '' .. E_FILE_NOT_FOUND if file does not exist (read mode),
 '' .. E_DRIVE_FULL if flash filesystem is full (write/append mode),
-'' .. E_FILE_OPEN if file is already open
+'' .. E_FILE_OPEN if file is already open,
+'' .. E_NOT_A_DIR if a new name has a folder that is a file ("a/b" when the file "a" exists),
+'' .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists)
 
 ' Local Variables:
 ' @local status - SUCCESS, or the reason no handle is returned
@@ -902,6 +925,8 @@ PUB open_circular(p_filename, mode, max_file_length) : handle | status, bFileExi
                 "a", "A":
                     ifnot has_free_blocks(ONE_FREE_BLOCK)                                     ' if no free block exists, abort with error
                         status := E_DRIVE_FULL
+                    elseifnot bFileExists
+                        status := name_clash(p_filename)                                      ' a new name is a file or a folder, never both
 
         if status == SUCCESS AND is_file_open(p_filename, H_READ_WRITE)                       ' if file is already open, abort
             status := E_FILE_OPEN
@@ -1076,7 +1101,7 @@ PUB close(handle) : status
 
     LONG[@errorCode][COGID()] := status                 ' every path leaves its status in error() for this cog
 
-PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_address, cur_block_address
+PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_address, cur_block_address, clashStatus
 '' Rename a file named {p_cur_filename} to {p_new_filename}
 ''
 '' A rename needs room for one block. Without it the result is E_DRIVE_FULL, the file keeps its old
@@ -1085,9 +1110,10 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 ' changes.
 ''
 '' When more than one reason applies, the one reported is the first of these checks, in this order:
-'' E_NOT_MOUNTED, E_BAD_FILENAME, E_FILE_OPEN, E_DRIVE_FULL, E_FILE_EXISTS, E_FILE_NOT_FOUND. So
-'' when the new name is in use and the old file does not exist the result is E_FILE_EXISTS, and a
-'' full flash hides both.
+'' E_NOT_MOUNTED, E_BAD_FILENAME, E_FILE_OPEN, E_DRIVE_FULL, E_FILE_EXISTS, E_FILE_NOT_FOUND,
+'' E_NOT_A_DIR, E_NOT_A_FILE. So when the new name is in use and the old file does not exist the
+'' result is E_FILE_EXISTS, and a full flash hides both. The old file's own name counts in the last
+'' two: renaming "a" to "a/b" is E_NOT_A_DIR, as "a" is a file.
 ''
 '' @param p_cur_filename - address of a zstring containing the existing filename
 '' @param p_new_filename - address of a zstring containing the new filename
@@ -1098,6 +1124,8 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 '' .. E_DRIVE_FULL if no available space left in filesystem,
 '' .. E_FILE_EXISTS if new file already exists,
 '' .. E_FILE_NOT_FOUND if old file doesn't exist,
+'' .. E_NOT_A_DIR if the new name has a folder that is a file ("a/b" when the file "a" exists),
+'' .. E_NOT_A_FILE if the new name is a folder: files lie under it ("a" when the file "a/b" exists),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the filesystem is unmounted,
 ''    and the next mount() finds the file under its old name or its new one, as after a power loss
 
@@ -1105,6 +1133,7 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 ' @local signature - block state bits of block being renamed
 ' @local new_block_address - the block offset within the file system for the new block
 ' @local cur_block_address - the block offset within the file system for the old block
+' @local clashStatus - SUCCESS, or the reason the new name cannot be created: a file or a folder, never both
 
     ifnot fsMounted
         status := E_NOT_MOUNTED
@@ -1135,6 +1164,9 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 
         elseifnot signature := get_file_head_signature(p_cur_filename)                 ' if old file doesn't exist, abort
             status := E_FILE_NOT_FOUND
+
+        elseif clashStatus := name_clash(p_new_filename)                               ' if the new name is a folder or has a file for a folder, abort
+            status := clashStatus
 
         else
             ' a file rename consists of replacing the current head block of the file with a new head block containing the new filename
@@ -1204,7 +1236,7 @@ PUB delete(p_filename) : status | signature
 
     LONG[@errorCode][COGID()] := status                                         ' every path leaves its status in error() for this cog
 
-PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_block_id, block_id, block_address, notHead, DATAOFFSET, isLast, currOffset, NextID_EndPtr, bSkipChecks
+PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_block_id, block_id, block_address, notHead, DATAOFFSET, isLast, currOffset, NextID_EndPtr, bSkipChecks, clashStatus
 '' Make a file of a byte_count size filled with fill_value bytes - "open read/write extended" to
 '' rewrite contents
 ''
@@ -1224,6 +1256,8 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
 '' .. E_FILE_OPEN if file is open,
 '' .. E_DRIVE_FULL if no available space left in filesystem (no file is created),
 '' .. E_FILE_EXISTS if the file already exists,
+'' .. E_NOT_A_DIR if the name has a folder that is a file ("a/b" when the file "a" exists),
+'' .. E_NOT_A_FILE if the name is a folder: files lie under it ("a" when the file "a/b" exists),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: nothing written is undone,
 ''    the filesystem is unmounted, and the next mount() removes the partly written file
 
@@ -1238,6 +1272,7 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
 ' @local currOffset - temporary block offset
 ' @local NextID_EndPtr - temporary nextID/EndPtr value
 ' @local bSkipChecks - TRUE when this call skips the free-ID and free-block checks
+' @local clashStatus - SUCCESS, or the reason the name cannot be created: a file or a folder, never both
 
     bSkipChecks := fsSkipCreateChecks                                                            ' take the one-call skip of the space checks..
     fsSkipCreateChecks := FALSE                                                                  ' ..and clear it, whatever this call returns
@@ -1267,6 +1302,9 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
 
         elseif signature := get_file_head_signature(p_filename)                                  ' if file exists, abort
             status := E_FILE_EXISTS
+
+        elseif clashStatus := name_clash(p_filename)                                             ' if the name is a folder or has a file for a folder, abort
+            status := clashStatus
 
         else
             notHead := FALSE
@@ -2085,6 +2123,8 @@ PUB string_for_error(status) : p_interpretation
         E_BAD_SEEK_ARG:         p_interpretation := @"E_BAD_SEEK_ARG: Invalid seek argument"
         E_BAD_FILENAME:         p_interpretation := @"E_BAD_FILENAME: Filename is a null pointer, empty or longer than 127 characters"
         E_FLASH_TIMEOUT:        p_interpretation := @"E_FLASH_TIMEOUT: Flash chip did not finish an erase or program in time, filesystem unmounted"
+        E_NOT_A_DIR:            p_interpretation := @"E_NOT_A_DIR: A folder of the name is a file"
+        E_NOT_A_FILE:           p_interpretation := @"E_NOT_A_FILE: The name is a folder, not a file"
         other:                  p_interpretation := @"???: Unknown error code ???"
 
 CON ' --- Private Methods ---
@@ -2325,6 +2365,74 @@ PRI get_file_head_signature(p_filename) : foundSignature | nameCrc19, nameCrc32,
 
     if foundSignature <> 0                                                      ' tell the caller the format of the head block
         foundSignature.[2] := bIsOldFmt ? 0 : 1
+
+PRI name_clash(p_filename) : status | nameLen, idx, block_address, pOpenName, prefix[FILENAME_SIZE / 4]
+' Apply the file-or-folder rule to a name that a call is about to create: a name is a file or a folder, never both
+' -- the caller holds the lock and has found no file of this name
+' -- a folder of the name is a file when a prefix that ends just before a "/" (not the first character) is the name
+'    of a file: E_NOT_A_DIR
+' -- the name is a folder when some file's name is the name, a "/" and a character that is not 0 or "/": E_NOT_A_FILE
+' -- the files are the head blocks on the flash and the names of the open handles: the name of a new file reaches the
+'    flash only when it is first committed
+'
+' @param p_filename - address of a zstring containing the filename
+' @returns status - SUCCESS, E_NOT_A_DIR or E_NOT_A_FILE
+
+' Local Variables:
+' @local nameLen - the characters of the name
+' @local idx - the character of the name being checked
+' @local block_address - the block offset within the file system
+' @local pOpenName - the name of the open handle being checked
+' @local prefix - a copy of the name up to a "/", as a zstring
+
+    status := SUCCESS
+    nameLen := strsize(p_filename)
+
+    repeat MAX_FILES_OPEN with idx                                              ' the open handles, whose names may not be on the flash yet
+        if hStatus[idx]
+            pOpenName := @hFilename + idx * FILENAME_SIZE
+            if is_under(p_filename, pOpenName, strsize(pOpenName))
+                status := E_NOT_A_DIR
+                quit
+            elseif is_under(pOpenName, p_filename, nameLen)
+                status := E_NOT_A_FILE
+                quit
+
+    idx := 1
+    repeat while status == SUCCESS AND idx < nameLen                            ' each folder of the name is tested as a file name
+        if BYTE[p_filename][idx] == "/" AND BYTE[p_filename][idx + 1] <> 0 AND BYTE[p_filename][idx + 1] <> "/"
+            bytefill(@prefix, 0, FILENAME_SIZE)
+            bytemove(@prefix, p_filename, idx)
+            if get_file_head_signature(@prefix)
+                status := E_NOT_A_DIR
+        idx++
+
+    if status == SUCCESS
+        repeat BLOCKS with block_address                                        ' one pass over the head blocks, reading only the start of each name
+            if field[BlockState][block_address] == B_HEAD
+                flash_read_block_addr(block_address, @tmpBlockBuffer, ADDR_HEAD_SONAME, ADDR_HEAD_SONAME + nameLen + 1)
+                if is_under(@tmpBlockBuffer, p_filename, nameLen)
+                    status := E_NOT_A_FILE
+                    quit
+
+PRI is_under(p_name, p_folder, folderLen) : bUnder | idx
+' Tell whether a name lies under a folder: the folder, a "/" and a character that is not 0 or "/"
+' -- the name is read only as far as that character: it need not be a whole zstring
+'
+' @param p_name - address of the name
+' @param p_folder - address of the folder's name
+' @param folderLen - the characters of the folder
+' @returns bUnder - True/False where True means the name lies under the folder
+
+' Local Variables:
+' @local idx - the character being compared
+
+    idx := 0
+    repeat while idx < folderLen AND BYTE[p_name][idx] == BYTE[p_folder][idx]
+        idx++
+    bUnder := FALSE
+    if idx == folderLen AND BYTE[p_name][idx] == "/"
+        bUnder := BYTE[p_name][idx + 1] <> 0 AND BYTE[p_name][idx + 1] <> "/"
 
 PRI build_head_block(pBuff, p_filename, head_block_id)
 ' initialize empty block with control information

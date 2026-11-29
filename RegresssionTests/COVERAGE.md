@@ -81,6 +81,7 @@ The coverage is the call sites in the programs. The test counts in [Regression T
 | A write past the end through "r+" and "w+" grows the file; a seek past the end is refused | `RT_rmw_extended_tests`, `RT_seek_edge_tests` |
 | File sizes at the edges of the block layout (head block, head plus one body, 64 KB, 1 MB) | `RT_boundary_size_tests` |
 | Names of 1 and 127 characters work; empty, NULL and 128-character names are refused by every call that takes a name | `RT_filename_tests` |
+| A name is a file or a folder, never both: every call that creates a name is refused with E\_NOT\_A\_DIR or E\_NOT\_A\_FILE, counting the names of open uncommitted files, and two cogs opening a name and a name under it at once see exactly one succeed | `RT_filename_tests`, `RT_read_write_8cog_tests` |
 | Block states a power cut can leave, and the flash timeout injected at each step of a commit | `RT_power_loss_tests` |
 | Mount state, the lock, and the handle pool across the open modes; `mount()` and `unmount()` from several cogs | `RT_mount_state_tests`, `RT_read_write_8cog_tests` |
 | `rd_str()` with a buffer one and two bytes short of the string, exactly as long, 1 or 2 bytes, and a string cut off by the end of the file | `RT_rd_str_boundary_tests` |
