@@ -184,7 +184,19 @@ Measured as above:
 
 `rd_byte()` and `wr_byte()` are about 1.6 to 1.7 µs per call slower than in v2.0.0. Each call now re-tests the mount after it takes the lock, and releases the lock through the method that unmounts on a device fault; v2.0.0 did neither.
 
-<!-- TIMING-SPOT-NEW-NAME-OPEN: add here the section "### Opening a new name": a table of the time of open() in mode "w" of a new name with 1, 50 and 100 files present, with the conditions: board, clock, compiler and the runs behind each median. -->
+### Opening a new name
+
+v2.2.0 checks every name a call creates against the file-or-folder rule: no folder of the name may be a file, and no file may lie under the name. The check reads the start of each file's name in the same pass over the flash that looks the name up, so it adds to the time of creating a name, and the extra time grows with the number of files.
+
+`open()` in mode "w" of a name no file has, closed with nothing written, timed by `RT_performance_baseline` on a P2 Edge at 320 MHz, built with pnut-ts v1.55.12. Each figure was the same, to the tick, in three runs:
+
+| Files on the flash | v2.1.0 ticks | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1 | 1,831,872 | 5,724 | 1,876,288 | 5,863 | 2 % slower |
+| 50 | 2,017,944 | 6,306 | 2,551,096 | 7,972 | 26 % slower |
+| 100 | 2,208,528 | 6,901 | 3,240,504 | 10,126 | 47 % slower |
+
+That is about 43 µs for each file on the flash, where v2.1.0 took about 12 µs. Opening a file that exists, and every other call, are not checked and run as in v2.1.0.
 
 ---
 
