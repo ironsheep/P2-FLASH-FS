@@ -360,6 +360,8 @@ DAT { pre-initialized: driver state tracking tables }
 
     tmpBlockBuffer      BYTE                    0[BLOCK_SIZE]                      ' buffer used for copying blocks
 
+    fsNameClash         LONG                    0                                  ' the file-or-folder outcome find_name() found against the flash for name_clash(), under the lock
+
 ' FALSE in normal operation. While TRUE, the next create_file() skips its free-ID and free-block checks;
 ' create_file() clears it on entry, so it covers one call. Only a regression-test method sets it.
     fsSkipCreateChecks  LONG                    FALSE
@@ -809,8 +811,9 @@ PUB open(p_filename, mode) : handle | status, bFileExists, signature
         ifnot fsMounted                                                            ' unmount() may have run while this cog waited for the lock
             status := E_NOT_MOUNTED
         else
-            ' look the file up once: the open below uses this head signature, and nothing changes the flash before it
-            signature := get_file_head_signature(p_filename)
+            ' look the file up once: the open below uses this head signature, and nothing changes the flash before it;
+            ' a mode that can create the name applies the file-or-folder rule in the same pass
+            signature := find_name(p_filename, lookdown(mode : "a", "A", "w", "W", FILEMODE_WRITE_EXTENDED, FILEMODE_WRITE_EXTENDED_UC) <> 0)
             bFileExists := signature <> 0
 
             ' do checks that require the lock
@@ -913,8 +916,9 @@ PUB open_circular(p_filename, mode, max_file_length) : handle | status, bFileExi
         ifnot fsMounted                                                                       ' unmount() may have run while this cog waited for the lock
             status := E_NOT_MOUNTED
         else
-            ' look the file up once: the open below uses this head signature, and nothing changes the flash before it
-            signature := get_file_head_signature(p_filename)
+            ' look the file up once: the open below uses this head signature, and nothing changes the flash before it;
+            ' mode "a" can create the name, so it applies the file-or-folder rule in the same pass
+            signature := find_name(p_filename, lookdown(mode : "a", "A") <> 0)
             bFileExists := signature <> 0
 
             ' do checks that require the lock
@@ -1159,7 +1163,7 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
         elseifnot has_free_blocks(ONE_FREE_BLOCK)                                      ' if no block is free for the new head block, abort
             status := E_DRIVE_FULL
 
-        elseif get_file_head_signature(p_new_filename)                                 ' if new file exists, abort
+        elseif find_name(p_new_filename, TRUE)                                         ' if new file exists, abort; the same pass applies the file-or-folder rule
             status := E_FILE_EXISTS
 
         elseifnot signature := get_file_head_signature(p_cur_filename)                 ' if old file doesn't exist, abort
@@ -1300,7 +1304,7 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
         elseif NOT bSkipChecks AND NOT has_free_blocks(size_in_blocks(byte_count))               ' if too few blocks are free for the whole file, abort
             status := E_DRIVE_FULL
 
-        elseif signature := get_file_head_signature(p_filename)                                  ' if file exists, abort
+        elseif signature := find_name(p_filename, TRUE)                                          ' if file exists, abort; the same pass applies the file-or-folder rule
             status := E_FILE_EXISTS
 
         elseif clashStatus := name_clash(p_filename)                                             ' if the name is a folder or has a file for a folder, abort
@@ -2327,48 +2331,82 @@ PRI exists_no_lock(p_filename) : bool
 
     bool := get_file_head_signature(p_filename) ? TRUE : FALSE
 
-PRI get_file_head_signature(p_filename) : foundSignature | nameCrc19, nameCrc32, block_address, signature[2], bIsOldFmt
+PRI get_file_head_signature(p_filename) : foundSignature
 ' Look up file by name and return the first long of the file's head block (or 0 if file not found)
+'
+' @param p_filename - address of a zstring containing the filename
+' @returns foundSignature - as find_name() returns it
+
+    foundSignature := find_name(p_filename, FALSE)
+
+PRI find_name(p_filename, bCheckRule) : foundSignature | nameCrc19, nameCrc32, nameLen, lastByte, block_address, pHeadName, headLen, bIsOldFmt
+' Look up file by name and return the first long of the file's head block (or 0 if file not found); with bCheckRule,
+' apply the file-or-folder rule to the name against every file on the flash in the same pass, and leave the outcome in
+' fsNameClash for name_clash()
 '
 ' The long at $004 of a head block is its filename CRC word. A head block this driver writes holds the CRC19 of the
 ' filename in its upper 20 bits (and the data offset below them); an old-format head block holds the CRC32 of the
 ' filename, terminator included, in the whole word. Both CRCs of the name are computed once, and only a head block
-' whose word matches one of them is read for its filename, which must then equal the name. A block whose name is
+' whose word matches one of them is read for its whole filename, which must then equal the name. A block whose name is
 ' the name always matches, so no file is missed, and the name comparison makes every match exact. The head block is
 ' old format when its word is the CRC32 of the name, the same test locate_file_byte() makes on it.
+' -- with bCheckRule, each head block is read in the same call to the start of its name, one character past the name
+'    and a "/": enough to tell whether the file lies under the name (E_NOT_A_FILE) or the file's name is a folder of
+'    the name (E_NOT_A_DIR); a call without bCheckRule leaves fsNameClash as it was
+' -- the caller holds the lock
 '
 ' @param p_filename - address of a zstring containing the filename
+' @param bCheckRule - TRUE to apply the file-or-folder rule to the name in the same pass
 ' @returns foundSignature - the first long of the head block (or 0 if file not found); bits .[4..2] of a head block
 ' .. are unused on the flash, and .[2] of the value returned is 0 for an old-format head block and 1 otherwise
 
 ' Local Variables:
 ' @local nameCrc19 - the CRC19 of the filename, as a head block this driver writes holds it
 ' @local nameCrc32 - the CRC32 of the filename, as an old-format head block holds it
+' @local nameLen - the characters of the name
+' @local lastByte - the last byte of a head block the pass reads
 ' @local block_address - the block offset within the file system
-' @local signature[2] - the first long of the block and its filename CRC word
+' @local pHeadName - the start of the name of the head block read, in tmpBlockBuffer
+' @local headLen - the characters of that name, counted no further than the name's own length
 ' @local bIsOldFmt - TRUE when the head block found is old format
 
     foundSignature := 0
     bIsOldFmt := FALSE
     nameCrc19 := filename_crc(p_filename)
     nameCrc32 := filename_crc32(p_filename)
+    nameLen := strsize(p_filename)
+    pHeadName := @tmpBlockBuffer + ADDR_HEAD_SONAME
+    lastByte := $007                                                            ' the first long and the filename CRC word
+    if bCheckRule
+        fsNameClash := SUCCESS
+        lastByte := ADDR_HEAD_SONAME + nameLen + 1                              ' ..and the name, one character past the name and a "/"
 
     repeat BLOCKS with block_address                                            ' scan head blocks for filename
         if field[BlockState][block_address] == B_HEAD                           ' if this is a head block..
-            flash_read_block_addr(block_address, @signature, $000, $007)        ' ..read its first long and its filename CRC word
-            if signature[1].[31..12] == nameCrc19 OR signature[1] == nameCrc32  ' ..a CRC of the name matches: read the filename to confirm it
-                flash_read_block_addr(block_address, @tmpBlockBuffer, ADDR_HEAD_SONAME, ADDR_HEAD_DATA - 1)
-                if strcomp(p_filename, @tmpBlockBuffer)                         ' ..the filename is the name
-                    foundSignature := signature[0]                              ' ..the first long of a block is never zero
-                    bIsOldFmt := signature[1] == nameCrc32
+            flash_read_block_addr(block_address, @tmpBlockBuffer, $000, lastByte)
+            if LONG[@tmpBlockBuffer][1].[31..12] == nameCrc19 OR LONG[@tmpBlockBuffer][1] == nameCrc32  ' ..a CRC of the name matches: read the filename to confirm it
+                flash_read_block_addr(block_address, pHeadName, ADDR_HEAD_SONAME, ADDR_HEAD_DATA - 1)
+                if strcomp(p_filename, pHeadName)                               ' ..the filename is the name
+                    foundSignature := LONG[@tmpBlockBuffer][0]                  ' ..the first long of a block is never zero
+                    bIsOldFmt := LONG[@tmpBlockBuffer][1] == nameCrc32
                     quit
+            if bCheckRule AND fsNameClash == SUCCESS
+                if is_under(pHeadName, p_filename, nameLen)                     ' ..the file lies under the name
+                    fsNameClash := E_NOT_A_FILE
+                else
+                    headLen := 0
+                    repeat while headLen < nameLen AND BYTE[pHeadName][headLen] <> 0
+                        headLen++
+                    if headLen < nameLen AND is_under(p_filename, pHeadName, headLen)  ' ..the file's name is a folder of the name
+                        fsNameClash := E_NOT_A_DIR
 
     if foundSignature <> 0                                                      ' tell the caller the format of the head block
         foundSignature.[2] := bIsOldFmt ? 0 : 1
 
-PRI name_clash(p_filename) : status | nameLen, idx, block_address, pOpenName, prefix[FILENAME_SIZE / 4]
+PRI name_clash(p_filename) : status | nameLen, idx, pOpenName
 ' Apply the file-or-folder rule to a name that a call is about to create: a name is a file or a folder, never both
-' -- the caller holds the lock and has found no file of this name
+' -- the caller holds the lock, and has looked the name up with find_name(p_filename, TRUE) and found no file of it:
+'    that pass left the outcome against the files on the flash in fsNameClash
 ' -- a folder of the name is a file when a prefix that ends just before a "/" (not the first character) is the name
 '    of a file: E_NOT_A_DIR
 ' -- the name is a folder when some file's name is the name, a "/" and a character that is not 0 or "/": E_NOT_A_FILE
@@ -2380,40 +2418,19 @@ PRI name_clash(p_filename) : status | nameLen, idx, block_address, pOpenName, pr
 
 ' Local Variables:
 ' @local nameLen - the characters of the name
-' @local idx - the character of the name being checked
-' @local block_address - the block offset within the file system
+' @local idx - the open handle being checked
 ' @local pOpenName - the name of the open handle being checked
-' @local prefix - a copy of the name up to a "/", as a zstring
 
-    status := SUCCESS
+    status := fsNameClash                                                       ' the files on the flash
     nameLen := strsize(p_filename)
 
     repeat MAX_FILES_OPEN with idx                                              ' the open handles, whose names may not be on the flash yet
-        if hStatus[idx]
+        if status == SUCCESS AND hStatus[idx]
             pOpenName := @hFilename + idx * FILENAME_SIZE
             if is_under(p_filename, pOpenName, strsize(pOpenName))
                 status := E_NOT_A_DIR
-                quit
             elseif is_under(pOpenName, p_filename, nameLen)
                 status := E_NOT_A_FILE
-                quit
-
-    idx := 1
-    repeat while status == SUCCESS AND idx < nameLen                            ' each folder of the name is tested as a file name
-        if BYTE[p_filename][idx] == "/" AND BYTE[p_filename][idx + 1] <> 0 AND BYTE[p_filename][idx + 1] <> "/"
-            bytefill(@prefix, 0, FILENAME_SIZE)
-            bytemove(@prefix, p_filename, idx)
-            if get_file_head_signature(@prefix)
-                status := E_NOT_A_DIR
-        idx++
-
-    if status == SUCCESS
-        repeat BLOCKS with block_address                                        ' one pass over the head blocks, reading only the start of each name
-            if field[BlockState][block_address] == B_HEAD
-                flash_read_block_addr(block_address, @tmpBlockBuffer, ADDR_HEAD_SONAME, ADDR_HEAD_SONAME + nameLen + 1)
-                if is_under(@tmpBlockBuffer, p_filename, nameLen)
-                    status := E_NOT_A_FILE
-                    quit
 
 PRI is_under(p_name, p_folder, folderLen) : bUnder | idx
 ' Tell whether a name lies under a folder: the folder, a "/" and a character that is not 0 or "/"
