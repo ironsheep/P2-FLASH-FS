@@ -1,28 +1,28 @@
 # Changelog
 
-## v2.1.1 (2026-11-27)
+## v2.2.0 (YYYY-MM-DD)
 
-A folder object gives the flash the dual SD/flash driver's file API, with paths and a current folder for each cog. The driver is unchanged at v2.1.0.
+Folders over the flash, `sync()`, and the rule that a name is a file or a folder, never both.
 
 ### New Features
 
-- `flash_fs_folders.spin2`: `/`-separated paths, a current folder for each cog, and folder listings over the flash. [FOLDERS.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/FOLDERS.md) describes it
-- The flash half of the dual SD/flash driver's API: the same method names, parameter order and return shapes, without `dev`. A dual-driver flash program builds once `dev` is dropped
-- `openDirectory()`, `readDirectoryHandle()` and `closeDirectoryHandle()` list a folder's files and subfolders. Files and directories share one pool of six handles, counted from 0
-- Each cog keeps its own current folder, `error()` and directory entry
-- New error codes: `E_TOO_MANY_FILES` (-90), `E_NOT_A_DIR_HANDLE` (-93)
+- `flash_fs_folders.spin2`: `/`-separated paths, a current folder for each cog, `stat()`, `getcwd()` and folder listings with `openDirectory()`, `readDirectoryHandle()` and `closeDirectoryHandle()`. [FOLDERS.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/FOLDERS.md) describes it
+- The folder object's `open()` and `open_circular()` return the driver's own handle, so `read()`, `write()`, `seek()`, `flush()` and `close()` are the driver's calls on it. A program declares both objects from one shared constant for the open-file count and gets one driver
+- `MAX_OPEN_DIRS` (default 3) sets how many listings can be open at one time. A listing handle is its own kind of handle and takes no driver handle
+- `sync()` commits every file open for writing, as `flush()` does for one, and leaves each open. It goes on past a file that fails and returns the first failure
+- New error codes: `E_NOT_A_DIR` (-22) and `E_NOT_A_FILE` (-23)
 - `flash_fs_folders_shell.spin2`: an interactive terminal demo of folders, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount`. Its `mv` renames a file or moves it into a folder, as on Unix. The prompt shows the current folder
 - `flash_fs_folders_demo.spin2`: a short demo that builds a folder tree, lists it, and moves, copies and renames files between folders
 - Each release offers two zips, each with a `_README_.txt` listing its files, the CHANGELOG, the copyright and the license. `cgsm_flash_file_demo.zip` holds the driver, its interface document and Jon McPhalen's interactive demo. `flash_fs_folders.zip` holds the driver, the folder object, both interface documents and the two folder demos
 
 ### Improvements
 
-- Unlike the dual driver, `close()`, `unmount()`, `mount()`, `copyFile()`, `syncAllHandles()`, `rd_str()` and a write that fills the flash report their failures. FOLDERS.md lists each
-- `format()` leaves the flash mounted, and `unmount()` commits every file open for writing before it frees the handles
-- `tellHandle()`, `eofHandle()` and `fileSizeHandle()` leave the position where it is, and work in every open mode
-- `fileName()` gives the full name with no 8.3 padding, from a buffer for each cog, and a listing shows each folder once
-- A path that cannot be stored, or a file call on a folder's path, returns E_BAD_FILENAME
-- A file handle given to a directory call, or a directory handle to a file call, returns E_NOT_A_DIR_HANDLE and leaves the handle open
+- A `/` in a name makes a folder of what is before it, and a name is a file or a folder, never both. A call that creates a name is refused with `E_NOT_A_DIR` when a folder of the name is a file, and with `E_NOT_A_FILE` when files lie under the name. The names of files open for writing count, and the rule holds for every caller of the driver
+- The driver's header states that a cog using the file system is stopped or restarted only between its calls
+
+### Breaking Changes
+
+- **BREAKING**: `open()` in mode "w", "a" or "w+", `open_circular()`, `create_file()` and `rename()` return `E_NOT_A_DIR` or `E_NOT_A_FILE` for a new name that would be a file and a folder at once, such as `a/b` beside the file `a`. A program with no `/` in its names needs no change, and files already on the flash stay readable.
 
 ## v2.1.0 (2026-11-26)
 

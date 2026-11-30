@@ -1,4 +1,5 @@
 cgsm_flash_file_demo - the Flash FS driver and Jon McPhalen's interactive demo
+Release v2.2.0
 
 The flash filesystem for the 16 MB flash chip on the P2 Edge Module, with an interactive
 terminal demo. Type a command and the demo runs it against the flash: help, version, cls,
@@ -7,7 +8,7 @@ demo (writes a set of demo files) and snum (or uid, the flash chip's serial numb
 
 Files:
   cgsm_flash_file_demo.spin2   the demo, the top-level file to compile and run
-  flash_fs.spin2               the Flash FS driver
+  flash_fs.spin2               the Flash FS driver, version 2.2.0
   flash_fs.txt                 the driver's interface: every method, constant and error code
   jm_fullduplexserial.spin2    the demo's serial terminal
   jm_parser.spin2              the demo's command-line parsing

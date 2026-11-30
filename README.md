@@ -8,14 +8,14 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 **Latest Changes**
 
 ```text
-v2.1.1 (2026-11-27)
-- New: flash_fs_folders.spin2, folders and the dual SD/flash driver's file API over the flash
-- Each cog has its own current folder, error() and directory entry
-- New: flash_fs_folders_shell.spin2, an interactive terminal demo of folders
+v2.2.0 (YYYY-MM-DD)
+- New: flash_fs_folders.spin2, folders over the flash: paths, a current folder for each cog, stat(), getcwd() and listings
+- New: sync() commits every file open for writing
+- A name is a file or a folder, never both: E_NOT_A_DIR (-22) and E_NOT_A_FILE (-23)
+- The folder object's open() returns the driver's own handle; declare both objects from one shared constant
+- New: flash_fs_folders_shell.spin2, an interactive terminal demo of folders, and flash_fs_folders_demo.spin2
 - Each release offers two zips: cgsm_flash_file_demo.zip and flash_fs_folders.zip
-- A dual-driver flash program builds once the dev parameter is dropped; see FOLDERS.md
-- The driver, flash_fs.spin2, is unchanged at v2.1.0
-- Upgrading from v2.0? See MIGRATING.md
+- Upgrading from v2.1? See MIGRATING.md
 ```
 
 ## Table of Contents
@@ -33,7 +33,7 @@ Additional pages:
 **Getting started**
 
 - [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, and a complete first program
-- [Migrating](MIGRATING.md) - what a v2.0 or v1.4 program may notice in v2.1
+- [Migrating](MIGRATING.md) - what a program written for v2.1, v2.0 or v1.4 may notice
 
 **Using the driver**
 
@@ -42,7 +42,7 @@ Additional pages:
 
 **Using the folder object**
 
-- [Folders](FOLDERS.md) - adding the object, a first program, paths, folders, every method and the move from the dual SD/flash driver
+- [Folders](FOLDERS.md) - adding the object, a first program, paths, folders, the file-or-folder rule, every method, and the move from flash_fs alone or from the dual SD/flash driver
 - [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
 - [Folder shell](flash_fs_folders_shell.spin2) - an interactive terminal demo: the flash file demo's commands, with folders, `cd`, `pwd` and `tree`
 - [Folder demo](flash_fs_folders_demo.spin2) - builds a folder tree, lists it, and moves, copies and renames files between folders
@@ -77,7 +77,7 @@ The following files can be found at the top level of this repository:
 | [`flash_fs_folders.spin2`](./flash_fs_folders.spin2) | The folder object: `/`-separated paths and a current folder for each cog, over the FLASH driver
 | [`flash_fs.txt`](./flash_fs.txt) | Object Interface Document for the FLASH driver
 | [`flash_fs_folders.txt`](./flash_fs_folders.txt) | Object Interface Document for the folder object
-| [`FOLDERS.md`](./FOLDERS.md) | The folder object's page: its methods, its errors and the move from the dual SD/flash driver
+| [`FOLDERS.md`](./FOLDERS.md) | The folder object's page: its methods, its errors and the move from flash_fs alone or from the dual SD/flash driver
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
 | [`packages/cgsm_flash_file_demo/`](./packages/cgsm_flash_file_demo/) | Jon McPhalen's Interactive Filesystem Demo
 | [`flash_fs_demo.spin2`](./flash_fs_demo.spin2) | Chip's original light-weight non-interactive demo
@@ -96,7 +96,7 @@ Will it fit your project?
 | Question | Answer |
 | --- | --- |
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
-| How much hub RAM? | 33,052 bytes at the default of 2 open files ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
+| How much hub RAM? | 33,604 bytes at the default of 2 open files ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The Parallax P2 Edge Module; the driver uses pins P58 to P61 |
 | Which compilers? | pnut-ts v1.55.12: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos compile with no warning. FlexSpin 7.6.1: the driver compiles with no warning or error; the folder object was not compiled with it. Propeller Tool: not tested. |
 
@@ -116,7 +116,9 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - Fast bulk transfers: `read()`, `write()`, `rd_str()` and `wr_str()` move runs of bytes, not one byte per call, see [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md)
 - Handle numbers count from 0 (the default) or from 1 (`HANDLE_BASE`), see [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver)
 - `error()` is kept per cog and holds the reason for the last failed call
-- **Folders:** `/`-separated paths with a current folder for each cog, and directory listings, as in the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver. They come from the optional **flash_fs_folders.spin2** object: see [Folders](FOLDERS.md)
+- `sync()` commits every file open for writing
+- A name is a file or a folder, never both: a call that would make it both returns E_NOT_A_DIR or E_NOT_A_FILE, see [A name is a file or a folder](FOLDERS.md#a-name-is-a-file-or-a-folder)
+- **Folders:** `/`-separated paths with a current folder for each cog, and directory listings, with the folder calls of the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver. They come from the optional **flash_fs_folders.spin2** object, which sits beside the driver: see [Folders](FOLDERS.md)
 
 ## Quick start
 
@@ -138,16 +140,21 @@ PRI main() | status
 
 [Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md).
 
-For folders (`/`-separated paths and a current folder for each cog), download **flash_fs_folders.spin2** as well, and declare it in place of flash_fs. It declares the driver itself:
+For folders (`/`-separated paths and a current folder for each cog), download **flash_fs_folders.spin2** as well, and declare both objects from one shared constant, so that the compiler builds one driver:
 
 ```spin2
+CON { files }
+
+    FILES_OPEN = 2                                                  ' files open at one time
+
 OBJ { Objects Used by this Object }
 
-    dfs : "flash_fs_folders"    ' folders and files over the Flash Filesystem
+    dfs   : "flash_fs_folders" | MAX_FLASH_BUFFERS = FILES_OPEN     ' names and folders
+    flash : "flash_fs" | MAX_FILES_OPEN = FILES_OPEN                ' mounting, and every call on an open file
 
 PRI main() | status
 
-    status := dfs.mount()                       ' start up the FLASH filesystem
+    status := flash.mount()                     ' start up the FLASH filesystem
     status := dfs.changeDirectory(@"logs")      ' relative names are now in logs/
 ```
 

@@ -7,7 +7,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 On this page you'll learn how the SPI implementation in `flash_fs.spin2` works, what the W25Q128JV flash chip can do, where the time goes in a read, a write and a mount, and whether the streamer of the Parallax Propeller 2 [P2 or P2X8C4M64P] could improve throughput.
 
-- **Driver**: flash\_fs v2.1.0
+- **Driver**: flash\_fs v2.2.0
 - **Flash chip**: Winbond W25Q128JV (128 Mbit / 16 MB)
 - **Hardware**: Parallax P2 Edge Module (Rev D) - pins P58-P61
 
@@ -183,6 +183,8 @@ Measured as above:
 | `rd_str()`, 256 strings of 31 characters, 32-byte buffer | 163,144 | 509.8 | 23,592 | 73.7 | 6.9x faster |
 
 `rd_byte()` and `wr_byte()` are about 1.6 to 1.7 µs per call slower than in v2.0.0. Each call now re-tests the mount after it takes the lock, and releases the lock through the method that unmounts on a device fault; v2.0.0 did neither.
+
+<!-- TIMING-SPOT-NEW-NAME-OPEN: add here the section "### Opening a new name": a table of the time of open() in mode "w" of a new name with 1, 50 and 100 files present, with the conditions: board, clock, compiler and the runs behind each median. -->
 
 ---
 

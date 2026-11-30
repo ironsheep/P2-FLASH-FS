@@ -22,7 +22,7 @@ On this Page:
 Additional pages:
 
 - [README](README.md) - the top page, with every page by topic
-- [Migrating](MIGRATING.md) - what a v2.0 or v1.4 program may notice in v2.1
+- [Migrating](MIGRATING.md) - what a program written for v2.1, v2.0 or v1.4 may notice
 - [Using the API](USING.md) - next: the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
 
@@ -39,7 +39,7 @@ The folder object needs `flash_fs.spin2` beside it, and [Adding the object](FOLD
 
 ## Step 2: Include the Flash FS object in your top file
 
-Place the downloaded `flash_fs.spin2` in your project and in your top-level object include the flash object. For folders (`/`-separated paths and a current folder for each cog), also place **flash_fs_folders.spin2** in your project and include it in place of the flash object, as [Adding the object](FOLDERS.md#adding-the-object) shows. You simply include the file with something like:
+Place the downloaded `flash_fs.spin2` in your project and in your top-level object include the flash object. For folders (`/`-separated paths and a current folder for each cog), also place **flash_fs_folders.spin2** in your project and include it beside the flash object, as [Adding the object](FOLDERS.md#adding-the-object) shows. You simply include the file with something like:
 
 ```spin2
 OBJ { Objects Used by this Object }

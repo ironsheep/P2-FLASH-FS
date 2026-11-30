@@ -7,12 +7,13 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 This page is for programs that already use an earlier release of the driver. If you are starting a new project, you do not need it: start at [Adding to Your Project](DEVELOP.md).
 
-Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2**, which keeps the dual driver's flash names and drops `dev`. [Migrating from the dual SD/flash driver](FOLDERS.md#migrating-from-the-dual-sdflash-driver) in [Folders](FOLDERS.md) lists each change.
+Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2** with the driver, which keep the dual driver's names for folder calls and drop `dev`. [Migrating from the dual SD/flash driver](FOLDERS.md#migrating-from-the-dual-sdflash-driver) in [Folders](FOLDERS.md) maps each call and error name.
 
 ## Table of Contents
 
 On this Page:
 
+- [Migration from v2.1 to v2.2](#migration-from-v21-to-v22) - what a v2.1 program may notice
 - [Migration from v2.0 to v2.1](#migration-from-v20-to-v21) - what a v2.0 program may notice
 - [Migration from v1.4 to v2.0](#migration-from-v14-to-v20) - circular files
 
@@ -22,6 +23,16 @@ Additional pages:
 - [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, and a complete first program
 - [Using the API](USING.md) - next: the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
+
+## Migration from v2.1 to v2.2
+
+A program that uses no `/` in its names needs no change, and neither does the flash it wrote: the driver's calls behave as in v2.1. The changes below are what a v2.1 program may notice.
+
+1. **A name is a file or a folder, never both.** A `/` in a name makes a folder of what is before it. A call that creates a name returns E_NOT_A_DIR (-22) when a folder of the name is a file (`a/b` beside the file `a`), and E_NOT_A_FILE (-23) when files lie under the name (`a` beside the file `a/b`). The calls are `open()` in mode `"w"`, `"a"` or `"w+"` on a new name, `open_circular()` on a new name, `create_file()` and the new name of `rename()`. The names of files open for writing count. A program that stored such a pair in v2.1 can no longer create the second name. Files already on the flash stay readable, and open, delete and read are not checked. [A name is a file or a folder](FOLDERS.md#a-name-is-a-file-or-a-folder) has the rule.
+2. **Two new error codes.** E_NOT_A_DIR (-22) and E_NOT_A_FILE (-23). Existing codes keep their values.
+3. **`sync()` is new.** It commits every file open for writing, as `flush()` does for one, and leaves each open. It goes on past a file that fails and returns the first failure.
+4. **A cog that uses the file system is stopped or restarted only between its calls.** The driver's header states this contract: stopping a cog frees the lock it holds, and a call cut off part-way leaves the driver's tables half changed.
+5. **The folder object is new.** [Folders](FOLDERS.md) covers it, including [Migrating from flash_fs alone](FOLDERS.md#migrating-from-flash_fs-alone), which says which calls move to the object when a program adds folders.
 
 ## Migration from v2.0 to v2.1
 
