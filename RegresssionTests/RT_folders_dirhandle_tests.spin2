@@ -2,13 +2,13 @@
 ''
 ''   File....... RT_folders_dirhandle_tests.spin2
 ''   Purpose.... This object exercises the directory handles of flash_fs_folders: openDirectory(),
-''               readDirectoryHandle() and closeDirectoryHandle(), and how they share the handle pool
-''               with open files
+''               readDirectoryHandle() and closeDirectoryHandle(), the table of listings they use,
+''               and how it stands apart from the driver's file handles
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 27 NOV 2026
+''   Updated.... 29 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -18,9 +18,10 @@
 ''   - Error conditions (a handle that is not open)
 ''   - Folder dedup (many files in a folder give one folder entry)
 ''   - Folder independence (a handle keeps the folder it opened, whatever the current folder is)
-''   - Handle pool interaction (a directory and open files at once)
+''   - File handles beside listings (a listing opens while every file handle is in use)
+''   - The listing table (a full table, bad listing handles, a freed slot)
 ''
-'' 20 tests across 6 groups, and one check that the flash starts empty
+'' 22 tests across 7 groups, and one check that the flash starts empty
 
 CON
 
@@ -30,6 +31,9 @@ CON ' ---- Expected Counts ----
 
     CHECKS_SINGLE       = 1                                         ' checks that make one test
     CHECKS_PAIR         = 2                                         ' checks that make one test, for a test with two
+    CHECKS_TRIPLE       = 3                                         ' checks that make one test, for a test with three
+    CHECKS_BAD_HANDLES  = 6                                        ' checks of the bad listing handle test: a read and a close of each of three handles
+    FIRST_FREED_SLOT    = 1                                         ' the listing handle the freed slot test closes: neither the first nor the last
     ANY_ENTRY           = 1                                         ' a listing holds at least one entry
     ROOT_MIN_ENTRIES    = 2                                         ' the root lists at least dhrootfl.dat and the folder dhtdir
     FOLDER_MIN_ENTRIES  = 4                                         ' dhtdir lists dh1.dat, dh2.dat, dh3.dat and the folder dhsub
@@ -39,6 +43,7 @@ CON ' ---- Expected Counts ----
 
 OBJ
     dfs         : "flash_fs_folders"
+    flash       : "flash_fs"
     utils       : "RT_folders_utilities"
 
 DAT
@@ -67,6 +72,10 @@ DAT
 ' Test data
     dhContent       BYTE    "DirHandle test content", 0
 
+VAR
+
+    LONG    listHandle[dfs.MAX_OPEN_DIRS]                       ' the listing handles the table tests hold open
+
 PUB go() | status
 '' Run the directory handle regression tests.
 ''
@@ -79,37 +88,34 @@ PUB go() | status
     DEBUG("  Folder layer - Directory Handle Tests")
     DEBUG("==============================================")
 
-    dfs.init()                                          ' creates the object's lock; mount() would too
-
     ' A known-empty flash, so no listing depends on files left by an earlier run
-    status := dfs.format()
-    if status == dfs.SUCCESS
-        status := dfs.mount()
+    status := flash.format()
+    if status == flash.SUCCESS
+        status := flash.mount()
 
-    if status == dfs.SUCCESS
+    if status == flash.SUCCESS
         DEBUG(" ")
         DEBUG("* Flash mounted OK")
         runTests()
-        dfs.unmount()
+        flash.unmount()
     else
         utils.showErrorCode(@"format() and mount()", status)
         utils.startTest(@"format() and mount()")        ' a flash that did not mount is a failed run
-        utils.evaluateResultNegError(status, dfs.SUCCESS)
-
-    dfs.stop()
+        utils.evaluateResultNegError(status, flash.SUCCESS)
 
     DEBUG(" ")
     utils.ShowTestResult(@"RT_folders_dirhandle_tests")
 
-PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, fileHndl3, pEntry, pName, attrib, fileBytes, entryCount, secondCount, foundFiles, foundDirs, bValidHndl, bNamed, bEnough
+PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pEntry, pName, attrib, fileBytes, entryCount, secondCount, foundFiles, foundDirs, bValidHndl, bNamed, bEnough
 ' Run every group of tests over the files that createTestFiles() makes.
 
 ' Local Variables:
 ' @local dirHndl - the directory handle being read
 ' @local dirHndl2 - a second directory handle open at the same time
-' @local fileHndl1 - the first of three file handles for the pool tests
-' @local fileHndl2 - the second of three file handles for the pool tests
-' @local fileHndl3 - the third of three file handles for the pool tests
+' @local fileHndl1 - the first of the file handles that fill the driver's handles
+' @local fileHndl2 - the second of the file handles that fill the driver's handles
+' @local extraHndl - the listing handle of the open that finds the table full
+' @local slotIdx - the entry of listHandle being used
 ' @local pEntry - the address of the name of the entry read, or 0 at the end
 ' @local pName - the address of the name fileName() returned
 ' @local attrib - the attribute byte of the entry read
@@ -268,9 +274,9 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, fileHndl3, pEntry, pNa
     pEntry := dfs.readDirectoryHandle(-1)
     utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(-1)", 0)
 
-    ' The handles are 0 to MAX_OPEN_FILES - 1: MAX_OPEN_FILES is the first one out of range
+    ' The handles are 0 to MAX_OPEN_DIRS - 1: MAX_OPEN_DIRS is the first one out of range
     utils.startTest(@"readDirectoryHandle(MAX) returns 0")
-    pEntry := dfs.readDirectoryHandle(dfs.MAX_OPEN_FILES)
+    pEntry := dfs.readDirectoryHandle(dfs.MAX_OPEN_DIRS)
     utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(MAX)", 0)
 
     ' Closing a handle that is not open changes nothing: the call returns and the test counts as passed
@@ -369,48 +375,98 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, fileHndl3, pEntry, pNa
         dfs.closeDirectoryHandle(dirHndl2)
 
     ' ======================================================================
-    ' TEST GROUP 6: Handle Pool Interaction (2 tests)
+    ' TEST GROUP 6: File Handles Beside Listings (1 test)
     ' ======================================================================
-    utils.startTestGroup(@"Handle Pool Interaction")
+    utils.startTestGroup(@"File Handles Beside Listings")
 
-    ' Files and directories share the object's handles. Only a file takes one of the
-    ' MAX_FLASH_BUFFERS driver handles, so a directory opens while that many files are open.
-    utils.startTest(@"Dir handle shares pool with file handles")
+    ' A listing is not a file: it takes a slot of the listing table and no driver handle, so a
+    ' listing opens while every one of the driver's handles is in use.
+    utils.startTest(@"Dir handle opens while every file handle is in use")
     utils.setCheckCountPerTest(CHECKS_PAIR)
     dfs.changeDirectory(@cwdRoot)
-    ' Three file handles: MAX_FLASH_BUFFERS files, each a distinct file
+    ' The driver's handles: MAX_FLASH_BUFFERS files, each a distinct file
     fileHndl1 := dfs.open(@dhRootFile, dfs.FILEMODE_READ)
     fileHndl2 := dfs.open(@dhPoolFile2, dfs.FILEMODE_READ)
-    fileHndl3 := dfs.open(@dhPoolFile3, dfs.FILEMODE_READ)
-    bValidHndl := (fileHndl1 >= 0 AND fileHndl2 >= 0 AND fileHndl3 >= 0)
-    utils.evaluateSubBool(bValidHndl, @"3 file handles OK", TRUE)
+    bValidHndl := (fileHndl1 >= 0 AND fileHndl2 >= 0)
+    utils.evaluateSubBool(bValidHndl, @"2 file handles OK", TRUE)
     ' The directory handle still opens: it needs no driver handle
     dirHndl := dfs.openDirectory(@dhDot)
     bValidHndl := (dirHndl >= 0)
     utils.evaluateSubBool(bValidHndl, @"dir handle with files open", TRUE)
     ' Clean up
     if fileHndl1 >= 0
-        dfs.close(fileHndl1)
+        flash.close(fileHndl1)
     if fileHndl2 >= 0
-        dfs.close(fileHndl2)
-    if fileHndl3 >= 0
-        dfs.close(fileHndl3)
+        flash.close(fileHndl2)
     if dirHndl >= 0
         dfs.closeDirectoryHandle(dirHndl)
     utils.setCheckCountPerTest(CHECKS_SINGLE)
 
-    utils.startTest(@"Close dir handle frees slot for file open")
+    ' ======================================================================
+    ' TEST GROUP 7: The Listing Table (3 tests)
+    ' ======================================================================
+    utils.startTestGroup(@"The Listing Table")
+
+    ' The table holds MAX_OPEN_DIRS listings: the next open finds no slot, whatever folder it asks for
+    utils.startTest(@"openDirectory() with every listing slot in use returns E_NO_HANDLE")
+    utils.setCheckCountPerTest(CHECKS_TRIPLE)
+    dfs.changeDirectory(@cwdRoot)
+    bValidHndl := TRUE
+    repeat dfs.MAX_OPEN_DIRS with slotIdx
+        listHandle[slotIdx] := dfs.openDirectory(@dhDot)
+        if listHandle[slotIdx] < 0
+            bValidHndl := FALSE
+    utils.evaluateSubBool(bValidHndl, @"MAX_OPEN_DIRS listings open", TRUE)
+    extraHndl := dfs.openDirectory(@dhDot)
+    utils.evaluateSubStatus(extraHndl, @"openDirectory() with the table full", dfs.E_NO_HANDLE)
+    utils.evaluateSubStatus(dfs.error(), @"error() after the refused open", dfs.E_NO_HANDLE)
+    if extraHndl >= 0
+        dfs.closeDirectoryHandle(extraHndl)
+    repeat dfs.MAX_OPEN_DIRS with slotIdx
+        if listHandle[slotIdx] >= 0
+            dfs.closeDirectoryHandle(listHandle[slotIdx])
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
+
+    ' A handle below 0, one at MAX_OPEN_DIRS and one that was closed are not open listings
+    utils.startTest(@"A bad listing handle reports E_BAD_HANDLE")
+    utils.setCheckCountPerTest(CHECKS_BAD_HANDLES)
     dirHndl := dfs.openDirectory(@dhDot)
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"dir handle allocated", TRUE)
-    if bValidHndl == TRUE
+    if dirHndl >= 0
         dfs.closeDirectoryHandle(dirHndl)
-    ' Now open a file: the slot is free
-    fileHndl1 := dfs.open(@dhRootFile, dfs.FILEMODE_READ)
-    bValidHndl := (fileHndl1 >= 0)
-    utils.evaluateSubBool(bValidHndl, @"file handle after dir close", TRUE)
-    if bValidHndl == TRUE
-        dfs.close(fileHndl1)
+    dfs.readDirectoryHandle(-1)
+    utils.evaluateSubStatus(dfs.error(), @"error() after readDirectoryHandle(-1)", dfs.E_BAD_HANDLE)
+    dfs.closeDirectoryHandle(-1)
+    utils.evaluateSubStatus(dfs.error(), @"error() after closeDirectoryHandle(-1)", dfs.E_BAD_HANDLE)
+    dfs.readDirectoryHandle(dfs.MAX_OPEN_DIRS)
+    utils.evaluateSubStatus(dfs.error(), @"error() after readDirectoryHandle(MAX_OPEN_DIRS)", dfs.E_BAD_HANDLE)
+    dfs.closeDirectoryHandle(dfs.MAX_OPEN_DIRS)
+    utils.evaluateSubStatus(dfs.error(), @"error() after closeDirectoryHandle(MAX_OPEN_DIRS)", dfs.E_BAD_HANDLE)
+    dfs.readDirectoryHandle(dirHndl)                    ' dirHndl is closed
+    utils.evaluateSubStatus(dfs.error(), @"error() after readDirectoryHandle(closed)", dfs.E_BAD_HANDLE)
+    dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubStatus(dfs.error(), @"error() after closeDirectoryHandle(closed)", dfs.E_BAD_HANDLE)
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
+
+    ' A closed listing frees its slot: the next open takes that slot, and the table is full again after it
+    utils.startTest(@"A freed listing slot is reused")
+    utils.setCheckCountPerTest(CHECKS_TRIPLE)
+    repeat dfs.MAX_OPEN_DIRS with slotIdx
+        listHandle[slotIdx] := dfs.openDirectory(@dhDot)
+    dfs.closeDirectoryHandle(listHandle[FIRST_FREED_SLOT])
+    dirHndl := dfs.openDirectory(@dhDot)
+    utils.evaluateSubValue(dirHndl, @"the open takes the freed handle", listHandle[FIRST_FREED_SLOT])
+    extraHndl := dfs.openDirectory(@dhDot)
+    utils.evaluateSubStatus(extraHndl, @"openDirectory() after the slot is taken again", dfs.E_NO_HANDLE)
+    entryCount := count_dir_entries(listHandle[0])      ' a listing open beside the reused slot still reads
+    bEnough := (entryCount >= ROOT_MIN_ENTRIES)
+    utils.evaluateSubBool(bEnough, @"an older listing still reads", TRUE)
+    if extraHndl >= 0
+        dfs.closeDirectoryHandle(extraHndl)
+    if dirHndl >= 0 AND dirHndl <> listHandle[FIRST_FREED_SLOT]
+        dfs.closeDirectoryHandle(dirHndl)
+    repeat dfs.MAX_OPEN_DIRS with slotIdx
+        dfs.closeDirectoryHandle(listHandle[slotIdx])
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
 
     ' ======================================================================
     ' Cleanup and Summary
@@ -424,7 +480,7 @@ PRI createTestFiles()
 '   dhtdir/dh2.dat        (folder file)
 '   dhtdir/dh3.dat        (folder file)
 '   dhtdir/dhsub/sub1.dat (nested folder file)
-'   dhpool2.dat .. dhpool5.dat (root level, distinct files for the pool tests)
+'   dhpool2.dat .. dhpool5.dat (root level, distinct files: two are open at once in the file handle test)
 
     DEBUG(" ")
     DEBUG("* Creating test file structure...")
@@ -471,8 +527,8 @@ PRI write_text_file(pFilename) | handle
 
     handle := dfs.open(pFilename, dfs.FILEMODE_WRITE)
     if handle >= 0
-        dfs.wr_str(handle, @dhContent)
-        dfs.close(handle)
+        flash.wr_str(handle, @dhContent)
+        flash.close(handle)
 
 PRI count_dir_entries(dirHndl) : entryCount | pEntry
 ' Read an open directory to its end and count the entries: files and folders.
