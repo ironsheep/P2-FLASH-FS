@@ -9,12 +9,9 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 ```text
 v2.2.0 (YYYY-MM-DD)
-- New: flash_fs_folders.spin2, folders over the flash: paths, a current folder for each cog, stat(), getcwd() and listings
-- New: sync() commits every file open for writing
-- A name is a file or a folder, never both: E_NOT_A_DIR (-22) and E_NOT_A_FILE (-23)
-- The folder object's open() returns the driver's own handle; declare both objects from one shared constant
-- New: flash_fs_folders_demo.spin2, an interactive terminal demo of folders, and a short example program in examples/
-- Each release offers two zips: cgsm_flash_file_demo.zip and flash_fs_folders.zip
+- New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
+- New: sync() in the driver
+- Changed: a name is a file or a folder, never both
 - Upgrading from v2.1? See MIGRATING.md
 ```
 
