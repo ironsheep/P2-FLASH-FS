@@ -55,7 +55,7 @@ Additional pages:
 **How it works**
 
 - [Theory of Operations](THEOPSv2.md) - block formats, life cycles, mount and wear-leveling
-- [v1.x Theory of Operations](THEOPS.md) - the v1 archive, kept for earlier versions
+- [v1.x Theory of Operations](THEOPSv1.md) - the v1 archive, kept for earlier versions
 - [SPI FLASH Datasheet](./DOCs/W25Q128JV-210823.pdf) - the W25Q128JV flash chip
 
 **The project**

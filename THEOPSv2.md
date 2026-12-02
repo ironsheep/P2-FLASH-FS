@@ -2,7 +2,7 @@
 
 On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the P2 Edge Module: block formats, life cycles, the mount process, how blocks are chosen, locking and device faults.
 
-This page applies to v2 and above. For earlier versions see [Theory of Operation v1.x.x](./THEOPS.md)
+This page applies to v2 and above. For earlier versions see [Theory of Operation v1.x.x](./THEOPSv1.md)
 
 ![Project Maintenance][maintenance-shield]
 
@@ -35,7 +35,7 @@ On this Page:
 Additional pages:
 
 - [README](README.md) - the top page, with every page by topic
-- [v1.x Theory of Operations](THEOPS.md) - the v1 archive, kept for earlier versions
+- [v1.x Theory of Operations](THEOPSv1.md) - the v1 archive, kept for earlier versions
 - [SPI FLASH Datasheet](DOCs/W25Q128JV-210823.pdf) - the W25Q128JV flash chip
 
 ## Flash Filesystem Features
