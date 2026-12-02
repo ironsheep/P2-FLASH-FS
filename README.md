@@ -8,7 +8,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 **Latest Changes**
 
 ```text
-v2.2.0 (YYYY-MM-DD)
+v2.2.0 (2026-12-02)
 - New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
 - New: sync() in the driver
 - Changed: a name is a file or a folder, never both

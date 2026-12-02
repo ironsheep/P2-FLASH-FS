@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.2.0 (YYYY-MM-DD)
+## v2.2.0 (2026-12-02)
 
 Folders over the flash, `sync()`, and the rule that a name is a file or a folder, never both.
 
