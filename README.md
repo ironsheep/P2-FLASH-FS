@@ -66,6 +66,8 @@ Additional pages:
 
 Provide a ready-to-use object, easily incorporated into your own code, that gives your Parallax Propeller 2 [P2 or P2X8C4M64P] project a filesystem. The Flash FS manages the 16 MB SPI flash chip (a W25Q128JV) on the Parallax P2 Edge Module and gives you an ANSI-C-like file API: `open()`, `read()`, `write()`, `seek()` and `close()`, with a handle for each open file. The first 512 KB of the flash stays reserved for the boot image.
 
+An optional second object, the folder object `flash_fs_folders.spin2`, sits beside the driver and adds `/`-separated paths, a current folder for each cog and directory listings. Each object comes with an interactive demo that you drive from a terminal, and the [examples](examples/README.md) show the folder calls in a short program.
+
 The following files can be found at the top level of this repository:
 
 | Key Files | Description |
@@ -95,7 +97,7 @@ Will it fit your project?
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
 | How much hub RAM? | 33,604 bytes at the default of 2 open files ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The Parallax P2 Edge Module; the driver uses pins P58 to P61 |
-| Which compilers? | pnut-ts v1.55.12: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos compile with no warning. FlexSpin 7.6.1: the driver compiles with no warning or error; the folder object was not compiled with it. Propeller Tool: not tested. |
+| Which compilers? | pnut-ts v1.55.12: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos and the example compile with no warning. FlexSpin 7.6.1: the driver compiles with no warning or error; the folder object was not compiled with it. Propeller Tool: not tested. |
 
 ## Flash Filesystem Features
 
@@ -135,9 +137,9 @@ PRI main() | status
     status := flash.mount()                 ' start up the FLASH filesystem
 ```
 
-[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md).
+[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). To see the driver at work first, run Jon McPhalen's interactive demo, `cgsm_flash_file_demo.spin2`, which the zip also holds.
 
-For folders (`/`-separated paths and a current folder for each cog), download **flash_fs_folders.spin2** as well, and declare both objects from one shared constant, so that the compiler builds one driver:
+For folders (`/`-separated paths and a current folder for each cog), download `flash_fs_folders.zip` instead. Copy the `flash_fs.spin2` and `flash_fs_folders.spin2` it holds into your project, and declare both objects from one shared constant, so that the compiler builds one driver:
 
 ```spin2
 CON { files }
@@ -155,7 +157,7 @@ PRI main() | status
     status := dfs.changeDirectory(@"logs")      ' relative names are now in logs/
 ```
 
-[Adding the object](FOLDERS.md#adding-the-object) and the first program after it take it from there.
+[Adding the object](FOLDERS.md#adding-the-object) and the first program after it take it from there. To see folders at work first, run the interactive folder demo, `flash_fs_folders_demo.spin2`, which the zip also holds. The [examples](examples/README.md) show the folder calls in a short program.
 
 Please Enjoy!  
 *Stephen*
