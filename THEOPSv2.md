@@ -28,6 +28,7 @@ On this Page:
 - [The Format Process [F]](#the-format-process-f) - how a flash is made empty
 - [The Mount Process [M]](#the-mount-process-m) - scan, repair and build the tables
 - [Locating a next block to allocate to a file [L]](#locating-a-next-block-to-allocate-to-a-file-l) - wear-leveling
+- [Names and folders [N]](#names-and-folders-n) - a name is a file or a folder, never both, and how a new name is checked
 - [Locking: how cogs share the filesystem [K]](#locking-how-cogs-share-the-filesystem-k) - one hub lock, held for each call
 - [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
 - [Something missing?](#something-missing) - tell us what else you would like explained
@@ -49,6 +50,7 @@ Additional pages:
 - File Append supported
 - Read-Modify-Write supported
 - Circular file writes supported
+- A name is a file or a folder, never both: the driver checks every name a call creates, for every caller (see [Names and folders](#names-and-folders-n))
 - Folders: `/`-separated paths with a current folder for each cog are in the folder object, see [Folders](FOLDERS.md); the on-flash format is the same
 
 ## Initial build - Constants
@@ -84,7 +86,7 @@ Most users will not need to adjust these values. The valid values, and what a ba
 
 **Activate a block** - a block is written to the flash with its life-cycle bits still erased (%111, inactive), and its CRC is computed as if the life-cycle held the value it will have once active. Activating the block is then one more write of its first byte, which clears one life-cycle bit. A block is therefore either not on the flash at all (inactive: free), or whole and active. A power loss between the two writes leaves an inactive block that mount() treats as free.
 
-**Commit chain** - a set of file writes that upon close() or flush() will become a new file, replace an existing file, or will replace the tail of an existing file. The blocks of the chain are written as the file grows; the first block of the chain (the head of a new or replaced file, or the fork block of an appended file) is activated last, and that one write is the commit.
+**Commit chain** - a set of file writes that upon close(), flush() or sync() will become a new file, replace an existing file, or will replace the tail of an existing file. The blocks of the chain are written as the file grows; the first block of the chain (the head of a new or replaced file, or the fork block of an appended file) is activated last, and that one write is the commit.
 
 **Inactive copy** - the head block of a file opened with "w+" is held in the handle's buffer and has no copy on the flash until the first time it is rewritten. A copy that has been written stays inactive until close() or flush() commits the file. The block table records "no copy on the flash" for such a head with an address outside the filesystem (the value BLOCKS), so a rewrite of it cancels nothing.
 
@@ -213,7 +215,7 @@ When there is no free block for a rewrite, nothing is changed: the old block sta
 
 #### BEHAVIOR: Writing, Overwriting, Appending
 
-When a file is opened for sequential writing all the writes are accumulated into what we call a "commit chain". As a commit chain block fills it is written to the filesystem, but only while a second free block is left for the block that follows it; with none left the write stops with E_DRIVE_FULL and the full block stays in the handle's buffer. Upon close() or flush() the last block is written to the filesystem. Lastly, the commit chain head block is activated: that one write is the commit. If there was a prior file (we are overwriting or appending) then the commit head block will supersede the prior file's block and the prior block(s) will be deleted. If the power fails just before the head is activated, the blocks of the chain are never reached from any file, and mount() cancels them as unreached (a replaced or appended file is still there whole). If the power fails after the head is activated but before the older block is cancelled, the block will be discovered (block of same ID but with newer lifecycle) at mount and the older block will be canceled during the mount.
+When a file is opened for sequential writing all the writes are accumulated into what we call a "commit chain". As a commit chain block fills it is written to the filesystem, but only while a second free block is left for the block that follows it; with none left the write stops with E_DRIVE_FULL and the full block stays in the handle's buffer. Upon close() or flush() the last block is written to the filesystem. sync() does what flush() does, for every file open for writing. Lastly, the commit chain head block is activated: that one write is the commit. If there was a prior file (we are overwriting or appending) then the commit head block will supersede the prior file's block and the prior block(s) will be deleted. If the power fails just before the head is activated, the blocks of the chain are never reached from any file, and mount() cancels them as unreached (a replaced or appended file is still there whole). If the power fails after the head is activated but before the older block is cancelled, the block will be discovered (block of same ID but with newer lifecycle) at mount and the older block will be canceled during the mount.
 
 A close() or flush() that finds no free block for the last block writes nothing and activates nothing: the file stays as it was at its last commit (a new file is not created), and the call returns E_DRIVE_FULL. A flush() keeps the handle and the unwritten bytes, so a later flush() or close() can commit them once a block is free; a close() frees the handle and the bytes are lost. That close() also cancels the blocks the file wrote since its open or its last commit: the inactive copy of the chain's first block and the body blocks after it. It frees their IDs and the ID of the block in the buffer, so the flash is as it was at the open or the last commit, and the next mount() finds nothing to remove. This can happen to a file opened with "w" over an existing file, or with "a" on one. Its write leaves one free block for its last block, and another file's close() or a create_file() can take that block while the file is open. A new file cannot get there: its buffered block holds a block ID of its own, and every other call that takes a block takes an ID with it, so a block is always left for it.
 
@@ -443,6 +445,23 @@ Our wear leveling is accomplished by two mechanisms:
 2. The 2nd mechanism then ensures the leveling. Once the new location is randomly determined then if the block is already in use (B_HEAD or B_BODY) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves.
 
 A block that is picked and is free is taken at once when no spare block is asked for. A block written when a next block must follow it asks for one spare free block, so the block after it can be written. The spare is not held for the handle: another call can take it first, and the close() of a file whose last block then finds none is described under sequential writing. When too few blocks are free the result is E_DRIVE_FULL and no table and no block is changed.
+
+## Names and folders [N]
+
+The flash holds files only, in one flat set of names. A `/` in a name makes a folder of the characters before it, and a folder exists while a file lies under it. The driver keeps one rule for every caller, whether a program calls the driver itself or the folder object: a name is a file or a folder, never both.
+
+**The two collisions.** A name that a call is about to create is refused when it collides with a file:
+
+| Error | The collision | Example |
+| --- | --- | --- |
+| E_NOT_A_DIR (-22) | A folder of the new name is a file: the part of the name before one of its `/` is the name of a file | the file `a` exists, and the new name is `a/b` |
+| E_NOT_A_FILE (-23) | The new name is a folder: a file's name is the new name, a `/` and a character other than `/` | the file `a/b` exists, and the new name is `a` |
+
+**The calls that check.** Only a call that creates a name is checked: open() in mode "w", "a" or "w+" of a name no file has, open_circular() in mode "a" of a name no file has, create_file(), and rename() for its new name. In a rename the old file's own name counts, so renaming `a` to `a/b` is E_NOT_A_DIR. Opening a file that exists, reading, and delete() create no name and are not checked. The files already on the flash are never checked or changed, so a flash written by an earlier version stays readable whatever its names.
+
+**The files that count.** The rule is tested against every head block on the flash and against the name of every open handle. A new file's name reaches the flash only when its first commit activates its head block, so until then its handle is the only record of the name. Testing the handles stops two writers, on one cog or on two, from creating `a` and `a/b` at the same time. The call holds the lock from the check to the create (see [Locking](#locking-how-cogs-share-the-filesystem-k)), so no other cog's call runs between them.
+
+**One pass over the flash.** A call that creates a name already looks the name up, to learn whether a file of it exists. The lookup reads the first two longs of each head block: the control long and the filename CRC word. Only a head block whose CRC word matches the name (the CRC19 above, or the CRC32 an earlier version wrote) is read for its whole filename. When the call can create the name, the same read of each head block goes on into its filename, as far as the name's length, a `/` and one more character. Those bytes decide both collisions, so the rule adds no second scan of the flash. The names of the open handles are then compared in hub RAM. The time this adds to opening a new name, with 1, 50 and 100 files on the flash, is tabled in [Opening a new name](DOCs/SPI-PERFORMANCE-ANALYSIS.md#opening-a-new-name).
 
 ## Locking: how cogs share the filesystem [K]
 
