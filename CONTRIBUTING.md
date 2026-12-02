@@ -21,9 +21,9 @@ Additional pages:
 - [Test Coverage](RegresssionTests/COVERAGE.md) - which program checks which method and behavior
 - [CHANGELOG](CHANGELOG.md) - the release history
 
-Contributing
-============
-If you want to contribute to our project and make it better, your help is very welcome. Contributing is also a great way to learn more about social coding on GitHub, new technologies and their ecosystems and how to make constructive, helpful bug reports, feature requests and the noblest of all contributions: a good, clean pull request.
+## Contributing
+
+If you want to contribute to our project and make it better, your help is very welcome. Useful contributions include bug reports, feature requests and pull requests. This page covers the pull request and the regression tests, for the Parallax Propeller 2 [P2 or P2X8C4M64P] driver.
 
 ### How to make a clean pull request
 
@@ -35,8 +35,8 @@ If you want to contribute to our project and make it better, your help is very w
 - Implement/fix your feature, comment your code.
 - Follow the code style of the project, including indentation.
 - Build the driver, the folder object, the demos and the example with **pnut-ts**: `pnut-ts flash_fs.spin2 && pnut-ts flash_fs_folders.spin2 && pnut-ts -d flash_fs_demo.spin2 && pnut-ts flash_fs_folders_demo.spin2 && pnut-ts -d -I . examples/flash_fs_folders_example.spin2`. Each should compile with no warnings. The folder demo is compiled without `-d`: it uses the programming port for its terminal.
-- If you changed a doc comment of the driver or the folder object, regenerate its interface document, `flash_fs.txt` or `flash_fs_folders.txt`, with the Spin2 extension for VS Code: open the `.spin2` file and have the extension generate its documentation, which it writes beside the source. `tools/check_docs.sh` reports a document that no longer matches its source.
-- Run the regression tests (see [Running the regression tests](#running-the-regression-tests)): `tools/run_tests.sh` compiles every program in **RegresssionTests/**, and on a Mac with a P2 Edge attached it also downloads and runs each one, capturing its log. `tools/run_tests.sh --help` shows the options.
+- If you changed a doc comment of the driver or the folder object, regenerate its interface document, **flash_fs.txt** or **flash_fs_folders.txt**, with the Spin2 extension for VS Code: open the `.spin2` file and have the extension generate its documentation, which it writes beside the source. **tools/check_docs.sh** reports a document that no longer matches its source.
+- Run the regression tests (see [Running the regression tests](#running-the-regression-tests)): `tools/run_tests.sh` compiles every program in **RegresssionTests/**, and on a Mac with a Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) attached it also downloads and runs each one, capturing its log. `tools/run_tests.sh --help` shows the options.
 - Write or adapt tests as needed.
 - Add or change the documentation as needed.
 - Squash your commits into a single commit with git's [interactive rebase](https://help.github.com/articles/interactive-rebase). Create a new branch if necessary.
@@ -49,7 +49,7 @@ And last but not least: Always write your commit messages in the present tense. 
 
 ### Running the regression tests
 
-The programs call the driver's `TEST_` methods, which sit below the `REMOVE BEFORE FLIGHT` line at the end of `flash_fs.spin2`. The shipped driver has that block commented out, and the runner never edits it: **tools/run_tests.sh** writes a hook-enabled copy of the driver to `RegresssionTests/build/flash_fs.spin2` (the one line containing `REMOVE BEFORE FLIGHT` gets its leading `{` changed to `'{`), compiles each program against that copy with **pnut-ts**, and on the macOS host downloads and runs each one with **pnut-term-ts**, then judges its log. The repository's own `flash_fs.spin2` is only ever read.
+The programs call the driver's `TEST_` methods, which sit below the `REMOVE BEFORE FLIGHT` line at the end of **flash_fs.spin2**. The shipped driver has that block commented out, and the runner never edits it: **tools/run_tests.sh** writes a hook-enabled copy of the driver to **RegresssionTests/build/flash_fs.spin2** (the one line containing `REMOVE BEFORE FLIGHT` gets its leading `{` changed to `'{`), compiles each program against that copy with **pnut-ts**, and on the macOS host downloads and runs each one with **pnut-term-ts**, then judges its log. The repository's own **flash_fs.spin2** is only ever read.
 
 ```bash
 # compile every program, do not run anything (the default off the macOS host)
@@ -84,7 +84,7 @@ Running a program needs a P2 Edge on a serial port of the computer. `--compile-o
 
 #### Determine debug output routing (RT_*.spin2 files)
 
-At the head of each of the RT .spin2 test files you want to run look for the debug output lines:
+At the head of each of the **RT_*.spin2** test files you want to run look for the debug output lines:
 
 ```spin2
 {
@@ -96,7 +96,7 @@ At the head of each of the RT .spin2 test files you want to run look for the deb
 '}
 ```
 
-These lines when uncommented route the debug serial to PINs 56/57 which I connect to the Raspberry Pi for logging as there is a lot of output from the test runs.
+These lines when uncommented route the debug serial to pins 56 and 57 which I connect to the Raspberry Pi for logging as there is a lot of output from the test runs.
 
 In their present form (commented out) the debug output just goes to the debug window where you are running the compiler.
 
@@ -110,6 +110,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 

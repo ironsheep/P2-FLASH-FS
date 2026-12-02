@@ -7,6 +7,8 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 This page covers **flash_fs_folders.spin2**, the object that adds `/`-separated folders, a current folder for each cog and directory listings to the Flash FS: how to declare it beside the driver, how paths and folders behave, every method with what it returns, the error names, the rule that a name is a file or a folder, and what changes for a program written for flash_fs alone or for the dual SD/flash driver.
 
+The Flash FS runs on the Parallax Propeller 2 [P2 or P2X8C4M64P] on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). Both modules carry the W25Q128JV flash chip on P58-P61.
+
 ## Table of Contents
 
 On this Page:
@@ -263,7 +265,7 @@ Two calls list a folder:
 
 ## A name is a file or a folder
 
-The rule belongs to the driver, so it holds for every caller: your program calling `flash_fs` directly, the folder object, and any cog. A `/` in a name makes a folder of the characters before it, and a call that creates a name is refused when it would make the name both:
+The rule belongs to the driver, so it holds for every caller: your program calling **flash_fs** directly, the folder object, and any cog. A `/` in a name makes a folder of the characters before it, and a call that creates a name is refused when it would make the name both:
 
 | Code | When |
 | --- | --- |
@@ -653,6 +655,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 

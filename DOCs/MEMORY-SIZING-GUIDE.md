@@ -5,7 +5,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](../LICENSE)
 
-On this page you'll learn how to work out how much hub RAM the `flash_fs` driver consumes - the method table, the DAT buffers, the bytecodes and the total runtime footprint - using the pnut-ts compiler's `-m` (map) and `-l` (listing) output files.
+On this page you'll learn how to work out how much hub RAM the **flash_fs** driver consumes - the method table, the DAT buffers, the bytecodes and the total runtime footprint - using the pnut-ts compiler's `-m` (map) and `-l` (listing) output files.
 
 - **Compiler**: pnut-ts v1.55.12 (every figure below was measured with it)
 - **Driver**: flash\_fs v2.2.0
@@ -37,7 +37,7 @@ Additional pages:
 
 ## 1. Background: flash\_fs and Hub RAM
 
-The Parallax Propeller 2 [P2 or P2X8C4M64P] has **512 KB of hub RAM**. Every Spin2 program must fit within this space along with its runtime data. The `flash_fs` driver is a single monolithic object that manages the onboard 16 MB SPI flash chip as a block-based filesystem. Because all driver state - translation tables, per-handle buffers and a temporary block buffer - lives in DAT (static data), the driver has a significant and predictable memory footprint.
+The Parallax Propeller 2 [P2 or P2X8C4M64P] has **512 KB of hub RAM**. Every Spin2 program must fit within this space along with its runtime data. The **flash_fs** driver is a single monolithic object that manages the 16 MB W25Q128JV SPI flash chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) as a block-based filesystem. Both modules carry the flash chip on P58-P61. Because all driver state - translation tables, per-handle buffers and a temporary block buffer - lives in DAT (static data), the driver has a significant and predictable memory footprint.
 
 A compiled Spin2 program consists of three memory regions loaded into hub RAM:
 
@@ -51,7 +51,7 @@ The **binary file** (.bin) includes the code/data region plus a ~6 KB P2 loader 
 
 ### Why flash\_fs is DAT-Heavy
 
-Unlike many Spin2 objects that store per-instance state in VAR, `flash_fs` stores nearly all state in DAT. This is a deliberate design choice: DAT variables are shared across all cogs and accessible via absolute addresses, which is required for the driver's LOCK-based multi-cog synchronization. The consequence is that the driver's VAR footprint is minimal (8 bytes) while its DAT footprint dominates (about 20 KB at default settings).
+Unlike many Spin2 objects that store per-instance state in VAR, **flash_fs** stores nearly all state in DAT. This is a deliberate design choice: DAT variables are shared across all cogs and accessible via absolute addresses, which is required for the driver's LOCK-based multi-cog synchronization. The consequence is that the driver's VAR footprint is minimal (8 bytes) while its DAT footprint dominates (about 20 KB at default settings).
 
 ---
 
@@ -66,7 +66,7 @@ The pnut-ts compiler has two diagnostic output flags:
 
 ### Compiling the Driver Standalone
 
-The `flash_fs` object has a `PUB null()` placeholder method as entry point 0, which allows standalone compilation:
+The **flash_fs** object has a `PUB null()` placeholder method as entry point 0, which allows standalone compilation:
 
 ```bash
 # Driver alone -- generates map + listing + binary
@@ -74,9 +74,9 @@ pnut-ts -m -l flash_fs.spin2
 ```
 
 This produces:
-- `flash_fs.map` - memory map (primary sizing tool)
-- `flash_fs.lst` - symbol listing
-- `flash_fs.bin` - binary (39,876 bytes including the ~6 KB P2 loader stub)
+- **flash_fs.map** - memory map (primary sizing tool)
+- **flash_fs.lst** - symbol listing
+- **flash_fs.bin** - binary (39,876 bytes including the ~6 KB P2 loader stub)
 
 ### Compiling a Program That Uses flash\_fs
 
@@ -92,7 +92,7 @@ pnut-ts -m -I .. RegresssionTests/RT_read_write_tests.spin2
 
 ## 3. Driver Standalone: Reading the Map File
 
-Compiling `flash_fs.spin2` standalone with `-m` produces a map file showing the driver's intrinsic footprint.
+Compiling **flash_fs.spin2** standalone with `-m` produces a map file showing the driver's intrinsic footprint.
 
 ### Summary
 
@@ -179,7 +179,7 @@ The 33,595-byte image breaks down into three regions:
 
 | Region | Size | % of Image |
 |---|---|---|
-| Method table (108 entries x 4 B) | 432 B | 1.3% |
+| Method table (108 entries x 4 B: one per method, 107, and one more) | 432 B | 1.3% |
 | DAT section (static data) | 20,184 B | 60.1% |
 | Bytecodes (compiled methods) | 12,979 B | 38.6% |
 | **Total** | **33,595 B** | **100%** |
@@ -290,7 +290,7 @@ The `MAX_FILES_OPEN` constant (default: 2) controls how many files can be open s
 | 4 | 16,896 B | 160 B | +8,528 B | 42,123 B |
 | 6 | 25,344 B | 240 B | +17,056 B | 50,651 B |
 
-Each row is a compiled map of `flash_fs.spin2` (pnut-ts v1.55.12, `-m`) in a top-level object that declares the driver with `MAX_FILES_OPEN` set to that value on its OBJ line, the same way as the driver figure in [Section 3](#3-driver-standalone-reading-the-map-file).
+Each row is a compiled map of **flash_fs.spin2** (pnut-ts v1.55.12, `-m`) in a top-level object that declares the driver with `MAX_FILES_OPEN` set to that value on its OBJ line, the same way as the driver figure in [Section 3](#3-driver-standalone-reading-the-map-file).
 
 **NOTE:** *The one-handle image is 60 bytes smaller than the 4,264-byte step predicts, so the DAT delta at 1 handle is the measured 4,324.*
 
@@ -300,7 +300,7 @@ The block translation tables and temporary buffer are not affected by `MAX_FILES
 
 ## 6. Analyzing a Program That Uses flash\_fs
 
-When `flash_fs` is included as a child object in a program, the map file shows each object's contribution. Here is the `flash_fs_demo` program:
+When **flash_fs** is included as a child object in a program, the map file shows each object's contribution. Here is the **flash_fs_demo** program:
 
 ### Object Tree
 
@@ -359,11 +359,11 @@ The map file gives you the first two directly from the SUMMARY block. Stacks mus
 
 Every cog running Spin2 code needs a stack. The top-level cog uses the remainder of hub RAM above the program as its stack. Additional cogs launched with `cogspin()` use explicitly allocated stack buffers (typically declared in DAT or VAR).
 
-The `flash_fs` driver itself does not launch any additional cogs - it runs entirely within the calling cog's context using LOCK-based synchronization. So there are no hidden stack allocations within the driver.
+The **flash_fs** driver itself does not launch any additional cogs - it runs entirely within the calling cog's context using LOCK-based synchronization. So there are no hidden stack allocations within the driver.
 
 ### Complete Accounting Example
 
-For the `flash_fs_demo` program:
+For the **flash_fs_demo** program:
 
 ```text
 Code/Data:           34,088 bytes   (from map: Code/DAT bytes)
@@ -375,17 +375,17 @@ P2 Hub RAM:         524,288 bytes   (512 KB)
 Available:          490,188 bytes   (for main cog stack + other uses)
 ```
 
-The driver leaves ample room for application code and data. Even with `MAX_FILES_OPEN` set to 6 (50,651 bytes for the driver alone), the total program would consume under 10% of hub RAM.
+The demo program takes 34,100 of the 524,288 bytes (6.5%). Even with `MAX_FILES_OPEN` set to 6 (50,651 bytes for the driver alone), the total program would consume under 10% of hub RAM.
 
 ---
 
 ## 8. Sizing Audit Methodology
 
-This section describes a repeatable process for auditing the memory footprint of `flash_fs` in your project.
+This section describes a repeatable process for auditing the memory footprint of **flash_fs** in your project.
 
 ### Step 1: Measure the Driver in Isolation
 
-Compile `flash_fs.spin2` as top-level to measure its intrinsic footprint:
+Compile **flash_fs.spin2** as top-level to measure its intrinsic footprint:
 
 ```bash
 pnut-ts -m flash_fs.spin2
@@ -400,7 +400,7 @@ Record from the SUMMARY:
 
 Open the map file and identify the three regions:
 
-- **Method table**: from `$00000` to the first DAT variable's offset (`$001B0`) = 432 bytes
+- **Method table**: from `$00000` to the first DAT variable's offset (`$001B0`) = 432 bytes, which is 108 long entries: one for each of the 107 methods the map lists and one more
 - **DAT section**: from the first DAT variable (`ERRORCODE`) to the first method (`NULL`, `$05088`) = 20,184 bytes
 - **Bytecodes**: image size (33,595 bytes) minus method table minus DAT = 12,979 bytes
 
@@ -538,6 +538,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 

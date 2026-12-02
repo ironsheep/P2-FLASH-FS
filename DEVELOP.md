@@ -5,13 +5,13 @@ Add a filesystem for the FLASH chip on the P2 Edge Module to your own project!
 
 [![License][license-shield]](LICENSE)
 
-Follow these steps to add the Flash FS to your project:
+Follow these steps to add the Flash FS to your Parallax Propeller 2 [P2 or P2X8C4M64P] project:
 
 ## Table of Contents
 
 On this Page:
 
-- [Step 1: Download the latest flash_fs.spin2 file](#step-1-download-the-latest-flash_fsspin2-file) - one file is all you need, or two for folders with the folder object, see [Folders](FOLDERS.md)
+- [Step 1: Download the latest flash_fs.spin2 file](#step-1-download-the-latest-flash_fsspin2-file) - one file, or two with the folder object
 - [Step 2: Include the Flash FS object in your top file](#step-2-include-the-flash-fs-object-in-your-top-file) - the OBJ line
 - [Step 3: Configuring the driver](#step-3-configuring-the-driver) - MAX_FILES_OPEN, HANDLE_BASE, the limits, and what a handle costs
 - [Step 4: Format() or Mount() the flash filesystem](#step-4-format-or-mount-the-flash-filesystem) - get the filesystem ready
@@ -28,18 +28,18 @@ Additional pages:
 
 ## Step 1: Download the latest flash_fs.spin2 file
 
-Every time you wish to start a project using the flash filesystem you will want to download the latest version from the repository [ironsheep/P2-FLASH-FS](https://github.com/ironsheep/P2-FLASH-FS). In the list of files on the top page you will see the file `flash_fs.spin2`. You can download this single file to get the latest, or you can navigate to the [releases](https://github.com/ironsheep/P2-FLASH-FS/releases) page. Each release offers two zips, and each holds the driver with its interface document, `flash_fs.txt`:
+Every time you wish to start a project using the flash filesystem you will want to download the latest version from the repository [ironsheep/P2-FLASH-FS](https://github.com/ironsheep/P2-FLASH-FS). In the list of files on the top page you will see the file **flash_fs.spin2**. You can download this single file to get the latest, or you can navigate to the [releases](https://github.com/ironsheep/P2-FLASH-FS/releases) page. Each release offers two zips, and each holds the driver with its interface document, **flash_fs.txt**:
 
 | Release zip | Download it for |
 | --- | --- |
 | `cgsm_flash_file_demo.zip` | The driver alone, with Jon McPhalen's interactive demo |
 | `flash_fs_folders.zip` | Folders: the driver and the folder object, **flash_fs_folders.spin2**, with its interface document and the interactive folder demo |
 
-The folder object needs `flash_fs.spin2` beside it, and [Adding the object](FOLDERS.md#adding-the-object) takes you from there.
+The folder object needs **flash_fs.spin2** beside it, and [Adding the object](FOLDERS.md#adding-the-object) takes you from there.
 
 ## Step 2: Include the Flash FS object in your top file
 
-Place the downloaded `flash_fs.spin2` in your project and in your top-level object include the flash object. For folders (`/`-separated paths and a current folder for each cog), also place **flash_fs_folders.spin2** in your project and include it beside the flash object, as [Adding the object](FOLDERS.md#adding-the-object) shows. You simply include the file with something like:
+Place the downloaded **flash_fs.spin2** in your project and in your top-level object include the flash object. For folders (`/`-separated paths and a current folder for each cog), also place **flash_fs_folders.spin2** in your project and include it beside the flash object, as [Adding the object](FOLDERS.md#adding-the-object) shows. You simply include the file with something like:
 
 ```spin2
 OBJ { Objects Used by this Object }
@@ -101,7 +101,7 @@ PRI main() | status
 
 `mount()` returns E_BAD_BLOCKS_REMOVED when it cancelled blocks that were damaged or that no file reached; the filesystem is mounted and usable either way. Other codes (E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT) mean it is not mounted.
 
-If you know that the flash chip in your P2 Edge Module has never been formatted then you can call format instead of mount. (The format will then do the mount for you.)
+If you know that the flash chip in your Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) has never been formatted then you can call format instead of mount. (The format will then do the mount for you.)
 
 ```spin2
 PRI main()
@@ -184,7 +184,7 @@ Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps y
 
 Now that your filesystem is mounted you are free to do normal file operations. The filesystem API is very similar to the ANSI-C file handling API so this all should feel pretty natural to you. Where it differs, [Differences from ANSI C](USING.md#differences-from-ansi-c) says how and why. The driver does not check some things, such as another user of the flash pins, and the README lists them under [Known limits](README.md#known-limits).
 
-Review the [Flash FS Object I/F Documentation](flash_fs.txt) then start reading and writing files! With the folder object, its [Object I/F Documentation](flash_fs_folders.txt), the [folder demo](flash_fs_folders_demo.spin2) and the [folder example](examples/flash_fs_folders_example.spin2) are the next steps.
+Review the [Flash FS Object I/F Documentation](flash_fs.txt) then start reading and writing files. With the folder object, its [Object I/F Documentation](flash_fs_folders.txt), the [folder demo](flash_fs_folders_demo.spin2) and the [folder example](examples/flash_fs_folders_example.spin2) are the next steps.
 
 That's all there is to it! Please Enjoy!
 
@@ -196,6 +196,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 

@@ -5,14 +5,16 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](../LICENSE)
 
-The point of the regression tests is to exercise each method, checking both normal and error/exception cases. Each expectation is what the documented contract says, not what the driver happens to do. This page says which test program checks which method and behavior.
+The point of the regression tests is to exercise each of the driver's methods, checking both normal and error/exception cases. Each expectation is what the documented contract says, not what the driver happens to do. This page says which test program checks which of the driver's methods and behaviors. The folder object is covered by the five **RT_folders_** programs listed in [Regression Tests](README.md).
+
+The tests run on the Parallax Propeller 2 [P2 or P2X8C4M64P], on a Parallax P2 Edge Module (#P2-EC).
 
 ## Table of Contents
 
 On this Page:
 
 - [Test Coverage](#test-coverage) - which programs exercise which method and mode
-- [Behaviours the programs check](#behaviours-the-programs-check) - the rules, and the program that holds each
+- [Behaviors the programs check](#behaviors-the-programs-check) - the rules, and the program that holds each
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
 
 Additional pages:
@@ -23,39 +25,40 @@ Additional pages:
 
 ## Test Coverage
 
-This table says which test programs call each public method, and for the open modes, which programs open a file in the mode. A program is listed only where its source calls the method or opens the mode. `RT_utilities.spin2` holds the helpers the programs share, among them the typed write and read helpers (`wr_word()`, `wr_long()`, `wr_str()`, `rd_word()`, `rd_long()`) that `RT_read_write_tests` and `RT_write_append_tests` run.
+This table says which test programs call each public method, and for the open modes, which programs open a file in the mode. A program is listed only where its source calls the method or opens the mode. **RT_utilities.spin2** holds the helpers the programs share, among them the typed write and read helpers (`wr_word()`, `wr_long()`, `wr_str()`, `rd_word()`, `rd_long()`) that **RT_read_write_tests** and **RT_write_append_tests** run.
 
-| Public Method | Mode or case | Programs | Notes
+| Public Method | Mode or case | Programs | Notes |
 | --- | --- | --- | --- |
-| PUB version() : result | | `RT_error_paths_tests`, `RT_full_flash_tests` | the harness also prints it in every banner
+| PUB version() : result | | `RT_error_paths_tests`, `RT_full_flash_tests` | the harness also prints it in every banner |
 | PUB serial\_number() : sn\_hi, sn\_lo | mounted, and not mounted | `RT_read_write_tests`, `RT_write_append_tests`, `RT_mount_handle_basics_tests`, `RT_error_paths_tests` |
 | PUB mount() : status | clean flash | every program | |
-| PUB mount() : status | a bad block, a duplicate ID, a head never activated, out-of-range fields | `RT_power_loss_tests` | status and survivors checked after the repair
+| PUB mount() : status | a bad block, a duplicate ID, a head never activated, out-of-range fields | `RT_power_loss_tests` | status and survivors checked after the repair |
 | PUB mount() : status | no free hub lock, from two cogs, after an unmount from another cog | `RT_mount_state_tests` | |
 | PUB mount() : status | `MAX_FILES_OPEN` below 1, `HANDLE_BASE` of 2 | `RT_single_handle_smoke_tests`, `RT_error_paths_tests` | |
-| PUB can\_mount() : bool | clean flash, bad block, mounted | `RT_mount_state_tests`, `RT_power_loss_tests`, `RT_error_paths_tests` | also called by `RT_full_flash_tests`, `RT_single_handle_smoke_tests`, `RT_performance_baseline`, `RT_read_circular_compat_tests`, `RT_read_write_circular_tests`
-| PUB mounted() : bool, PUB null() | | `RT_mount_state_tests`, `RT_error_paths_tests` | neither changes `error()`
-| PUB unmount() : status | no writer, and a writer of each kind open | `RT_read_write_tests`, `RT_mount_handle_basics_tests`, `RT_mount_state_tests`, `RT_error_paths_tests`, `RT_rmw_extended_tests`, `RT_full_flash_tests`, `RT_power_loss_tests` | `RT_mount_state_tests` holds the writer cases
-| PUB format() : status | | every program that starts from a clean flash | `RT_mount_state_tests` formats while another cog loops on `open()`
-| PUB error() : result | | every program | `RT_error_paths_tests` holds the per-call contract
+| PUB can\_mount() : bool | clean flash, bad block, mounted | `RT_mount_state_tests`, `RT_power_loss_tests`, `RT_error_paths_tests` | also called by `RT_full_flash_tests`, `RT_single_handle_smoke_tests`, `RT_performance_baseline`, `RT_read_circular_compat_tests`, `RT_read_write_circular_tests` |
+| PUB mounted() : bool, PUB null() | | `RT_mount_state_tests`, `RT_error_paths_tests` | neither changes `error()` |
+| PUB unmount() : status | no writer, and a writer of each kind open | `RT_read_write_tests`, `RT_mount_handle_basics_tests`, `RT_mount_state_tests`, `RT_error_paths_tests`, `RT_rmw_extended_tests`, `RT_full_flash_tests`, `RT_power_loss_tests` | `RT_mount_state_tests` holds the writer cases |
+| PUB format() : status | | every program that starts from a clean flash | `RT_mount_state_tests` formats while another cog loops on `open()` |
+| PUB error() : result | | every program | `RT_error_paths_tests` holds the per-call contract |
 | PUB open(p\_filename,"r") : handle | new file (refused), existing file | `RT_read_write_tests`, `RT_read_seek_tests`, `RT_rmw_extended_tests`, `RT_error_paths_tests` and every program that reads a file back |
-| PUB open(p\_filename,"w") : handle | new file, existing file, closed with and without a write | `RT_rmw_extended_tests`, `RT_read_write_tests`, `RT_boundary_size_tests`, `RT_filename_tests` | the delete-on-empty-close rule is in `RT_rmw_extended_tests`
+| PUB open(p\_filename,"w") : handle | new file, existing file, closed with and without a write | `RT_rmw_extended_tests`, `RT_read_write_tests`, `RT_boundary_size_tests`, `RT_filename_tests` | the delete-on-empty-close rule is in `RT_rmw_extended_tests` |
 | PUB open(p\_filename,"a") : handle | new file, existing file, closed with and without a write | `RT_write_append_tests`, `RT_rmw_extended_tests` |
 | PUB open(p\_filename,"r+") : handle | new file (refused), existing file, read, write inside and at the end, grow | `RT_read_modify_write_tests`, `RT_rmw_extended_tests`, `RT_seek_edge_tests`, `RT_boundary_size_tests`, `RT_full_flash_tests`, `RT_mount_state_tests`, `RT_error_paths_tests`, `RT_power_loss_tests` |
 | PUB open(p\_filename,"w+") : handle | new file, existing file, closed with and without a write, flush | `RT_rmw_extended_tests`, `RT_seek_edge_tests`, `RT_full_flash_tests`, `RT_mount_state_tests`, `RT_error_paths_tests`, `RT_power_loss_tests` |
 | PUB open(p\_filename, other mode) : handle | `"a+"` and other letters (E\_FILE\_MODE) | `RT_error_paths_tests`, `RT_rmw_extended_tests` |
 | PUB open\_circular(p\_filename,"r") : handle | new-format and old-format (v1.4) files | `RT_read_write_circular_tests`, `RT_read_circular_compat_tests`, `RT_seek_edge_tests`, `RT_error_paths_tests` |
-| PUB open\_circular(p\_filename,"a") : handle | create, append, trim at close | `RT_read_write_circular_tests`, `RT_seek_edge_tests`, `RT_full_flash_tests`, `RT_mount_state_tests`, `RT_error_paths_tests` | a trim that finds no free block, then a later close, is in `RT_full_flash_tests`
-| PUB flush(handle) : status | "a", "w", "w+", "r+", circular | `RT_write_append_tests`, `RT_rmw_extended_tests`, `RT_full_flash_tests`, `RT_power_loss_tests`, `RT_error_paths_tests`, `RT_mount_handle_basics_tests` | a flush that finds no free block, then a later close that commits, is in `RT_full_flash_tests`
-| PUB close(handle) : status | every mode, a handle closed twice, a handle never opened | every program that opens a file | the double close is in `RT_error_paths_tests`
-| PUB rename(p\_old\_filename, p\_new\_filename) : status | mounted, not mounted, new name taken, old name missing, open file, full flash | `RT_rename_delete_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_filename_tests`, `RT_mount_handle_basics_tests` | the order of the checks is in `RT_rename_delete_tests`
+| PUB open\_circular(p\_filename,"a") : handle | create, append, trim at close | `RT_read_write_circular_tests`, `RT_seek_edge_tests`, `RT_full_flash_tests`, `RT_mount_state_tests`, `RT_error_paths_tests` | a trim that finds no free block, then a later close, is in `RT_full_flash_tests` |
+| PUB flush(handle) : status | "a", "w", "w+", "r+", circular | `RT_write_append_tests`, `RT_rmw_extended_tests`, `RT_full_flash_tests`, `RT_power_loss_tests`, `RT_error_paths_tests`, `RT_mount_handle_basics_tests` | a flush that finds no free block, then a later close that commits, is in `RT_full_flash_tests` |
+| PUB sync() : status | not mounted; no file open for writing; a read handle open; "w" and "a" files open, both committed and left open; a full flash (the first failure, then success once a block is free) | `RT_error_paths_tests`, `RT_full_flash_tests` | the full-flash case is in `RT_full_flash_tests` |
+| PUB close(handle) : status | every mode, a handle closed twice, a handle never opened | every program that opens a file | the double close is in `RT_error_paths_tests` |
+| PUB rename(p\_old\_filename, p\_new\_filename) : status | mounted, not mounted, new name taken, old name missing, open file, full flash | `RT_rename_delete_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_filename_tests`, `RT_mount_handle_basics_tests` | the order of the checks is in `RT_rename_delete_tests` |
 | PUB delete(p\_filename) : status | mounted, not mounted, file open, file missing | `RT_rename_delete_tests`, `RT_error_paths_tests`, `RT_filename_tests`, `RT_mount_handle_basics_tests` |
 | PUB create\_file(p\_filename, fill\_value, byte\_count) : status | lengths at the block edges, length 0 or less, full flash, name in use | `RT_boundary_size_tests`, `RT_read_write_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_power_loss_tests`, `RT_filename_tests`, `RT_mount_handle_basics_tests` |
 | PUB exists(p\_filename) : result | present, absent, bad name | `RT_rename_delete_tests`, `RT_filename_tests`, `RT_rmw_extended_tests`, `RT_write_append_tests`, `RT_error_paths_tests`, `RT_power_loss_tests`, `RT_mount_handle_basics_tests` |
 | PUB file\_size(p\_filename) : size\_in\_bytes | plain and trimmed circular files | `RT_read_write_tests`, `RT_boundary_size_tests`, `RT_seek_edge_tests`, `RT_read_write_circular_tests`, `RT_rmw_extended_tests`, `RT_write_append_tests`, `RT_rename_delete_tests`, `RT_filename_tests`, `RT_error_paths_tests`, `RT_power_loss_tests` |
 | PUB file\_size\_for\_handle(handle) : size\_in\_bytes | read, old-format circular, handle not open | `RT_read_seek_tests`, `RT_read_circular_compat_tests`, `RT_seek_edge_tests`, `RT_error_paths_tests` |
 | PUB file\_size\_unused(p\_filename) : size\_in\_bytes\_unused | | `RT_read_write_block_tests`, `RT_boundary_size_tests`, `RT_read_modify_write_tests`, `RT_read_write_8cog_tests`, `RT_seek_edge_tests`, `RT_filename_tests`, `RT_error_paths_tests`, `RT_mount_state_tests`, `RT_mount_handle_basics_tests` |
-| PUB seek(handle, position, whence) : result | "r", "r+", "w+", circular; SK\_FILE\_START and SK\_CURRENT\_POSN; POSX; before the first byte; past the end | `RT_read_seek_tests`, `RT_seek_edge_tests`, `RT_read_modify_write_tests`, `RT_rmw_extended_tests`, `RT_read_circular_compat_tests` | every handle method on a handle in a mode that does not serve it (E\_FILE\_MODE), a seek among them, is in `RT_error_paths_tests`
+| PUB seek(handle, position, whence) : result | "r", "r+", "w+", circular; SK\_FILE\_START and SK\_CURRENT\_POSN; POSX; before the first byte; past the end | `RT_read_seek_tests`, `RT_seek_edge_tests`, `RT_read_modify_write_tests`, `RT_rmw_extended_tests`, `RT_read_circular_compat_tests` | every handle method on a handle in a mode that does not serve it (E\_FILE\_MODE), a seek among them, is in `RT_error_paths_tests` |
 | PUB write(handle, p\_buffer, count) : result | "w", "a", "r+", "w+"; across block edges; a negative count | `RT_read_write_block_tests`, `RT_boundary_size_tests`, `RT_rmw_extended_tests`, `RT_full_flash_tests`, `RT_error_paths_tests` |
 | PUB wr\_byte(handle, byte\_value) : result | "w", "a"; across block ends | `RT_write_append_tests`, `RT_typed_boundary_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, and the helpers in `RT_utilities` |
 | PUB wr\_word(), wr\_long(), wr\_str() : result | "w", "a", "r+"; across block ends; a short write on a full flash | `RT_read_write_tests`, `RT_write_append_tests` (typed helpers in `RT_utilities`), `RT_typed_boundary_tests`, `RT_read_write_8cog_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_mount_handle_basics_tests` |
@@ -65,11 +68,11 @@ This table says which test programs call each public method, and for the open mo
 | PUB rd\_str(handle, p\_str, buf\_size) : result | buffer edges; truncated and incomplete strings; "r+" | `RT_rd_str_boundary_tests`, `RT_read_write_tests`, `RT_rmw_extended_tests`, `RT_error_paths_tests` |
 | PUB directory(p\_block\_id, p\_filename, p\_file\_size) | end of list; a 127-character name | `RT_filename_tests`, `RT_mount_handle_basics_tests`, `RT_seek_edge_tests`, `RT_mount_state_tests`, `RT_error_paths_tests` |
 | PUB stats() : used\_blocks, free\_blocks, file\_count | | `RT_rename_delete_tests`, `RT_mount_handle_basics_tests`, `RT_boundary_size_tests`, `RT_filename_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_mount_state_tests`, `RT_power_loss_tests` |
-| PUB string\_for\_error(error\_code) : p\_interpretation | every code, an unknown code | `RT_error_paths_tests` | the harness uses it for every failure line
+| PUB string\_for\_error(error\_code) : p\_interpretation | every code, an unknown code | `RT_error_paths_tests` | the harness uses it for every failure line |
 
 The coverage is the call sites in the programs. The test counts in [Regression Tests](README.md) say how many checks each program makes.
 
-## Behaviours the programs check
+## Behaviors the programs check
 
 | Behaviour | Program |
 | --- | --- |
@@ -95,6 +98,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 

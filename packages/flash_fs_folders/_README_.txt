@@ -1,10 +1,12 @@
 flash_fs_folders - the Flash FS driver, the folder object and its demo
 Release v2.2.0
 
-The flash filesystem for the 16 MB flash chip on the P2 Edge Module, with the folder
-object beside it. The folder object adds "/"-separated paths, a current folder for each cog
-and folder listings, with the folder calls of the dual SD/flash driver's flash API. The
-driver mounts the flash and does every call on an open file.
+The flash filesystem for the 16 MB flash chip on the Parallax Propeller 2 [P2 or
+P2X8C4M64P], on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). Both modules
+carry the W25Q128JV flash chip on P58-P61. The folder object sits beside the driver and
+adds "/"-separated paths, a current folder for each cog and folder listings, with the
+folder calls of the dual SD/flash driver's flash API. The driver mounts the flash and does
+every call on an open file.
 
 Files:
   flash_fs_folders_demo.spin2   an interactive terminal demo: the top-level file to run
@@ -36,7 +38,8 @@ tree of folders and files. It has the commands of the flash-only demo, and cd, p
 write and unmount. Its mv renames a file, or moves it to another folder or into a folder.
 The prompt shows the current folder.
 
-A short example program, examples/flash_fs_folders_example.spin2, is in the repository.
+A short example program, examples/flash_fs_folders_example.spin2, is in the repository,
+not in this zip.
 
 "format" erases every file in the filesystem area of the flash.
 

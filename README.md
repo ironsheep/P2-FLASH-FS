@@ -64,9 +64,9 @@ Additional pages:
 
 ## The Project
 
-Provide a ready-to-use object, easily incorporated into your own code, that gives your Parallax Propeller 2 [P2 or P2X8C4M64P] project a filesystem. The Flash FS manages the 16 MB SPI flash chip (a W25Q128JV) on the Parallax P2 Edge Module and gives you an ANSI-C-like file API: `open()`, `read()`, `write()`, `seek()` and `close()`, with a handle for each open file. The first 512 KB of the flash stays reserved for the boot image.
+Provide a ready-to-use object, easily incorporated into your own code, that gives your Parallax Propeller 2 [P2 or P2X8C4M64P] project a filesystem. The Flash FS manages the 16 MB SPI flash chip (a W25Q128JV) on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) and gives you an ANSI-C-like file API: `open()`, `read()`, `write()`, `seek()` and `close()`, with a handle for each open file. Both modules carry the flash on pins P58 to P61. The first 512 KB of the flash stays reserved for the boot image.
 
-An optional second object, the folder object `flash_fs_folders.spin2`, sits beside the driver and adds `/`-separated paths, a current folder for each cog and directory listings. Each object comes with an interactive demo that you drive from a terminal, and the [examples](examples/README.md) show the folder calls in a short program.
+An optional second object, the folder object **flash_fs_folders.spin2**, sits beside the driver and adds `/`-separated paths, a current folder for each cog and directory listings. Each object comes with an interactive demo that you drive from a terminal, and the [examples](examples/README.md) show the folder calls in a short program.
 
 The following files can be found at the top level of this repository:
 
@@ -83,7 +83,7 @@ The following files can be found at the top level of this repository:
 | [`flash_fs_folders_demo.spin2`](./flash_fs_folders_demo.spin2) | An interactive terminal demo of the folder object
 | [`examples/`](./examples/) | Example programs: a short, non-interactive program using the folder object
 
-Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one folder, with a `_README_.txt` that lists them, the `CHANGELOG.md`, the `copyright` and the `LICENSE`:
+Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one folder, with a **_README_.txt** that lists them, the **CHANGELOG.md**, the **copyright** and the **LICENSE**:
 
 | Release zip | What it holds |
 | --- | --- |
@@ -95,8 +95,8 @@ Will it fit your project?
 | Question | Answer |
 | --- | --- |
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
-| How much hub RAM? | 33,604 bytes at the default of 2 open files ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
-| Which board? | The Parallax P2 Edge Module; the driver uses pins P58 to P61 |
+| How much hub RAM? | 33,604 bytes at the default of 2 open files, compiled with pnut-ts v1.55.12 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
+| Which board? | The P2 Edge Module; the driver uses pins P58 to P61 |
 | Which compilers? | pnut-ts v1.55.12: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos and the example compile with no warning. FlexSpin 7.6.1: the driver compiles with no warning or error; the folder object was not compiled with it. Propeller Tool: not tested. |
 
 ## Flash Filesystem Features
@@ -112,7 +112,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - Read-Modify-Write supported, see [Features of Note](USING.md#features-of-note)
 - Circular file writes supported, see [Features of Note](USING.md#features-of-note)
 - Supports multi-cog use, see [Multi-cog use](USING.md#multi-cog-use)
-- Fast bulk transfers: `read()`, `write()`, `rd_str()` and `wr_str()` move runs of bytes, not one byte per call, see [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md)
+- Bulk transfers: `read()`, `write()`, `rd_str()` and `wr_str()` move runs of bytes, not one byte per call, see [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md)
 - Handle numbers count from 0 (the default) or from 1 (`HANDLE_BASE`), see [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver)
 - `error()` is kept per cog and holds the reason for the last failed call
 - `sync()` commits every file open for writing
@@ -121,7 +121,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 
 ## Quick start
 
-Download `cgsm_flash_file_demo.zip` from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases), copy the `flash_fs.spin2` it holds into your project, and include it in your top-level object. You simply include the file with something like:
+Download **cgsm_flash_file_demo.zip** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases), copy the **flash_fs.spin2** it holds into your project, and include it in your top-level object. You simply include the file with something like:
 
 ```spin2
 OBJ { Objects Used by this Object }
@@ -137,9 +137,9 @@ PRI main() | status
     status := flash.mount()                 ' start up the FLASH filesystem
 ```
 
-[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). To see the driver at work first, run Jon McPhalen's interactive demo, `cgsm_flash_file_demo.spin2`, which the zip also holds.
+[Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). To see the driver at work first, run Jon McPhalen's interactive demo, **cgsm_flash_file_demo.spin2**, which the zip also holds.
 
-For folders (`/`-separated paths and a current folder for each cog), download `flash_fs_folders.zip` instead. Copy the `flash_fs.spin2` and `flash_fs_folders.spin2` it holds into your project, and declare both objects from one shared constant, so that the compiler builds one driver:
+For folders (`/`-separated paths and a current folder for each cog), download **flash_fs_folders.zip** instead. Copy the **flash_fs.spin2** and **flash_fs_folders.spin2** it holds into your project, and declare both objects from one shared constant, so that the compiler builds one driver:
 
 ```spin2
 CON { files }
@@ -157,7 +157,7 @@ PRI main() | status
     status := dfs.changeDirectory(@"logs")      ' relative names are now in logs/
 ```
 
-[Adding the object](FOLDERS.md#adding-the-object) and the first program after it take it from there. To see folders at work first, run the interactive folder demo, `flash_fs_folders_demo.spin2`, which the zip also holds. The [examples](examples/README.md) show the folder calls in a short program.
+[Adding the object](FOLDERS.md#adding-the-object) and the first program after it take it from there. To see folders at work first, run the interactive folder demo, **flash_fs_folders_demo.spin2**, which the zip also holds. The [examples](examples/README.md) show the folder calls in a short program.
 
 Please Enjoy!  
 *Stephen*
@@ -169,7 +169,7 @@ The driver does not check or handle these. They are also listed in the driver's 
 - **Two copies of an ID, at most.** A power loss part-way through moving a block leaves two blocks with one ID, and `mount()` resolves the pair by keeping the newer. It assumes no ID is held by more than two blocks.
 - **Moving a block does not check its CRC first.** When the driver moves a block to wear-level the flash, it copies the data and computes a new CRC over the copy. The CRC of the block being moved is not checked, so a bit error in it is copied into a block that then looks good.
 - **Pins 58 to 61 are taken on every call.** Every call that reaches the flash drives the flash chip's pins and does not check whether another user of those pins (an SD card, for example) holds them. The [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md#4-p2-edge-hardware-constraints) lists the pins.
-- **The driver is tested at a 320 MHz system clock.** Every regression run uses 320 MHz. The SPI timing holds up to 350 MHz.
+- **The driver is tested at a 320 MHz system clock.** Its SPI timing is designed to hold up to 350 MHz.
 
 ## How to Contribute
 
@@ -177,6 +177,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 
@@ -188,11 +190,11 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 ## Credits
 
-Thank you to **Chip Gracey** for the excellent **Flash File System 16MB** written for the P2 which is the core of this filesystem.
+Thank you to **Chip Gracey** for the **Flash File System 16MB** written for the P2 which is the core of this filesystem.
 
-Thank you to **Jon McPhalen** for helping to specify the customer facing API for this filesystem and for guidance in our future directions for the upcoming dual filesystem driver as well. Jon also contributed his interactive filesystem demo.
+Thank you to **Jon McPhalen** for helping to specify the customer facing API for this filesystem and for guidance in our future directions for the dual filesystem driver as well. Jon also contributed his interactive filesystem demo.
 
-Thank you also to members of the [forum thread - "On-Board Flash File System"](https://forums.parallax.com/discussion/175470/on-board-flash-file-system#latest) for also contributing ideas and guidance for implementation of this driver.
+Thank you also to members of the [forum thread - "On-Board Flash File System"](https://forums.parallax.com/discussion/175470/on-board-flash-file-system#latest) for contributing ideas and guidance for implementation of this driver.
 
 ## Disclaimer and Legal
 

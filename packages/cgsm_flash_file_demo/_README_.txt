@@ -1,9 +1,11 @@
 cgsm_flash_file_demo - the Flash FS driver and Jon McPhalen's interactive demo
 Release v2.2.0
 
-The flash filesystem for the 16 MB flash chip on the P2 Edge Module, with an interactive
-terminal demo. Type a command and the demo runs it against the flash: help, version, cls,
-mount, format, stats, dir (or ls), type (or cat), ren (or mv), copy (or cp), del (or rm),
+The flash filesystem for the 16 MB flash chip on the Parallax Propeller 2 [P2 or
+P2X8C4M64P], on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). Both modules
+carry the W25Q128JV flash chip on P58-P61. With it comes an interactive terminal demo.
+Type a command and the demo runs it against the flash: help, version, cls, mount, format,
+stats, dir (or ls), type (or cat), ren (or mv), copy (or cp), del (or rm),
 demo (writes a set of demo files) and snum (or uid, the flash chip's serial number).
 
 Files:

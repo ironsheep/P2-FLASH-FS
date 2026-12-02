@@ -5,9 +5,9 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](LICENSE)
 
-This page is for programs that already use an earlier release of the driver. If you are starting a new project, you do not need it: start at [Adding to Your Project](DEVELOP.md).
+This page is for Parallax Propeller 2 [P2 or P2X8C4M64P] programs that already use an earlier release of the driver. If you are starting a new project, you do not need it: start at [Adding to Your Project](DEVELOP.md).
 
-Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2** with the driver, which keep the dual driver's names for folder calls and drop `dev`. [Migrating from the dual SD/flash driver](FOLDERS.md#migrating-from-the-dual-sdflash-driver) in [Folders](FOLDERS.md) maps each call and error name.
+Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2** together with **flash_fs.spin2**. They keep the dual driver's names for the folder calls and drop its `dev` parameter, which chose the SD card or the flash. [Migrating from the dual SD/flash driver](FOLDERS.md#migrating-from-the-dual-sdflash-driver) in [Folders](FOLDERS.md) maps each call and error name.
 
 ## Table of Contents
 
@@ -77,7 +77,7 @@ These are not fixes; each is new in v2.1 or a limit you may meet.
 
 ## Migration from v1.4 to v2.0
 
-There is NO migration needed if you are **not using Circular Files**.
+No migration is needed unless you use circular files.
 
 If you are using Circular files and you need to preserve them instead of just creating new ones, then you will first want to copy your existing circular file to a new one. This creates the new file head block supporting circular seeks.
 
@@ -129,6 +129,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 

@@ -5,11 +5,11 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](../LICENSE)
 
-On this page you'll learn how the SPI implementation in `flash_fs.spin2` works, what the W25Q128JV flash chip can do, where the time goes in a read, a write and a mount, and whether the streamer of the Parallax Propeller 2 [P2 or P2X8C4M64P] could improve throughput.
+On this page you'll learn how the SPI implementation in **flash_fs.spin2** works, what the W25Q128JV flash chip can do, where the time goes in a read, a write and a mount, and whether the streamer of the Parallax Propeller 2 [P2 or P2X8C4M64P] could improve throughput.
 
 - **Driver**: flash\_fs v2.2.0
 - **Flash chip**: Winbond W25Q128JV (128 Mbit / 16 MB)
-- **Hardware**: Parallax P2 Edge Module (Rev D) - pins P58-P61
+- **Hardware**: Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB), measured on a Rev D #P2-EC. Both modules carry the flash chip on P58-P61
 
 ---
 
@@ -18,7 +18,7 @@ On this page you'll learn how the SPI implementation in `flash_fs.spin2` works, 
 On this Page:
 
 - [1. Current SPI Implementation](#1-current-spi-implementation) - pins, clock, data transfer and the flash commands used
-- [2. Current Throughput](#2-current-throughput) - SPI clock rate, and measured read, write, mount and typed-call times
+- [2. Current Throughput](#2-current-throughput) - SPI clock rate, and measured read, write, mount, typed-call and opening-a-new-name times
 - [3. Flash Chip Capabilities](#3-flash-chip-capabilities) - read, write and erase timing of the chip
 - [4. P2 Edge Hardware Constraints](#4-p2-edge-hardware-constraints) - only four pins reach the flash
 - [5. P2 Streamer Overview](#5-p2-streamer-overview) - what the streamer does and which modes suit SPI
@@ -31,13 +31,13 @@ Additional pages:
 
 - [README](../README.md) - the top page, with every page by topic
 - [Memory Sizing Guide](./MEMORY-SIZING-GUIDE.md) - what the driver costs in hub RAM
-- [Theory of Operations](../THEOPSv2.md) - next: block formats, life cycles, mount and wear-leveling
+- [Theory of Operations](../THEOPSv2.md) - block formats, life cycles, mount and wear-leveling
 
 ---
 
 ## 1. Current SPI Implementation
 
-The SPI layer in `flash_fs.spin2` (the private methods `flash_command()`, `flash_send()` and `flash_receive()`) uses a **hybrid smart-pin + bit-bang** approach implemented in inline PASM2.
+The SPI layer in **flash_fs.spin2** (the private methods `flash_command()`, `flash_send()` and `flash_receive()`) uses a **hybrid smart-pin + bit-bang** approach implemented in inline PASM2.
 
 ### Pin Assignments (Fixed in Hardware)
 
@@ -88,7 +88,7 @@ Each byte requires the cog to **reset and restart the smart pin clock** (`fltl`/
 |---|---|---|
 | 200 MHz | 25.0 MHz | 200 / 8 |
 | 300 MHz | 37.5 MHz | 300 / 8 |
-| 320 MHz | 40.0 MHz | 320 / 8 (tested at 320 MHz: every regression run uses it) |
+| 320 MHz | 40.0 MHz | 320 / 8 (the clock the driver is tested at) |
 | 350 MHz | 43.75 MHz | 350 / 8 (the SPI timing holds up to 350 MHz) |
 
 All of these are under the 50 MHz limit of the Read Data (`$03`) command, so the implementation works correctly. This is the rate **within** a byte. Between bytes the loop adds the restart cost below, so the rate a block read achieves is lower.
@@ -114,7 +114,7 @@ At 320 MHz:  364,544 / 320 MHz = 1,139 µs per block  (3.6 MB/s)
 
 The clocking alone, 8 clocks per bit with no restart, would give 820 µs per block (5.0 MB/s at 320 MHz). The restart and loop overhead add 25 clocks per byte (89 against 64 for the eight bits), so a block read takes about 1.4 times as long as the clocking alone.
 
-The share of a driver-level block read that this SPI work takes, measured on v2.1.0 at 320 MHz: one `read()` that loads a body block and copies its 4,088 data bytes out takes 381,192 ticks (1,191 µs). The raw receive of the same 4 KB block alone (the read command and 4,096 bytes, with the lock taken and released as `read()` does) takes 368,728 ticks (1,152 µs). **The SPI share of a block read is 96.7 %.** Eight measurements gave the same figures. The rest, about 39 µs a block, is the Spin2 that finds the block and copies the bytes.
+The share of a driver-level block read that this SPI work takes, measured on v2.1.0 on a P2 Edge at 320 MHz, built with pnut-ts v1.55.12: one `read()` that loads a body block and copies its 4,088 data bytes out takes 381,192 ticks (1,191 µs). The raw receive of the same 4 KB block alone (the read command and 4,096 bytes, with the lock taken and released as `read()` does) takes 368,728 ticks (1,152 µs). **The SPI share of a block read is 96.7 %.** Eight measurements gave the same figures. The rest, about 39 µs a block, is the Spin2 that finds the block and copies the bytes.
 
 ### Write Throughput (4 KB Block)
 
@@ -129,7 +129,14 @@ Flash time per block:                                  51,400 µs  (51.4 ms)
 Ceiling:  4096 B / 51.4 ms  =  79.7 KB/s
 ```
 
-On top of that, each block pays for the SPI transfers (command bytes, 16 pages of 256 bytes, status polls) and for the Spin2 that moves the caller's bytes into the block buffer. v2.0.0 moved them one byte per call, at about 12 µs per `rd_byte_no_locks` call, and at 4,088 bytes per block the write loop costs about 49 ms of Spin2 per block, serialized with the 51.4 ms of flash time. So v2.0.0 wrote at about half the flash-bound ceiling. v2.1.0 copies runs of bytes with `bytemove` instead.
+On top of that, each block pays for the SPI transfers (command bytes, 16 pages of 256 bytes, status polls) and for the Spin2 that moves the caller's bytes into the block buffer:
+
+| Driver | How the bytes reach the block buffer | Cost per call | Spin2 per block of 4,088 bytes |
+| --- | --- | --- | --- |
+| v2.0.0 | one byte per call | about 12 µs per `rd_byte_no_locks` call | about 49 ms, serialized with the 51.4 ms of flash time |
+| v2.1.0 | runs of bytes with `bytemove` | not measured per call | the measured block-write times below |
+
+At 49 ms of Spin2 on top of the flash time, v2.0.0 wrote at about half the flash-bound ceiling.
 
 Measured on a P2 Edge at 320 MHz (1 µs = 320 ticks), built with pnut-ts v1.55.12; each figure is the median of three runs of each driver:
 
@@ -140,13 +147,17 @@ Measured on a P2 Edge at 320 MHz (1 µs = 320 ticks), built with pnut-ts v1.55.1
 | 690 KB: `write()` calls and `close()` | 5,367,389,336 | 16,773,091 | 3,092,863,608 | 9,665,198 | 1.7x faster |
 | one whole body block of the 690 KB file, mean `write()` | 30,984,142 | 96,825 | 17,889,506 | 55,904 | 1.7x faster |
 
-v2.1.0 writes the 690 KB file at 73.1 KB/s, 92 % of the 79.7 KB/s flash-bound ceiling; v2.0.0 wrote it at 42.1 KB/s.
+The same 690 KB write, as a rate:
+
+| 690 KB write | v2.0.0 | v2.1.0 | Flash-bound ceiling |
+| --- | ---: | ---: | ---: |
+| Rate | 42.1 KB/s | 73.1 KB/s (92 % of the ceiling) | 79.7 KB/s |
 
 The flash erase and program times are the datasheet's typical values, and they stay the floor: no SPI or Spin2 change takes a block write below 51.4 ms.
 
 ### Mount Time
 
-`mount()` reads the first byte of every one of the 3,968 blocks. Every block whose first byte shows an active lifecycle is then read in full (4,096 bytes) and its CRC is checked. A mount of a flash holding N active blocks therefore spends about N times the block-read time above on SPI alone (1,139 µs per block at 320 MHz, counted), plus the 3,968 first-byte reads and the Spin2 that builds the tables. `mount()` is not a 4 ms operation; it grows with the amount of data on the flash.
+`mount()` reads the first byte of every one of the 3,968 blocks. Every block whose first byte shows an active lifecycle is then read in full (4,096 bytes) and its CRC is checked. A mount of a flash holding N active blocks therefore spends about N times the block-read time above on SPI alone (1,139 µs per block at 320 MHz, counted), plus the 3,968 first-byte reads and the Spin2 that builds the tables. `mount()` time grows with the amount of data on the flash.
 
 `can_mount()` makes the same reads.
 
@@ -173,8 +184,8 @@ Measured as above:
 
 | Call, mean per call | v2.0.0 ticks | v2.0.0 µs | v2.1.0 ticks | v2.1.0 µs | Change |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `wr_byte()`, each byte of a 4 KB file | 9,819 | 30.7 | 10,344 | 32.3 | 5 % slower |
-| `rd_byte()`, each byte of a 4 KB file | 4,349 | 13.6 | 4,882 | 15.3 | 12 % slower |
+| `wr_byte()`, each byte of a 4 KB file | 9,819 | 30.7 | 10,344 | 32.3 | 5 % slower (1.6 µs more) |
+| `rd_byte()`, each byte of a 4 KB file | 4,349 | 13.6 | 4,882 | 15.3 | 12 % slower (1.7 µs more) |
 | `wr_word()`, each word of a 4 KB file | 17,166 | 53.6 | 14,012 | 43.8 | 1.2x faster |
 | `rd_word()`, each word of a 4 KB file | 8,338 | 26.1 | 5,749 | 18.0 | 1.5x faster |
 | `wr_long()`, each long of a 4 KB file | 32,085 | 100.3 | 22,058 | 68.9 | 1.5x faster |
@@ -182,13 +193,13 @@ Measured as above:
 | `wr_str()`, 256 strings of 31 characters | 235,609 | 736.3 | 144,304 | 450.9 | 1.6x faster |
 | `rd_str()`, 256 strings of 31 characters, 32-byte buffer | 163,144 | 509.8 | 23,592 | 73.7 | 6.9x faster |
 
-`rd_byte()` and `wr_byte()` are about 1.6 to 1.7 µs per call slower than in v2.0.0. Each call now re-tests the mount after it takes the lock, and releases the lock through the method that unmounts on a device fault; v2.0.0 did neither.
+The `rd_byte()` and `wr_byte()` rows cost more in v2.1.0 because each call re-tests the mount after it takes the lock, and releases the lock through the method that unmounts on a device fault.
 
 ### Opening a new name
 
 v2.2.0 checks every name a call creates against the file-or-folder rule: no folder of the name may be a file, and no file may lie under the name. The check reads the start of each file's name in the same pass over the flash that looks the name up, so it adds to the time of creating a name, and the extra time grows with the number of files.
 
-`open()` in mode "w" of a name no file has, closed with nothing written, timed by `RT_performance_baseline` on a P2 Edge at 320 MHz, built with pnut-ts v1.55.12. Each figure was the same, to the tick, in three runs:
+`open()` in mode "w" of a name no file has, closed with nothing written, timed by **RT_performance_baseline** on a P2 Edge at 320 MHz, built with pnut-ts v1.55.12. Each figure was the same, to the tick, in three runs:
 
 | Files on the flash | v2.1.0 ticks | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -196,13 +207,19 @@ v2.2.0 checks every name a call creates against the file-or-folder rule: no fold
 | 50 | 2,017,944 | 6,306 | 2,551,096 | 7,972 | 26 % slower |
 | 100 | 2,208,528 | 6,901 | 3,240,504 | 10,126 | 47 % slower |
 
-That is about 43 µs for each file on the flash, where v2.1.0 took about 12 µs. Opening a file that exists, and every other call, are not checked and run as in v2.1.0.
+The cost for each file on the flash, from the rows above:
+
+| Cost for each file on the flash | v2.1.0 | v2.2.0 |
+| --- | ---: | ---: |
+| `open()` of a new name | about 12 µs | about 43 µs |
+
+Opening a file that exists, and every other call, are not checked and run as in v2.1.0.
 
 ---
 
 ## 3. Flash Chip Capabilities
 
-The W25Q128JV supports three SPI interface modes:
+The W25Q128JV's read, write and erase timing:
 
 ### Read Performance
 
@@ -312,9 +329,7 @@ The streamer would help reads in two ways:
 **However**, there are two limits:
 
 - A prerequisite is switching from **Read Data (`$03`)** to **Fast Read (`$0B`)**. The `$03` command limits the clock to 50 MHz - even with the streamer, you would only gain from 40 MHz to 50 MHz. Fast Read unlocks the full 133 MHz chip limit.
-- A streamer shortens only the SPI time. What it can gain from a driver-level read is bounded by the SPI share of that read: if SPI is a fraction *s* of the time `read()` takes, the best case is a speed-up of 1 / (1 - *s*), however fast the SPI becomes. The share, after the Spin2 speed-up, is the measurement in [Section 2](#read-throughput-4-kb-block): 96.7 %. A faster SPI is now the only way to make a block read much faster.
-
-Streamer work was ranked behind the Spin2-level work for this reason: v2.0.0 spent most of a read in Spin2, one call per byte, and moving bytes in runs removed that cost first.
+- A streamer shortens only the SPI time. What it can gain from a driver-level read is bounded by the SPI share of that read: if SPI is a fraction *s* of the time `read()` takes, the best case is a speed-up of 1 / (1 - *s*), however fast the SPI becomes. The share, after the Spin2 speed-up, is the measurement in [Section 2](#read-throughput-4-kb-block): 96.7 %. A faster SPI is the only way to make a block read much faster.
 
 #### Projected SPI Time for a 4 KB Block
 
@@ -342,7 +357,14 @@ Dual SPI doubles the data rate per clock by using both IO0 and IO1 for data. The
 
 For a block write the chip's own 51.4 ms of typical erase and program time (see [Section 2](#write-throughput-4-kb-block)) is the floor. The SPI transfers are about 16 pages of 256 bytes plus commands: a small share of that floor. A streamer cannot take a block write below the floor, and the share it can remove is the SPI part of the gap between the measured write time and the floor.
 
-The write rows in [Section 2](#write-throughput-4-kb-block) give that gap. A whole body block of the 690 KB file takes 55,904 µs in v2.1.0 against the 51,400 µs floor, a gap of about 4.5 ms (v2.0.0: 96,825 µs, a gap of about 45 ms). The streamer can remove at most the SPI share of those 4.5 ms.
+The write rows in [Section 2](#write-throughput-4-kb-block) give that gap, for a whole body block of the 690 KB file:
+
+| Driver | Mean `write()` of the block | Flash floor | Gap |
+| --- | ---: | ---: | ---: |
+| v2.0.0 | 96,825 µs | 51,400 µs | about 45 ms |
+| v2.1.0 | 55,904 µs | 51,400 µs | about 4.5 ms |
+
+The streamer can remove at most the SPI share of the v2.1.0 gap.
 
 ### Mount: the SPI reads are large
 
@@ -352,7 +374,7 @@ The write rows in [Section 2](#write-throughput-4-kb-block) give that gap. A who
 
 ## 7. Improvement Options
 
-Ranked by impact and implementation effort. Each applies to the SPI share only; the Spin2-level run copy already shipped in v2.1.0.
+Ranked by impact and implementation effort. Each applies to the SPI share only.
 
 ### Option 1: Switch to Fast Read (`$0B`) - Easy, Unlocks Future Gains
 
@@ -380,7 +402,7 @@ Ranked by impact and implementation effort. Each applies to the SPI share only; 
 
 **Impact**: The SPI time of a block read falls 2.8x to 4.5x (the table in [Section 6](#6-could-the-streamer-help)); the whole-read gain is capped by the SPI share. Negligible write improvement.
 
-**Complexity**: Moderate - the streamer mode word configuration and clock alignment require careful timing. The P2 boot ROM's `flash_loader` is a proven reference implementation of streamer-based SPI flash access.
+**Complexity**: Moderate - the streamer mode word configuration and clock alignment require careful timing. The P2 boot ROM's `flash_loader` is an example of streamer-based SPI flash access.
 
 **Trade-off**: The current implementation is tested at a 320 MHz sysclk, and its SPI timing holds up to 350 MHz. A streamer-based approach would need the NCO frequency set correctly for the system clock, and timing alignment verified at the target speed.
 
@@ -434,8 +456,8 @@ This is an architectural benefit, not a raw throughput improvement.
 
 ### Recommended Path
 
-1. **Spin2-level run copies first** (done in v2.1.0): the per-byte call cost was the larger part of a read and of a write.
-2. **Measure the SPI share** after that ([Section 2](#read-throughput-4-kb-block)), and decide on a streamer from the figure.
+1. **The Spin2 run copies are in the driver**: the SPI share of a block read is what is left to shorten.
+2. **The SPI share of a block read is 96.7 %** ([Section 2](#read-throughput-4-kb-block)), which is the case for a streamer.
 3. **Switch to Fast Read (`$0B`)** - minimal code change, prerequisite for everything else that raises the clock.
 4. **Add the streamer for block reads** - moderate effort, gain bounded by the SPI share.
 5. **Consider Dual SPI** - higher effort, verify signal integrity.
@@ -449,6 +471,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 

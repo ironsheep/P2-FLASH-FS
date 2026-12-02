@@ -1,12 +1,14 @@
-# P2 FLASH Filesystem - Theory of Operations - v2.x.x+
+# P2-FLASH-FS - Theory of Operations
 
-On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the P2 Edge Module: block formats, life cycles, the mount process, how blocks are chosen, locking and device faults.
-
-This page applies to v2 and above. For earlier versions see [Theory of Operation v1.x.x](./THEOPSv1.md)
+Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 ![Project Maintenance][maintenance-shield]
 
 [![License][license-shield]](LICENSE)
+
+This page applies to v2 and above. For earlier versions see [Theory of Operation v1.x.x](./THEOPSv1.md)
+
+On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) of a Parallax Propeller 2 [P2 or P2X8C4M64P]: block formats, life cycles, the mount process, how blocks are chosen, locking and device faults.
 
 ## Table of Contents
 
@@ -32,6 +34,7 @@ On this Page:
 - [Locking: how cogs share the filesystem [K]](#locking-how-cogs-share-the-filesystem-k) - one hub lock, held for each call
 - [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
 - [Something missing?](#something-missing) - tell us what else you would like explained
+- [How to Contribute](#how-to-contribute) - you can contribute to this project
 
 Additional pages:
 
@@ -57,12 +60,12 @@ Additional pages:
 
 Key Constants in the file describe:
 
-- **SPI_[CS|CK|DI|DO]** - The signal lines used for the SPI flash chip
-- **FIRST_BLOCK** - The starting block to be used within the Flash chip. By default the value is chosen to leave the first 512KB for the boot loader code of the P2. (Default: $080)
-- **LAST_BLOCK** - The address of the last block to be allocated to the filesystem. This effectively tells us the amount of space which is allocated to this filesystem (Default: $FFF)
-- **MAX\_FILES_OPEN** - a 4k buffer is allocated to each file we could have open at the same time as another. This is set to 2 so we can at least copy one file to another. The hub RAM a handle costs is in the [Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#5-impact-of-max_files_open). (Default: 2)
-- **HANDLE_BASE** - the value of the first handle open() returns, 0 or 1. (Default: 0)
-- **BLOCK_SIZE** - fixed at 4KB, this is the smallest eraseable amount of space within the SPI FLASH chip we use. (Default $1000)
+- `SPI_[CS|CK|DI|DO]` - The signal lines used for the SPI flash chip
+- `FIRST_BLOCK` - The starting block to be used within the Flash chip. By default the value is chosen to leave the first 512KB for the boot loader code of the P2. (Default: $080)
+- `LAST_BLOCK` - The address of the last block to be allocated to the filesystem. This effectively tells us the amount of space which is allocated to this filesystem (Default: $FFF)
+- `MAX_FILES_OPEN` - a 4k buffer is allocated to each file we could have open at the same time as another. This is set to 2 so we can at least copy one file to another. The hub RAM a handle costs is in the [Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#5-impact-of-max_files_open). (Default: 2)
+- `HANDLE_BASE` - the value of the first handle open() returns, 0 or 1. (Default: 0)
+- `BLOCK_SIZE` - fixed at 4KB, this is the smallest erasable amount of space within the SPI FLASH chip we use. (Default $1000)
 
 Most users will not need to adjust these values. The valid values, and what a bad value returns, are in [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver).
 
@@ -82,17 +85,17 @@ Most users will not need to adjust these values. The valid values, and what a ba
 
 **Block Placement** - to aid in wear leveling, all 4k block locations are randomly chosen
 
-**Cancel a block** - Blocks in the file system have a life-cycle indication. When a block is to be freed/excluded from being part of a file. Then the block's life-cycle is written as %000 (3 bits of zero) This marks the block as available for use.
+**Cancel a block** - Blocks in the file system have a life-cycle indication. When a block is to be freed/excluded from being part of a file, the block's life-cycle is written as %000 (3 bits of zero), which marks the block as available for use.
 
 **Activate a block** - a block is written to the flash with its life-cycle bits still erased (%111, inactive), and its CRC is computed as if the life-cycle held the value it will have once active. Activating the block is then one more write of its first byte, which clears one life-cycle bit. A block is therefore either not on the flash at all (inactive: free), or whole and active. A power loss between the two writes leaves an inactive block that mount() treats as free.
 
 **Commit chain** - a set of file writes that upon close(), flush() or sync() will become a new file, replace an existing file, or will replace the tail of an existing file. The blocks of the chain are written as the file grows; the first block of the chain (the head of a new or replaced file, or the fork block of an appended file) is activated last, and that one write is the commit.
 
-**Inactive copy** - the head block of a file opened with "w+" is held in the handle's buffer and has no copy on the flash until the first time it is rewritten. A copy that has been written stays inactive until close() or flush() commits the file. The block table records "no copy on the flash" for such a head with an address outside the filesystem (the value BLOCKS), so a rewrite of it cancels nothing.
+**Inactive copy** - the head block of a file opened with "w+" is held in the handle's buffer and has no copy on the flash until the first time it is rewritten. A copy that has been written stays inactive until close() or flush() commits the file. The block table records "no copy on the flash" for such a head with an address outside the filesystem (the value `BLOCKS`), so a rewrite of it cancels nothing.
 
 **Flash Erase** - the Flash chip supports erasing a block at a time. A block is 4096 bytes. An erase of a block returns all bits of the block to 1 ($FF in all bytes of the block)
 
-**Flash Write** - a flash write only changes 1 bits to 0's. If a bit is 0 it can not be changed until the block containing it is erased at which the time bit becomes 1 once again.
+**Flash Write** - a flash write only changes 1 bits to 0 bits. If a bit is 0 it can not be changed until the block containing it is erased, at which point the bit becomes 1 once again.
 
 **Life Cycle** - a 3-bit field within each of our blocks that indicates precedence of blocks having the same **block ID**.
 
@@ -102,7 +105,7 @@ The first long (4-bytes) of each block (addr $000-$003) identifies the block Id,
 
 The bits of this first long in the block are interpreted as follows:
 
-| Bit location | xx | xx |
+| Bits | Field | Meaning |
 | --- | --- | --- |
 | 31..20 | EndPtr -or- NextId | 12-bit field: EndPtr is address of next free byte in block<br>NextID is Block ID of next block in chain
 | 19..8 | ThisID | the Block ID [0-3967] assigned to this block
@@ -170,6 +173,22 @@ A file is a one-way linked list. From the block structures above, we see that th
 
 The file's control data also contains logical next pointers in each block except the last block. These next pointers contain the block ID of next block that is part of this file. We use block IDs instead of block addresses so the blocks containing the ID can be replaced with another block having the same ID when the file content changes but the block pointing to this ID doesn't have to change.
 
+Here's a quick diagram of a three-block file:
+
+```text
++-------------------------+     +-------------------------+     +-------------------------+
+| Head/More block         |     | Body/More block         |     | Body/Last block         |
+| ThisID = A              |     | ThisID = B              |     | ThisID = C              |
+| NextID = B              |---->| NextID = C              |---->| EndPtr = next free byte |
+| filename + data (3,956) |     | data (4,088 bytes)      |     | data (4,088 bytes)      |
+| crc32                   |     | crc32                   |     | crc32                   |
++-------------------------+     +-------------------------+     +-------------------------+
+```
+
+**Figure 1**: A three-block file, a one-way chain of blocks linked by block ID
+
+Basically, this image shows that the head block holds the filename and a NextID naming the second block, the middle block holds the NextID of the last block, and the last block holds an EndPtr, the address of the next free byte in it, in place of a NextID.
+
 A file made up of these blocks can exist in one of three shapes:
 
 | Constituency | Max size | Notes
@@ -184,7 +203,7 @@ A file made up of these blocks can exist in one of three shapes:
 
 #### File open(filename, mode) Supported Modes
 
-What each open mode does at open, at a write and at close, on a new file and on an existing file, is tabled in [What each open mode does](USING.md#what-each-open-mode-does). This page explains what the blocks do in each case; see [Actions unique to open() mode](#actions-unique-to-open-mode). Any other mode, such as "a+", returns E_FILE_MODE.
+What each open mode does at open, at a write and at close, on a new file and on an existing file, is tabled in [What each open mode does](USING.md#what-each-open-mode-does). This page explains what the blocks do in each case; see [Actions unique to open() mode](#actions-unique-to-open-mode). Any other mode, such as "a+", returns `E_FILE_MODE`.
 
 #### Writing to a File
 
@@ -207,23 +226,23 @@ The less frequent case is when we append to a file that contains less than 3,956
 
 When replacing records (regions of bytes) within a file, we seek to the location of the record and write **new record content** to replace the previous content. If our seek took us to the end of the current file, we then write the new record content at the end of the file. This is logically an append of a record to the current file.
 
-Internally this is handled in a few steps. You seek to the location in the file. The seek locates the block containing the byte at the seek address which is then loaded into our block buffer for the file handle. The next writes then are written to this block in the handle buffer. If we attempt to write beyond the end of this block (or we seek to a location outside of this block) then the modified block is written to a free block with the same block ID and the next life-cycle value, activated, and the block it replaces is cancelled. The new block is then loaded into the buffer either where we continue the current write or are ready for the next write. A seek to a position past the end of the file is refused with E_FILE_SEEK, so a write never leaves a gap; a seek to the end of the file (POSX) is allowed, and a write there extends the file.
+Internally this is handled in a few steps. You seek to the location in the file. The seek locates the block containing the byte at the seek address which is then loaded into our block buffer for the file handle. The next writes then are written to this block in the handle buffer. If we attempt to write beyond the end of this block (or we seek to a location outside of this block) then the modified block is written to a free block with the same block ID and the next life-cycle value, activated, and the block it replaces is cancelled. The new block is then loaded into the buffer either where we continue the current write or are ready for the next write. A seek to a position past the end of the file is refused with `E_FILE_SEEK`, so a write never leaves a gap; a seek to the end of the file (`POSX`) is allowed, and a write there extends the file.
 
 Replacing is different from writing or appending in that in this "extended" file mode (R+, W+) the changes are made one block at a time: a rewrite of a block is its own commit, and the file's chain of blocks is the same before and after it. For R+ that is true from the first write. For W+ the file as a whole is not committed until close() or flush(); see below.
 
-When there is no free block for a rewrite, nothing is changed: the old block stays on the flash, the modified block stays in the handle's buffer, and the call that needed the rewrite (a seek, a read, a write that runs into the next block, a flush() or a close()) returns E_DRIVE_FULL.
+When there is no free block for a rewrite, nothing is changed: the old block stays on the flash, the modified block stays in the handle's buffer, and the call that needed the rewrite (a seek, a read, a write that runs into the next block, a flush() or a close()) returns `E_DRIVE_FULL`.
 
 #### BEHAVIOR: Writing, Overwriting, Appending
 
-When a file is opened for sequential writing all the writes are accumulated into what we call a "commit chain". As a commit chain block fills it is written to the filesystem, but only while a second free block is left for the block that follows it; with none left the write stops with E_DRIVE_FULL and the full block stays in the handle's buffer. Upon close() or flush() the last block is written to the filesystem. sync() does what flush() does, for every file open for writing. Lastly, the commit chain head block is activated: that one write is the commit. If there was a prior file (we are overwriting or appending) then the commit head block will supersede the prior file's block and the prior block(s) will be deleted. If the power fails just before the head is activated, the blocks of the chain are never reached from any file, and mount() cancels them as unreached (a replaced or appended file is still there whole). If the power fails after the head is activated but before the older block is cancelled, the block will be discovered (block of same ID but with newer lifecycle) at mount and the older block will be canceled during the mount.
+When a file is opened for sequential writing all the writes are accumulated into what we call a "commit chain". As a commit chain block fills it is written to the filesystem, but only while a second free block is left for the block that follows it; with none left the write stops with `E_DRIVE_FULL` and the full block stays in the handle's buffer. Upon close() or flush() the last block is written to the filesystem. sync() does what flush() does, for every file open for writing. Lastly, the commit chain head block is activated: that one write is the commit. If there was a prior file (we are overwriting or appending) then the commit head block will supersede the prior file's block and the prior block(s) will be deleted. If the power fails just before the head is activated, the blocks of the chain are never reached from any file, and mount() cancels them as unreached (a replaced or appended file is still there whole). If the power fails after the head is activated but before the older block is cancelled, the block will be discovered (block of same ID but with newer lifecycle) at mount and the older block will be canceled during the mount.
 
-A close() or flush() that finds no free block for the last block writes nothing and activates nothing: the file stays as it was at its last commit (a new file is not created), and the call returns E_DRIVE_FULL. A flush() keeps the handle and the unwritten bytes, so a later flush() or close() can commit them once a block is free; a close() frees the handle and the bytes are lost. That close() also cancels the blocks the file wrote since its open or its last commit: the inactive copy of the chain's first block and the body blocks after it. It frees their IDs and the ID of the block in the buffer, so the flash is as it was at the open or the last commit, and the next mount() finds nothing to remove. This can happen to a file opened with "w" over an existing file, or with "a" on one. Its write leaves one free block for its last block, and another file's close() or a create_file() can take that block while the file is open. A new file cannot get there: its buffered block holds a block ID of its own, and every other call that takes a block takes an ID with it, so a block is always left for it.
+A close() or flush() that finds no free block for the last block writes nothing and activates nothing: the file stays as it was at its last commit (a new file is not created), and the call returns `E_DRIVE_FULL`. A flush() keeps the handle and the unwritten bytes, so a later flush() or close() can commit them once a block is free; a close() frees the handle and the bytes are lost. That close() also cancels the blocks the file wrote since its open or its last commit: the inactive copy of the chain's first block and the body blocks after it. It frees their IDs and the ID of the block in the buffer, so the flash is as it was at the open or the last commit, and the next mount() finds nothing to remove. This can happen to a file opened with "w" over an existing file, or with "a" on one. Its write leaves one free block for its last block, and another file's close() or a create_file() can take that block while the file is open. A new file cannot get there: its buffered block holds a block ID of its own, and every other call that takes a block takes an ID with it, so a block is always left for it.
 
 ##### Actions unique to open() mode
 
 When we **open(filename, %"W")** and **there is no prior file** (Write) then we are creating a new file. In this case there is no prior block to be replaced at close.
 
-When we **open(filename, %"W")** and a **prior file DOES exist** (Replace) then we are also creating a new file but upon close we are replacing the prior file, deleting all the blocks associated with the prior file. The prior file is not touched at open. If nothing was written when the file is closed, there is nothing to replace it with, so the prior file is deleted (a file with no contents does not exist), close() returns SUCCESS and error() holds SUCCESS.
+When we **open(filename, %"W")** and a **prior file DOES exist** (Replace) then we are also creating a new file but upon close we are replacing the prior file, deleting all the blocks associated with the prior file. The prior file is not touched at open. If nothing was written when the file is closed, there is nothing to replace it with, so the prior file is deleted (a file with no contents does not exist), close() returns `SUCCESS` and error() holds `SUCCESS`.
 
 When we **open(filename, %"W")** or **open(filename, %"A")** with **no prior file** and close it with nothing written then no file is created: nothing was ever activated, and the block ID taken for its head is given back.
 
@@ -260,7 +279,7 @@ Under the covers this circular behavior affects reads and writes. When **opened 
 
 When the file is **opened for write as circular** after the writes are completed and the file is being closed or flushed then the entire write commit chain is written to flash. After this file is complete on flash then the file is froncated (Front Truncated) removing any/all leading blocks leaving enough blocks to contain the **max\_file\_length** bytes at the tail of the file blocks. If any blocks are removed during Froncation this means the file head block effectively moves to be the new leading block of the file blocks not removed during this Froncate process. A trimmed file's size, as file_size() and file_size_for_handle() report it, is the length that can be read from it: the bytes the trim dropped from the first kept block are not counted.
 
-The trim needs a free block. A flush() whose trim finds none leaves the file committed and whole over its limit and returns E_DRIVE_FULL; the handle remembers that the trim is owed, and the close() that follows retries it even when nothing more was written.
+The trim needs a free block. A flush() whose trim finds none leaves the file committed and whole over its limit and returns `E_DRIVE_FULL`; the handle remembers that the trim is owed, and the close() that follows retries it even when nothing more was written.
 
 A circular file written by v1.4 (whose head block records no data offset) is read with open_circular() through a window that starts at the first byte the limit keeps. Seek positions and file_size_for_handle() for such a handle count from the start of that window.
 
@@ -278,7 +297,7 @@ There are really only two underlying forms of transactions when handling extende
 
 - **Case #2**: The record being replaced overflows from the current block into the next block. In this case, as we run off the end of the current buffer we have to write the first part of the record by replacing the block containing it. The current modified block buffer contents are written to a new block with the same block ID, but the next LifeCycle value of the block it is replacing. After the block is written and activated, the prior block is cancelled. Then we resume the record write by loading the next block and continuing to write the remainder of the record into the buffer containing this next block. Lastly, when we close(), flush(), or seek to another location away from this block the current modified block buffer contents are written to a new block with the same block ID and the next LifeCycle value of the block it is replacing. After the block is written and activated, the prior block is cancelled.
 
-A write at or past the end of the file extends it, as C's `r+` does, in both modes. Within the last block the end pointer moves with the write. When the last block is full, a new last block holding the next byte is written and activated first, and only then is the full block rewritten with a link to it, so the chain on the flash is whole at every step. That needs one free block ID and two free blocks; without them the write stops with E_DRIVE_FULL and nothing more changes. A "w+" file has one difference in how its first block is handled: while the file is uncommitted, the head block is rewritten as an **inactive copy** (see Concepts), because activating it is what makes the file exist. close() or flush() writes the modified body block, then activates the head, and cancels the chain of any file it replaces. When close() finds no free block to commit a new "w+" file, it cancels the inactive head copy and the body blocks it links to, and frees their IDs, so the next mount() finds nothing to remove. After a flash fault they are left as a power loss would leave them. A flush() that cannot commit keeps them, so a later flush() or close() can commit once a block is free.
+A write at or past the end of the file extends it, as C's `r+` does, in both modes. Within the last block the end pointer moves with the write. When the last block is full, a new last block holding the next byte is written and activated first, and only then is the full block rewritten with a link to it, so the chain on the flash is whole at every step. That needs one free block ID and two free blocks; without them the write stops with `E_DRIVE_FULL` and nothing more changes. A "w+" file has one difference in how its first block is handled: while the file is uncommitted, the head block is rewritten as an **inactive copy** (see Concepts), because activating it is what makes the file exist. close() or flush() writes the modified body block, then activates the head, and cancels the chain of any file it replaces. When close() finds no free block to commit a new "w+" file, it cancels the inactive head copy and the body blocks it links to, and frees their IDs, so the next mount() finds nothing to remove. After a flash fault they are left as a power loss would leave them. A flush() that cannot commit keeps them, so a later flush() or close() can commit once a block is free.
 
 ## Tracking Data (State of Filesystem)
 
@@ -296,7 +315,7 @@ DAT     IDToBlocks  WORD    0[ID_TO_BLOCKS_SZ]  ' ID-to-block translation table
         IDToBlock   LONG    0                   '(field pointer)
 ```
 
-A block ID that has no copy of its block on the flash yet (the head of a new "w+" file, see Concepts) holds the value BLOCKS, an address one past the last block of the filesystem.
+A block ID that has no copy of its block on the flash yet (the head of a new "w+" file, see Concepts) holds the value `BLOCKS`, an address one past the last block of the filesystem.
 
 **Logically** this table is treated as a contiguous array of 12-bit variables indexed by blockID.
 Each 12-bit variable contains the 12-bit block-address to be associated with the index value for that location. We accomplish this logical behavior by creating a "field pointer" indicating that it points to a 12-bit value within the contiguous allocation of WORDs:
@@ -342,7 +361,7 @@ This is the way we treat this table as a contiguous allocation of 1-bit variable
 
 ### Table BlockStates: Block States
 
-This table is initialized to zeros and filled-in when mount() is called. This table is indexed by blockAddress (offset into the filesystem) and returns a blockState enum value [B_FREE, B_TEMP, B_HEAD, B_BODY]. B_TEMP is a block that is in use but not part of an active file: one a writer has taken and not yet activated, or an active block no file reaches. B_HEAD and B_BODY are the head block of a file and any later block of it.
+This table is initialized to zeros and filled-in when mount() is called. This table is indexed by blockAddress (offset into the filesystem) and returns a blockState enum value [`B_FREE`, `B_TEMP`, `B_HEAD`, `B_BODY`]. `B_TEMP` is a block that is in use but not part of an active file: one a writer has taken and not yet activated, or an active block no file reaches. `B_HEAD` and `B_BODY` are the head block of a file and any later block of it.
 
 **Physically** this table is a contiguous allocation of BYTEs which consists of 1 byte for every 4 valid block address, 2 bits per block address. Its size is calculated so that it can contain a 2-bit variable for each block allocated to the filesystem which is then rounded up to nearest BYTE boundary.
 
@@ -353,7 +372,7 @@ DAT     BlockStates BYTE    0[STATES_SIZE]   'block states
 ```
 
 **Logically** this table is treated as a contiguous array of 2-bit variables indexed by blockAddress (**NOTE:** this is NOT blockID).
-Each 2-bit variable contains a block state enum value [B_FREE, B_TEMP, B_HEAD, B_BODY].
+Each 2-bit variable contains a block state enum value [`B_FREE`, `B_TEMP`, `B_HEAD`, `B_BODY`].
 We accomplish this logical behavior by creating a "field pointer" indicating that it points to a 2-bit value within the contiguous allocation of BYTEs:
 
 ```spin2
@@ -400,7 +419,7 @@ For each open file (handle) the driver maintains the following information:
 
 ## The Format Process [F]
 
-Formatting the Flash is a simple process. The first byte of every block allocated to the flash filesystem is read and if the lifecycle bits indicate the block is active [%011, %101, or %110] then the block is "canceled." That is the lifecycle bits are set to %000 and the byte is written to flash. Once this is complete all blocks will be seen as not in use when the mount occurs. format() then mounts the filesystem, and holds the lock from before the first block is cancelled until that mount is done, so another cog's call finds either E_NOT_MOUNTED or the formatted filesystem fully mounted. Every handle is freed, so a file that was open is abandoned.
+Formatting the Flash is a simple process. The first byte of every block allocated to the flash filesystem is read and if the lifecycle bits indicate the block is active [%011, %101, or %110] then the block is "canceled." That is the lifecycle bits are set to %000 and the byte is written to flash. Once this is complete all blocks will be seen as not in use when the mount occurs. format() then mounts the filesystem, and holds the lock from before the first block is cancelled until that mount is done, so another cog's call finds either `E_NOT_MOUNTED` or the formatted filesystem fully mounted. Every handle is freed, so a file that was open is abandoned.
 
 ## The Mount Process [M]
 
@@ -415,7 +434,7 @@ The first step in the mount process reads the first byte of every block. A block
 
 A block that fails either check is "canceled" and stays free. A CRC can match a block whose fields no block this driver writes would hold, so the range check is what keeps a damaged block's IDs from indexing past the tables.
 
-For a good block, the block is marked B_HEAD when it is a head block and B_TEMP when it is a body block, and its ID is marked in use. If the ID is already in use by another good block, there is a duplicate: the block with the higher priority (the newer lifecycle value) is kept while the block with the lower priority is "canceled". In actuality, there should only ever be one occurrence of this. A 2nd case should never be found. This one occurrence would be due to a power failure occurring after the block with the higher priority was written but before the block with the lower priority could be canceled. The driver assumes no ID is held by more than two blocks.
+For a good block, the block is marked `B_HEAD` when it is a head block and `B_TEMP` when it is a body block, and its ID is marked in use. If the ID is already in use by another good block, there is a duplicate: the block with the higher priority (the newer lifecycle value) is kept while the block with the lower priority is "canceled". In actuality, there should only ever be one occurrence of this. A 2nd case should never be found. This one occurrence would be due to a power failure occurring after the block with the higher priority was written but before the block with the lower priority could be canceled. The driver assumes no ID is held by more than two blocks.
 
 This step in the mount process effectively finishes the work that didn't complete due to a power failure.
 
@@ -423,28 +442,28 @@ A side effect of this step is that any blocks that have an active lifecycle but 
 
 ### [M2] Locating complete files and canceling incomplete
 
-This next step uses the product of the first step. The first step left indications of which blocks are valid within the entire space allocated to the flash filesystem, and it marked every head block B_HEAD, so no block is read again to find them. This step then iterates over the B_HEAD blocks and walks each file chain from its head, marking the blocks it reaches B_HEAD or B_BODY.
+This next step uses the product of the first step. The first step left indications of which blocks are valid within the entire space allocated to the flash filesystem, and it marked every head block `B_HEAD`, so no block is read again to find them. This step then iterates over the `B_HEAD` blocks and walks each file chain from its head, marking the blocks it reaches `B_HEAD` or `B_BODY`.
 
-A chain is broken, and the file removed, when it names a NextID that is not a block ID, names an ID no good block holds, reaches a head block, or runs longer than the number of blocks. A broken chain is walked again to return the blocks it reached to B_TEMP.
+A chain is broken, and the file removed, when it names a NextID that is not a block ID, names an ID no good block holds, reaches a head block, or runs longer than the number of blocks. A broken chain is walked again to return the blocks it reached to `B_TEMP`.
 
 The end product of this search is that all file locations are now known in addition to which blocks belong to files. We also know if any blocks are somehow active but no longer belong to any files.
 
 ### [M3] Clearing blocks that no longer read correctly
 
-The final pass then clears the blocks still marked B_TEMP, the active blocks no file reaches, by canceling each of them effectively marking each of them as free/not in use. The body blocks written for a file whose head was never activated are such blocks. This "clearing" of damaged blocks is not a normal case. It only happens when the flash memory has somehow changed state (or aged). In the case of blocks being found during the mount effort and then canceled an error code **E\_BAD\_BLOCKS_REMOVED** is returned from the mount call: for a block whose CRC did not match, for a block with an out-of-range field, and for a block no file reaches. A duplicate ID alone, which a power loss during a block move leaves, is resolved with no status: mount() returns SUCCESS. This is to allow an application to be able to detect if files are somehow being lost to the aging effects of the flash chip.
+The final pass then clears the blocks still marked `B_TEMP`, the active blocks no file reaches, by canceling each of them effectively marking each of them as free/not in use. The body blocks written for a file whose head was never activated are such blocks. This "clearing" of damaged blocks is not a normal case. It only happens when the flash memory has somehow changed state (or aged). In the case of blocks being found during the mount effort and then canceled an error code `E_BAD_BLOCKS_REMOVED` is returned from the mount call: for a block whose CRC did not match, for a block with an out-of-range field, and for a block no file reaches. A duplicate ID alone, which a power loss during a block move leaves, is resolved with no status: mount() returns `SUCCESS`. This is to allow an application to be able to detect if files are somehow being lost to the aging effects of the flash chip.
 
-can_mount() makes the same reads and the same checks without changing any block. It answers TRUE when mount() would change no block, and FALSE with E_BAD_BLOCKS_REMOVED for a bad block or an unreached one. A duplicate ID alone gives FALSE with error() SUCCESS: a mount would resolve it. A filesystem that is already mounted would not change, so can_mount() answers TRUE. When the check cannot be made, can_mount() answers FALSE and error() holds the reason: E_NO_HANDLE or E_BAD_HANDLE for a driver built with a `MAX_FILES_OPEN` below 1 or a `HANDLE_BASE` other than 0 or 1 (even when mounted), E_NO_LOCK_AVAIL when no hub lock was free, and E_FLASH_TIMEOUT when the chip was still busy.
+can_mount() makes the same reads and the same checks without changing any block. It answers `TRUE` when mount() would change no block, and `FALSE` with `E_BAD_BLOCKS_REMOVED` for a bad block or an unreached one. A duplicate ID alone gives `FALSE` with error() `SUCCESS`: a mount would resolve it. A filesystem that is already mounted would not change, so can_mount() answers `TRUE`. When the check cannot be made, can_mount() answers `FALSE` and error() holds the reason: `E_NO_HANDLE` or `E_BAD_HANDLE` for a driver built with a `MAX_FILES_OPEN` below 1 or a `HANDLE_BASE` other than 0 or 1 (even when mounted), `E_NO_LOCK_AVAIL` when no hub lock was free, and `E_FLASH_TIMEOUT` when the chip was still busy.
 
-A mount builds the tables from the flash and frees every handle. A filesystem that is already mounted is left as it is: mount() returns SUCCESS and the open files stay open.
+A mount builds the tables from the flash and frees every handle. A filesystem that is already mounted is left as it is: mount() returns `SUCCESS` and the open files stay open.
 
 ## Locating a next block to allocate to a file [L]
 
 Our wear leveling is accomplished by two mechanisms:
 
-1. The first is by how we choose a block to be allocated. We randomly pick a block from within the entire flash filesystem space, skipping blocks that are B_TEMP (taken by a writer and not yet activated, so never moved). The pick is made first; the free blocks are counted only as far as the pick needs.
-2. The 2nd mechanism then ensures the leveling. Once the new location is randomly determined then if the block is already in use (B_HEAD or B_BODY) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves.
+1. The first is by how we choose a block to be allocated. We randomly pick a block from within the entire flash filesystem space, skipping blocks that are `B_TEMP` (taken by a writer and not yet activated, so never moved). The pick is made first; the free blocks are counted only as far as the pick needs.
+2. The 2nd mechanism then ensures the leveling. Once the new location is randomly determined then if the block is already in use (`B_HEAD` or `B_BODY`) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves.
 
-A block that is picked and is free is taken at once when no spare block is asked for. A block written when a next block must follow it asks for one spare free block, so the block after it can be written. The spare is not held for the handle: another call can take it first, and the close() of a file whose last block then finds none is described under sequential writing. When too few blocks are free the result is E_DRIVE_FULL and no table and no block is changed.
+A block that is picked and is free is taken at once when no spare block is asked for. A block written when a next block must follow it asks for one spare free block, so the block after it can be written. The spare is not held for the handle: another call can take it first, and the close() of a file whose last block then finds none is described under sequential writing. When too few blocks are free the result is `E_DRIVE_FULL` and no table and no block is changed.
 
 ## Names and folders [N]
 
@@ -454,10 +473,10 @@ The flash holds files only, in one flat set of names. A `/` in a name makes a fo
 
 | Error | The collision | Example |
 | --- | --- | --- |
-| E_NOT_A_DIR (-22) | A folder of the new name is a file: the part of the name before one of its `/` is the name of a file | the file `a` exists, and the new name is `a/b` |
-| E_NOT_A_FILE (-23) | The new name is a folder: a file's name is the new name, a `/` and a character other than `/` | the file `a/b` exists, and the new name is `a` |
+| `E_NOT_A_DIR` (-22) | A folder of the new name is a file: the part of the name before one of its `/` is the name of a file | the file `a` exists, and the new name is `a/b` |
+| `E_NOT_A_FILE` (-23) | The new name is a folder: a file's name is the new name, a `/` and a character other than `/` | the file `a/b` exists, and the new name is `a` |
 
-**The calls that check.** Only a call that creates a name is checked: open() in mode "w", "a" or "w+" of a name no file has, open_circular() in mode "a" of a name no file has, create_file(), and rename() for its new name. In a rename the old file's own name counts, so renaming `a` to `a/b` is E_NOT_A_DIR. Opening a file that exists, reading, and delete() create no name and are not checked. The files already on the flash are never checked or changed, so a flash written by an earlier version stays readable whatever its names.
+**The calls that check.** Only a call that creates a name is checked: open() in mode "w", "a" or "w+" of a name no file has, open_circular() in mode "a" of a name no file has, create_file(), and rename() for its new name. In a rename the old file's own name counts, so renaming `a` to `a/b` is `E_NOT_A_DIR`. Opening a file that exists, reading, and delete() create no name and are not checked. The files already on the flash are never checked or changed, so a flash written by an earlier version stays readable whatever its names.
 
 **The files that count.** The rule is tested against every head block on the flash and against the name of every open handle. A new file's name reaches the flash only when its first commit activates its head block, so until then its handle is the only record of the name. Testing the handles stops two writers, on one cog or on two, from creating `a` and `a/b` at the same time. The call holds the lock from the check to the create (see [Locking](#locking-how-cogs-share-the-filesystem-k)), so no other cog's call runs between them.
 
@@ -468,7 +487,7 @@ The flash holds files only, in one flat set of names. A `/` in a name makes a fo
 Every public method that reads or changes the filesystem holds one hub lock for the whole call: it takes the lock, checks that the filesystem is still mounted (another cog's unmount() may have run while this one waited), does its work, and releases the lock. A call therefore runs from start to finish before any other cog's call starts. [Multi-cog use](USING.md#multi-cog-use) states what that means for a program.
 
 - **Taking the lock.** A cog spins on LOCKTRY until it gets the lock. The driver keeps no queue and makes no claim about which waiting cog gets the lock next: that is up to the hub. A cog could in principle wait through many other cogs' calls.
-- **Creating the lock.** The first mount(), format() or can_mount() of the run finds no lock, and the cogs that call at about the same time hold an election: each cog writes its system counter into its slot, waits 10 ms for other cogs to arrive, and the cog with the lowest count (the lower cog ID on a tie) asks the hub for a lock with LOCKNEW. The others wait until the lock exists. If the hub has no free lock, every cog in the election returns E_NO_LOCK_AVAIL and the next call elects again.
+- **Creating the lock.** The first mount(), format() or can_mount() of the run finds no lock, and the cogs that call at about the same time hold an election: each cog writes its system counter into its slot, waits 10 ms for other cogs to arrive, and the cog with the lowest count (the lower cog ID on a tie) asks the hub for a lock with LOCKNEW. The others wait until the lock exists. If the hub has no free lock, every cog in the election returns `E_NO_LOCK_AVAIL` and the next call elects again.
 - **Keeping the lock.** The lock is kept from the first mount() until reset or power-off. unmount() does not return it. The driver launches no cog and has no stop call, so there is no later point at which to return it, and it uses exactly one of the hub's 16 locks.
 - **Checks before the lock.** Every call that needs a mounted filesystem tests that before it takes the lock, and a call that takes a filename tests the name there too, so such a failing call returns at once. The handle and the count of `read()`, `write()` and the typed `rd_`/`wr_` calls are tested once the lock is held. Each of these calls tests the mount again once it holds the lock.
 - **Per-cog results.** error() is kept for each cog, so one cog's failed call never changes what another cog reads from error().
@@ -477,7 +496,7 @@ The tables, the handle arrays and the block buffers are in DAT, shared by every 
 
 ## Device faults [D]
 
-A flash erase or program that the chip does not finish within the bound (1 second, set against the datasheet's 400 ms maximum for a 4 KB erase and 3 ms for a page program) is a device fault, as is a request to program a block outside the filesystem. The call that finds it returns E_FLASH_TIMEOUT, and the filesystem is left unmounted: every handle is freed with no commit, and every later call returns E_NOT_MOUNTED until mount() or format() is called. Nothing already written is undone, so the flash is as a power loss at that step would leave it, and the next mount() recovers it: it keeps the older or the newer of two copies, and cancels blocks no file reaches. Data a handle held that had not been written to the flash is lost, in every open file. mount() waits for the chip to finish any erase or program a failed wait left running before it reads a block.
+A flash erase or program that the chip does not finish within the bound (1 second, set against the datasheet's 400 ms maximum for a 4 KB erase and 3 ms for a page program) is a device fault, as is a request to program a block outside the filesystem. The call that finds it returns `E_FLASH_TIMEOUT`, and the filesystem is left unmounted: every handle is freed with no commit, and every later call returns `E_NOT_MOUNTED` until mount() or format() is called. Nothing already written is undone, so the flash is as a power loss at that step would leave it, and the next mount() recovers it: it keeps the older or the newer of two copies, and cancels blocks no file reaches. Data a handle held that had not been written to the flash is lost, in every open file. mount() waits for the chip to finish any erase or program a failed wait left running before it reads a block.
 
 ## Something missing?
 
@@ -491,6 +510,8 @@ This is a project supporting our P2 Development Community. Please feel free to c
 
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
+
+*Last Updated: 2026-12-02*
 
 ---
 
