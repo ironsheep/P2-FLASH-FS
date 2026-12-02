@@ -13,7 +13,7 @@ v2.2.0 (YYYY-MM-DD)
 - New: sync() commits every file open for writing
 - A name is a file or a folder, never both: E_NOT_A_DIR (-22) and E_NOT_A_FILE (-23)
 - The folder object's open() returns the driver's own handle; declare both objects from one shared constant
-- New: flash_fs_folders_shell.spin2, an interactive terminal demo of folders, and flash_fs_folders_demo.spin2
+- New: flash_fs_folders_demo.spin2, an interactive terminal demo of folders, and a short example program in examples/
 - Each release offers two zips: cgsm_flash_file_demo.zip and flash_fs_folders.zip
 - Upgrading from v2.1? See MIGRATING.md
 ```
@@ -44,8 +44,8 @@ Additional pages:
 
 - [Folders](FOLDERS.md) - adding the object, a first program, paths, folders, the file-or-folder rule, every method, and the move from flash_fs alone or from the dual SD/flash driver
 - [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
-- [Folder shell](flash_fs_folders_shell.spin2) - an interactive terminal demo: the flash file demo's commands, with folders, `cd`, `pwd` and `tree`
-- [Folder demo](flash_fs_folders_demo.spin2) - builds a folder tree, lists it, and moves, copies and renames files between folders
+- [Folder demo](flash_fs_folders_demo.spin2) - an interactive terminal demo: the flash file demo's commands, with folders, `cd`, `pwd` and `tree`
+- [Folder example](examples/README.md) - a short program that builds a folder tree, lists it, and moves, copies and renames files between folders
 
 **Sizing and speed**
 
@@ -81,15 +81,15 @@ The following files can be found at the top level of this repository:
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
 | [`packages/cgsm_flash_file_demo/`](./packages/cgsm_flash_file_demo/) | Jon McPhalen's Interactive Filesystem Demo
 | [`flash_fs_demo.spin2`](./flash_fs_demo.spin2) | Chip's original light-weight non-interactive demo
-| [`flash_fs_folders_shell.spin2`](./flash_fs_folders_shell.spin2) | An interactive terminal demo of the folder object
-| [`flash_fs_folders_demo.spin2`](./flash_fs_folders_demo.spin2) | A light-weight non-interactive demo of the folder object
+| [`flash_fs_folders_demo.spin2`](./flash_fs_folders_demo.spin2) | An interactive terminal demo of the folder object
+| [`examples/`](./examples/) | Example programs: a short, non-interactive program using the folder object
 
 Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one folder, with a `_README_.txt` that lists them, the `CHANGELOG.md`, the `copyright` and the `LICENSE`:
 
 | Release zip | What it holds |
 | --- | --- |
 | `cgsm_flash_file_demo.zip` | The driver, `flash_fs.spin2`, its interface document, and Jon McPhalen's interactive demo with its objects |
-| `flash_fs_folders.zip` | The driver and the folder object, `flash_fs_folders.spin2`, with both interface documents, the folder shell and the folder demo |
+| `flash_fs_folders.zip` | The driver and the folder object, `flash_fs_folders.spin2`, with both interface documents and the folder demo |
 
 Will it fit your project?
 

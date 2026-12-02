@@ -20,10 +20,10 @@
 #   assets/                    the release assets, two zips built from the tree:
 #     cgsm_flash_file_demo.zip   the driver and Jon McPhalen's interactive demo:
 #                                packages/cgsm_flash_file_demo/*, flash_fs.spin2, flash_fs.txt
-#     flash_fs_folders.zip       the driver, the folder object and its two demos:
+#     flash_fs_folders.zip       the driver, the folder object and its demo:
 #                                packages/flash_fs_folders/*, flash_fs.spin2, flash_fs.txt,
 #                                flash_fs_folders.spin2, flash_fs_folders.txt,
-#                                flash_fs_folders_shell.spin2, flash_fs_folders_demo.spin2
+#                                flash_fs_folders_demo.spin2
 #                              each with CHANGELOG.md, copyright and LICENSE, under a folder
 #                              of the zip's name
 #   stage/                     the folders the zips were built from
@@ -49,7 +49,7 @@ FLASH_ZIP=cgsm_flash_file_demo
 FLASH_FILES=(flash_fs.spin2 flash_fs.txt "${PAPERS[@]}")
 FOLDER_ZIP=flash_fs_folders
 FOLDER_FILES=(flash_fs.spin2 flash_fs.txt flash_fs_folders.spin2 flash_fs_folders.txt
-              flash_fs_folders_shell.spin2 flash_fs_folders_demo.spin2 "${PAPERS[@]}")
+              flash_fs_folders_demo.spin2 "${PAPERS[@]}")
 OUT="$ROOT/dist"
 TAG=""
 

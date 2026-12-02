@@ -1,248 +1,646 @@
 '' =================================================================================================
 ''
 ''   File....... flash_fs_folders_demo.spin2
-''   Purpose.... A short demo of the folder object over the flash file system: folders made by the
-''               files in them, the current folder, relative and absolute names, a listing of every
-''               folder, and files moved, copied and renamed between folders
+''   Purpose.... An interactive terminal demo of the folder object over the flash file system: the
+''               commands of the flash file demo, made folder-aware, with cd, pwd, tree and write
+''               added, and mv into a folder
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 27 NOV 2026
+''   Updated.... 28 NOV 2026
 ''
 '' =================================================================================================
 ''
-'' Put flash_fs_folders.spin2 and flash_fs.spin2 beside this file, then compile and run it with
-'' debug enabled. It erases the filesystem area of the flash first, so that each run starts from the
-'' same empty flash, and it writes everything it does to the debug window.
+'' Put flash_fs_folders.spin2 and flash_fs.spin2 beside this file, then compile it without debug and
+'' run it with a terminal open at 230,400 baud on the programming port. Press a key in the terminal to
+'' start, then type 'help'. Nothing is changed on the flash until a command changes it.
 
 CON { timing }
 
     _CLKFREQ  = 320_000_000                                         ' the system clock the driver is tested at
 
-CON { names }
+CON { terminal }
 
-    NAME_BYTES   = dfs.FL_FILENAME_SIZE                             ' a stored name: 127 characters and its zero
-    NAME_LIMIT   = NAME_BYTES - 1                                   ' the longest stored name
-    INDENT_STEP  = 2                                                ' spaces per folder level in the listing
-    READ_BYTES   = 64                                               ' the buffer the demo reads a file into
-    FILES_OPEN   = 3                                                ' files open at one time: both declarations take it, so they are one driver
+    BR_TERM         = 230_400                                       ' terminal baud rate
+    PGM_RX          = flash.PGM_RX                                  ' programming port: data from the terminal
+    PGM_TX          = flash.PGM_TX                                  ' programming port: data to the terminal
+    UART_BITS       = 8                                             ' data bits in each serial character
+    RX_DATA_SHIFT   = 32 - UART_BITS                                ' the received character is in the top bits of RDPIN
+    RX_BUF_SIZE     = 256                                           ' characters received and not yet read
+    TX_BUF_SIZE     = 128                                           ' characters waiting to be sent
+
+    ' the longs of serialLink, which the serial cog reads through PTRA
+    #0, LINK_RX_HEAD, LINK_RX_TAIL, LINK_TX_HEAD, LINK_TX_TAIL, LINK_RX_BUF, LINK_TX_BUF, LINK_TIMING
+    LINK_LONGS
+
+    ' characters the terminal sends or understands
+    CH_BACKSPACE    = 8
+    CH_TAB          = 9
+    CH_LINEFEED     = 10
+    CH_RETURN       = 13
+    CH_CLEAR        = 16                                            ' clears the terminal window
+    CH_SPACE        = " "
+    CH_DELETE       = 127
+    CH_FIRST_PRINT  = " "                                           ' the first and last characters stored in a command line
+    CH_LAST_PRINT   = "~"
+
+CON { command line }
+
+    LINE_BYTES    = 200                                             ' a command line: a command and two paths
+    MAX_TOKENS    = 4                                               ' the words of a command line whose start is kept
+    ANY_WORDS     = LINE_BYTES                                      ' no limit on the words: a line holds fewer words than characters
+    ANSWER_CHARS  = 3                                               ' the characters kept of a yes/no answer
+    CASE_OFFSET   = "a" - "A"                                       ' from an upper-case letter to its lower case
+
+    ' the commands, in the order of the words in the command table
+    #0, CMD_HELP, CMD_VERSION, CMD_CLS, CMD_CLEAR, CMD_MOUNT, CMD_UNMOUNT, CMD_FORMAT, CMD_STATS
+    CMD_DIR, CMD_LS, CMD_TREE, CMD_CD, CMD_PWD, CMD_TYPE, CMD_CAT, CMD_WRITE, CMD_REN, CMD_MV
+    CMD_COPY, CMD_CP, CMD_DEL, CMD_RM, CMD_DEMO, CMD_SNUM, CMD_UID
+    CMD_UNKNOWN   = -1                                              ' a word that is not in the table
+
+CON { names and listings }
+
+    NAME_BYTES      = dfs.FL_FILENAME_SIZE                          ' a stored name: 127 characters and its zero
+    NAME_LIMIT      = NAME_BYTES - 1                                ' the longest stored name
+    READ_BYTES      = 64                                            ' the bytes read from a file at a time
+    INDENT_STEP     = 2                                             ' spaces per folder level in a tree
+    SIZE_WIDTH      = 8                                             ' the digits of the size column
+    COUNT_WIDTH     = 4                                             ' the digits of a count in a listing total
+    SN_DIGITS       = 8                                             ' hex digits in each half of the flash serial number
+    DECIMAL_BASE    = 10
+    HEX_BASE        = 16
+    HEX_DIGIT_BITS  = 4
+    HEX_DIGIT_MASK  = $F
+    MAX_DEC_DIGITS  = 10                                            ' the digits of the largest LONG
+    TENTHS          = 10                                            ' a size in megabytes is shown to tenths
+    MEGABYTE        = 1024 * 1024
+    VER_MAJOR_UNIT  = 1_00_00                                       ' OBJECT_VERSION: major * 10000 + minor * 100 + patch
+    VER_MINOR_UNIT  = 1_00
+    FLASH_BYTES     = (dfs.FS_LAST_BLOCK - dfs.FS_FIRST_BLOCK + 1) * flash.BLOCK_SIZE
+    FILES_OPEN      = 3                                             ' files open at one time: both declarations take it, so they are one driver
 
 OBJ { Objects Used by this Object }
 
     dfs         : "flash_fs_folders" | MAX_FLASH_BUFFERS = FILES_OPEN           ' the names and folders
     flash       : "flash_fs" | MAX_FILES_OPEN = FILES_OPEN                      ' the Flash Filesystem: mounting and every call on an open file
 
-PUB go() | status
-'' Erase and mount the flash, then run the demo on it
+VAR { the command line }
+
+    BYTE    lineText[LINE_BYTES]                                    ' the line as typed, kept whole for write
+    BYTE    wordText[LINE_BYTES]                                    ' the same line cut into words, each a zstring
+    BYTE    folderText[NAME_BYTES + 1]                              ' a folder from the root, built for move
+    LONG    wordAt[MAX_TOKENS]                                      ' where each word starts in the line
+    LONG    wordCount                                               ' the words in the line
+
+VAR { the serial link, shared with the serial cog }
+
+    BYTE    rxBuf[RX_BUF_SIZE]                                      ' characters received: the serial cog writes at the head
+    BYTE    txBuf[TX_BUF_SIZE]                                      ' characters to send: the serial cog sends from the tail
+    LONG    serialLink[LINK_LONGS]                                  ' the buffer indexes, the buffers' addresses and the bit timing
+
+PUB main() | command
+'' Start the terminal, wait for a key, then read and run commands
+
+' Local Variables:
+' @local command - the command the first word names
+
+    start_terminal()
+    wait_for_terminal()
+
+    tx(CH_CLEAR)
+    str(@"P2 Flash Filesystem Folder Demo")
+    nl()
+    str(@"- type 'help' for commands")
+    nl()
+    str(@"- type 'mount', then 'demo' to make sample folders and files")
+    nl()
+
+    repeat
+        show_prompt()
+        if get_line() > 0
+            split_words()
+            if wordCount > 0
+                lower_case(@wordText + wordAt[0])       ' commands are not case sensitive; names are
+                command := find_command(@wordText + wordAt[0])
+                run_command(command)
+
+PRI run_command(command)
+' Run the command the first word names.
+
+' @param command - its index in the command table, or CMD_UNKNOWN
+
+    case command
+        CMD_HELP:                   show_help()
+        CMD_VERSION:                show_version()
+        CMD_CLS, CMD_CLEAR:         do_cls()
+        CMD_MOUNT:                  do_mount()
+        CMD_UNMOUNT:                do_unmount()
+        CMD_FORMAT:                 do_format()
+        CMD_STATS:                  do_stats()
+        CMD_DIR, CMD_LS:            do_dir()
+        CMD_TREE:                   do_tree()
+        CMD_CD:                     do_cd()
+        CMD_PWD:                    do_pwd()
+        CMD_TYPE, CMD_CAT:          do_type()
+        CMD_WRITE:                  do_write()
+        CMD_REN, CMD_MV:            do_rename()
+        CMD_COPY, CMD_CP:           do_copy()
+        CMD_DEL, CMD_RM:            do_delete()
+        CMD_DEMO:                   do_demo()
+        CMD_SNUM, CMD_UID:          show_snum()
+        other:
+            tx("'")
+            str(word_pointer(0))
+            str(@"' is not recognized as a command")
+            nl()
+
+PRI show_help()
+' Show the commands.
+
+    if words_are(1, 1)
+        str(@textHelp)
+
+PRI show_version() | libVersion, objectVersion
+' Show the version of the flash driver and of the folder object.
+
+' Local Variables:
+' @local libVersion - the driver's version, one decimal digit each for major, minor and patch
+' @local objectVersion - the folder object's version, major * 10000 + minor * 100 + patch
+
+    if words_are(1, 1)
+        str(@"P2FFS ")
+        libVersion := flash.version()
+        dec(libVersion / (DECIMAL_BASE * DECIMAL_BASE))
+        tx(".")
+        dec(libVersion / DECIMAL_BASE // DECIMAL_BASE)
+        tx(".")
+        dec(libVersion // DECIMAL_BASE)
+        nl()
+        objectVersion := dfs.OBJECT_VERSION
+        str(@"Folders ")
+        dec(objectVersion / VER_MAJOR_UNIT)
+        tx(".")
+        dec(objectVersion / VER_MINOR_UNIT // (VER_MAJOR_UNIT / VER_MINOR_UNIT))
+        tx(".")
+        dec(objectVersion // VER_MINOR_UNIT)
+        nl()
+
+PRI do_cls()
+' Clear the terminal window.
+
+    if words_are(1, 1)
+        tx(CH_CLEAR)
+
+PRI do_mount() | status
+' Mount the flash.
+
+' Local Variables:
+' @local status - the status of mount()
+
+    if words_are(1, 1)
+        if flash.mounted()
+            str(@"P2FFS is already mounted")
+            nl()
+        else
+            status := flash.mount()
+            if status == dfs.SUCCESS
+                str(@"Mounted")
+                nl()
+            else
+                show_error(@"mounting flash", status)
+
+PRI do_unmount() | status
+' Commit every open file and unmount the flash.
+
+' Local Variables:
+' @local status - the status of unmount()
+
+    if words_are(1, 1) AND check_mount()
+        status := flash.unmount()
+        if status == dfs.SUCCESS
+            str(@"Unmounted")
+            nl()
+        else
+            show_error(@"unmounting flash", status)
+
+PRI do_format() | status
+' Erase every file on the flash, after the user agrees, and leave it mounted.
 
 ' Local Variables:
 ' @local status - the status of format()
 
-    status := flash.format()                            ' erases the filesystem area, then mounts it
-    if flash.mounted()
-        run_demo()
-    else
-        show_error(@"format()", status)
+    if words_are(1, 1)
+        if are_you_sure()
+            str(@"Formatting flash...")
+            nl()
+            status := flash.format()
+            if status == dfs.SUCCESS
+                str(@"Formatted and mounted")
+                nl()
+            else
+                show_error(@"formatting flash", status)
 
-PRI run_demo() | status, used, FREE, files
-' Build a small folder tree on the mounted flash, list it, then move, copy, rename and delete files
-' across folders, listing the tree after each change, and unmount.
+PRI do_stats() | used, FREE, files
+' Show the size of the flash, its block counts, its files and the current folder.
 
 ' Local Variables:
-' @local status - the status of a call
 ' @local used - the blocks in use
 ' @local free - the free blocks
-' @local files - the files on the whole flash
+' @local files - the files on the whole flash, in every folder
 
-' --- a file at the root
+    if words_are(1, 1) AND check_mount()
+        used, FREE, files := flash.stats()
+        str(@"P2FFS size... ")
+        dec(FLASH_BYTES)
+        str(@" (")
+        dec(FLASH_BYTES * TENTHS / MEGABYTE / TENTHS)
+        tx(".")
+        dec(FLASH_BYTES * TENTHS / MEGABYTE // TENTHS)
+        str(@"MB)")
+        nl()
+        show_count(@"Files........ ", files)
+        show_count(@"Blocks....... ", used + FREE)
+        show_count(@"- size....... ", flash.BLOCK_SIZE)
+        show_count(@"- used....... ", used)
+        show_count(@"- free....... ", FREE)
+        str(@"Folder....... ")
+        show_cwd()
+        nl()
 
-    write_text(@"readme.txt", @textReadme)
+PRI do_dir() | handle, p_entry, files, folders, total, FREE
+' List the files and subfolders of the current folder, or of the folder named, with their totals.
 
-    ' --- a folder holds no file yet: changing to it succeeds, and the first file there creates it
-    if change_to(@"logs/2026")
-        write_text(@"jan.txt", @textJan)                ' a relative name: stored as logs/2026/jan.txt
-        write_text(@"feb.txt", @textFeb)
-        write_text(@"/config/app.cfg", @textConfig)     ' an absolute name, wherever the current folder is
-        if change_to(@"..")                             ' up one folder, to logs
-            write_text(@"summary.txt", @textSummary)
+' Local Variables:
+' @local handle - the handle of the open directory, or the code that openDirectory() returned
+' @local p_entry - the entry readDirectoryHandle() returned, or 0 at the end
+' @local files - the files listed
+' @local folders - the subfolders listed
+' @local total - the bytes in the files listed
+' @local free - the free blocks on the flash
 
-    show_tree(@"After building the tree")
+    if words_are(1, 2) AND check_mount()
+        if wordCount == 2
+            handle := dfs.openDirectory(word_pointer(1))
+        else
+            handle := dfs.openDirectory(@".")           ' "." is the current folder
+        if handle < 0                                   ' a negative handle is an error code
+            show_error(@"opening the folder", handle)
+        else
+            str(@textDirHeader)
+            files := folders := total := 0
+            repeat
+                p_entry := dfs.readDirectoryHandle(handle)
+                if p_entry == 0
+                    quit                                ' the end of the folder, or a failure error() holds
+                if dfs.attributes() == dfs.DIR_ATTR_DIRECTORY
+                    str(@"   <DIR>    ")
+                    str(p_entry)
+                    tx("/")
+                    folders++
+                else
+                    dec_width(dfs.fileSize(), SIZE_WIDTH)
+                    str(@"    ")
+                    str(p_entry)
+                    total += dfs.fileSize()
+                    files++
+                nl()
+            if dfs.error() <> dfs.SUCCESS
+                show_error(@"listing the folder", dfs.error())
+            dfs.closeDirectoryHandle(handle)
+            nl()
+            _, FREE, _ := flash.stats()
+            dec_width(files, COUNT_WIDTH)
+            str(@" file(s)        ")
+            dec(total)
+            str(@" bytes")
+            nl()
+            dec_width(folders, COUNT_WIDTH)
+            str(@" folder(s)")
+            nl()
+            str(@"                    ")
+            dec(FREE * flash.BYTES_IN_HEAD_BLOCK)
+            str(@" bytes free")
+            nl()
 
-    ' --- directory() lists only the files directly in the current folder
-    DEBUG("Files directly in the current folder, from directory():")
-    show_current_files()
+PRI do_tree()
+' List every folder and file below the current folder, or below the folder named.
 
-    ' --- read a file back by its path from the root
-    show_file(@"/logs/2026/jan.txt")
+    if words_are(1, 2) AND check_mount()
+        if wordCount == 2
+            str(word_pointer(1))
+            nl()
+            list_folder(word_pointer(1), 1)
+        else
+            show_cwd()
+            nl()
+            list_folder(@".", 1)
 
-    ' --- rename() can give a file a name in another folder, which moves it there
-    status := dfs.rename(@"summary.txt", @"2026/summary.txt")
-    report(@"rename() summary.txt to 2026/summary.txt", status)
-
-    ' --- moveFile() keeps the bare name; its destination folder is from the root
-    status := dfs.moveFile(@"/config/app.cfg", @"settings")
-    report(@"moveFile() /config/app.cfg to settings", status)
-    if dfs.exists(@"/config/app.cfg")
-        DEBUG("  /config/app.cfg is still there")
-    else
-        DEBUG("  config held one file, so the folder is gone with it")
-
-    ' --- copyFile() names both files as paths
-    status := dfs.copyFile(@"2026/feb.txt", @"/backup/feb.txt")
-    report(@"copyFile() 2026/feb.txt to /backup/feb.txt", status)
-
-    show_tree(@"After the rename, the move and the copy")
-
-    ' --- a folder is gone with its last file
-    status := dfs.deleteFile(@"/backup/feb.txt")
-    report(@"deleteFile() /backup/feb.txt", status)
-
-    show_tree(@"After deleting the only file in backup")
-
-    used, FREE, files := flash.stats()
-    DEBUG("stats(): ", udec_(used), " blocks used, ", udec_(free), " free, ", udec_(files), " files on the whole flash")
-
-    status := flash.unmount()
-    report(@"unmount()", status)
-    DEBUG("Done")
-
-PRI change_to(p_folder) : bChanged | status, BYTE cwdText[NAME_BYTES + 1]
-' Change the calling cog's current folder and show it.
-
-' @param p_folder - address of a zstring containing the folder, "/"-separated
-' @returns bChanged - TRUE when the current folder changed
+PRI do_cd() | status
+' Change the current folder; with no folder named, show it.
 
 ' Local Variables:
 ' @local status - the status of changeDirectory()
-' @local cwdText - "/" and the current folder, from getcwd()
 
-    status := dfs.changeDirectory(p_folder)
-    bChanged := status == dfs.SUCCESS
-    if bChanged
-        DEBUG("changeDirectory(", zstr_(p_folder), "): the current folder is now ", zstr_(dfs.getcwd(@cwdText, NAME_BYTES + 1)))
+    if words_are(1, 2) AND check_mount()
+        if wordCount == 1
+            show_cwd()
+            nl()
+        else
+            status := dfs.changeDirectory(word_pointer(1))
+            if status <> dfs.SUCCESS
+                show_error(@"changing folder", status)
+
+PRI do_pwd()
+' Show the current folder.
+
+    if words_are(1, 1) AND check_mount()
+        show_cwd()
+        nl()
+
+PRI do_type() | p_name, handle, count, status, index, BYTE readBuf[READ_BYTES]
+' Show the text of a file.
+
+' Local Variables:
+' @local p_name - the file's name, "/"-separated
+' @local handle - the handle of the file, or the code that open() returned
+' @local count - the bytes read
+' @local status - the status of the read
+' @local index - the byte of readBuf being shown
+' @local readBuf - the bytes read
+
+    if words_are(2, 2) AND check_mount()
+        p_name := word_pointer(1)
+        if dfs.exists(p_name)
+            handle := dfs.open(p_name, "r")
+            if handle < 0
+                show_error(@"opening file", handle)
+            else
+                repeat
+                    count := flash.read(handle, @readBuf, READ_BYTES)
+                    status := flash.error()             ' E_END_OF_FILE: the last bytes are in readBuf
+                    index := 0
+                    repeat while index < count          ' count is 0 or a code at the end of the file
+                        if readBuf[index] == CH_LINEFEED
+                            nl()
+                        elseif readBuf[index] <> CH_RETURN
+                            tx(readBuf[index])
+                        index++
+                    if status <> dfs.SUCCESS
+                        quit
+                flash.close(handle)
+                nl()
+                if status <> flash.E_END_OF_FILE
+                    show_error(@"reading file", status)
+        else
+            str(@textNotFound)
+
+PRI do_write() | p_name, p_text
+' Write the rest of the line to a file, replacing any file of that name after the user agrees.
+
+' Local Variables:
+' @local p_name - the file's name, "/"-separated
+' @local p_text - the text: the line from the third word to its end, spaces kept
+
+    if words_are(3, ANY_WORDS) AND check_mount()
+        p_name := word_pointer(1)
+        p_text := @lineText + wordAt[2]
+        if dfs.exists(p_name)
+            str(@"Overwrite ")
+            str(p_name)
+            nl()
+            if are_you_sure()
+                write_file(p_name, p_text)
+        else
+            write_file(p_name, p_text)
+
+PRI do_rename() | p_old, p_new, status
+' Rename a file; a new name in another folder moves the file there, and a folder as the new name
+' moves the file into it, keeping its name.
+
+' Local Variables:
+' @local p_old - the file's name
+' @local p_new - its new name, or the folder to move it into
+' @local status - the status of rename()
+
+    if words_are(3, 3) AND check_mount()
+        p_old := word_pointer(1)
+        p_new := word_pointer(2)
+        if NOT dfs.exists(p_old)
+            str(@textNotFound)
+        elseif is_folder(p_new)
+            move_into(p_old, p_new)
+        elseif strcomp(p_old, p_new)
+            str(@"The names are the same")              ' same name: nothing to do
+            nl()
+        elseif dfs.exists(p_new)
+            str(p_new)
+            str(@" already exists")
+            nl()
+        else
+            status := dfs.rename(p_old, p_new)
+            if status <> dfs.SUCCESS
+                show_error(@"renaming file", status)
+
+PRI move_into(p_name, p_folder) | p_rooted, status
+' Move a file into a folder, keeping its name. A folder that does not start with "/" is taken
+' from the current folder: the demo gives moveFile() the folder from the root, as it needs.
+
+' @param p_name - address of a zstring containing the file's name
+' @param p_folder - address of a zstring containing the folder
+
+' Local Variables:
+' @local p_rooted - the folder from the root
+' @local status - the status of moveFile()
+
+    p_rooted := folder_from_root(p_folder)
+    if p_rooted == 0
+        str(@"The folder name is too long")
+        nl()
     else
-        show_error(@"changeDirectory()", status)
+        status := dfs.moveFile(p_name, p_rooted)
+        if status <> dfs.SUCCESS
+            show_error(@"moving file", status)
 
-PRI write_text(p_name, p_text) | handle, status
-' Write a zstring to a new file, replacing any file of that name, and show the name it was given.
+PRI is_folder(p_name) : bFolder | p_last, index, attr
+' Tell whether a name is a folder: written as one ("/", ".", "..", or ending in "/"), or holding
+' a file now, as stat() reports. A folder exists only while it holds a file, so a name written
+' as a file's that holds none is not one.
+
+' @param p_name - address of a zstring containing the name, "/"-separated
+' @returns bFolder - TRUE when the name is a folder
+
+' Local Variables:
+' @local p_last - the name's last segment
+' @local index - the character of the name being looked at
+' @local attr - what stat() reports for the name, or its code
+
+    p_last := p_name
+    index := 0
+    repeat while BYTE[p_name][index] <> 0
+        if BYTE[p_name][index] == "/"
+            p_last := p_name + index + 1
+        index++
+    if BYTE[p_last] == 0 OR strcomp(p_last, @".") OR strcomp(p_last, @"..")
+        bFolder := TRUE
+    else
+        attr := dfs.stat(p_name)
+        bFolder := attr > 0 AND (attr & dfs.DIR_ATTR_DIRECTORY) <> 0
+
+PRI do_copy() | p_src, p_dst, status
+' Copy a file to another name, in any folder, replacing a file of that name after the user agrees.
+
+' Local Variables:
+' @local p_src - the file to copy
+' @local p_dst - the name of the copy
+' @local status - the status of copyFile()
+
+    if words_are(3, 3) AND check_mount()
+        p_src := word_pointer(1)
+        p_dst := word_pointer(2)
+        if NOT dfs.exists(p_src)
+            str(@textNotFound)
+        elseif strcomp(p_src, p_dst)
+            str(@"The file cannot be copied onto itself")
+            nl()
+        else
+            status := dfs.SUCCESS
+            if dfs.exists(p_dst)
+                str(@"Overwrite ")
+                str(p_dst)
+                nl()
+                if are_you_sure()
+                    status := dfs.copyFile(p_src, p_dst)
+            else
+                status := dfs.copyFile(p_src, p_dst)
+            if status <> dfs.SUCCESS
+                show_error(@"copying file", status)
+
+PRI do_delete() | p_name, status
+' Delete a file. A folder is not deleted: it is gone when its last file is.
+
+' Local Variables:
+' @local p_name - the file's name
+' @local status - the status of deleteFile()
+
+    if words_are(2, 2) AND check_mount()
+        p_name := word_pointer(1)
+        if dfs.exists(p_name)
+            status := dfs.deleteFile(p_name)
+            if status <> dfs.SUCCESS
+                show_error(@"deleting file", status)
+        else
+            str(@textNotFound)
+
+PRI do_demo()
+' Write sample files into a small folder tree, by names from the root.
+
+    if words_are(1, 1) AND check_mount()
+        write_file(@"/readme.txt",       @textReadme)
+        write_file(@"/logs/2026/jan.txt", @textJan)
+        write_file(@"/logs/2026/feb.txt", @textFeb)
+        write_file(@"/logs/summary.txt", @textSummary)
+        write_file(@"/config/app.cfg",   @textConfig)
+        write_file(@"/notes/P2",         @textP2)
+        write_file(@"/notes/USA",        @textUsa)
+        write_file(@"/notes/Fruits",     @textFruits)
+
+PRI show_snum() | idHigh, idLow
+' Show the flash chip's 64-bit unique ID.
+
+' Local Variables:
+' @local idHigh - the high 32 bits of the ID
+' @local idLow - the low 32 bits of the ID
+
+    if words_are(1, 1) AND check_mount()
+        idHigh, idLow := flash.serial_number()
+        str(@"Flash SN/UID: ")
+        hex(idHigh, SN_DIGITS)
+        tx("_")
+        hex(idLow, SN_DIGITS)
+        nl()
+
+PRI write_file(p_name, p_text) | handle, length, status
+' Write a zstring to a file, replacing any file of that name, and show its size and name.
 
 ' @param p_name - address of a zstring containing the file's name, "/"-separated
 ' @param p_text - address of the zstring to write, without its terminator
 
 ' Local Variables:
 ' @local handle - the handle of the file, or the code that open() returned
+' @local length - the bytes to write
 ' @local status - the status of a call
 
+    length := strsize(p_text)
+    str(@"Writing ")
+    dec(length)
+    str(@" bytes to ")
+    str(p_name)
+    nl()
     handle := dfs.open(p_name, "w")
     if handle < 0                                       ' a negative handle is an error code
-        show_error(@"open() for write", handle)
+        show_error(@"opening file", handle)
     else
-        flash.write(handle, p_text, strsize(p_text))
+        flash.write(handle, p_text, length)
         status := flash.error()                         ' SUCCESS unless the write stopped short
         if status <> dfs.SUCCESS
-            show_error(@"write()", status)
+            show_error(@"writing file", status)
         status := flash.close(handle)                   ' the file reaches the flash at close()
         if status <> dfs.SUCCESS
-            show_error(@"close()", status)
-        else
-            DEBUG("wrote ", zstr_(p_name))
+            show_error(@"closing file", status)
 
-PRI show_file(p_name) | handle, count, status, BYTE readBuf[READ_BYTES]
-' Read a file back and show its text.
-
-' @param p_name - address of a zstring containing the file's name, "/"-separated
-
-' Local Variables:
-' @local handle - the handle of the file, or the code that open() returned
-' @local count - the bytes read
-' @local status - the status of the read
-' @local readBuf - the bytes read, made a zstring
-
-    handle := dfs.open(p_name, "r")
-    if handle < 0
-        show_error(@"open() for read", handle)
-    else
-        count := flash.read(handle, @readBuf, READ_BYTES - 1)
-        status := flash.error()                         ' E_END_OF_FILE: the file is shorter than the buffer
-        flash.close(handle)
-        if status <> dfs.SUCCESS AND status <> flash.E_END_OF_FILE
-            show_error(@"read()", status)
-        elseif count >= 0
-            readBuf[count] := 0                         ' make the bytes a zstring
-            DEBUG("read ", zstr_(p_name), ": ", zstr_(@readBuf))
-
-PRI show_current_files() | blockId, fileBytes, status, BYTE name[NAME_BYTES]
-' List the files directly in the calling cog's current folder with directory().
-
-' Local Variables:
-' @local blockId - the scan position directory() keeps between calls
-' @local fileBytes - the size of the file returned
-' @local status - the status of directory()
-' @local name - the bare name directory() returned
-
-    blockId := 0
-    repeat
-        status := dfs.directory(@blockId, @name, @fileBytes)
-        if status <> dfs.SUCCESS
-            show_error(@"directory()", status)
-            quit
-        if name[0] == 0
-            quit                                        ' an empty name: no file is left
-        DEBUG("  ", zstr_(@name), " ", udec_(fileBytes), " bytes")
-
-PRI show_tree(p_title)
-' List every folder and file on the flash, from the root down.
-
-' @param p_title - address of a zstring naming the moment the listing is taken
-
-    DEBUG(zstr_(p_title), ":")
-    list_folder(@"/", 1)
-
-PRI list_folder(p_folder, depth) | handle, p_entry, attr, fileBytes, p_indent, BYTE child[NAME_BYTES], BYTE path[NAME_BYTES]
+PRI list_folder(p_folder, depth) | handle, p_entry, attr, fileBytes, BYTE child[NAME_BYTES], BYTE path[NAME_BYTES]
 ' List one folder with openDirectory(), and each subfolder below it, indented by depth.
 
-' @param p_folder - address of a zstring containing the folder, from the root
-' @param depth - the folder's level below the root, which sets the indent
+' @param p_folder - address of a zstring containing the folder, "/"-separated
+' @param depth - the folder's level below the first one listed, which sets the indent
 
 ' Local Variables:
 ' @local handle - the handle of the open directory, or the code that openDirectory() returned
 ' @local p_entry - the entry readDirectoryHandle() returned, or 0 at the end
 ' @local attr - the entry's attribute: a file or a subfolder
 ' @local fileBytes - the entry's size
-' @local p_indent - the spaces in front of each entry of this folder
 ' @local child - the entry's name, kept before the next directory call replaces it
-' @local path - the subfolder's path from the root
+' @local path - the subfolder's path
 
-    p_indent := indent(depth)
     handle := dfs.openDirectory(p_folder)
     if handle < 0
-        show_error(@"openDirectory()", handle)
+        show_error(@"opening the folder", handle)
     else
         repeat
             p_entry := dfs.readDirectoryHandle(handle)
             if p_entry == 0
                 if dfs.error() <> dfs.SUCCESS                                   ' 0 is the end of the folder, or a failure
-                    show_error(@"readDirectoryHandle()", dfs.error())
+                    show_error(@"listing the folder", dfs.error())
                 quit
             attr := dfs.attributes()
             fileBytes := dfs.fileSize()
             bytemove(@child, p_entry, strsize(p_entry) + 1)                     ' a call in the subfolder replaces the entry
+            indent(depth)
+            str(@child)
             if attr == dfs.DIR_ATTR_DIRECTORY
-                DEBUG(zstr_(p_indent), zstr_(@child), "/")
+                tx("/")
+                nl()
                 if join_path(@path, p_folder, @child)
                     list_folder(@path, depth + 1)                               ' each level holds one directory handle
+                else
+                    indent(depth + 1)
+                    str(@"(a path below this folder is too long to list)")
+                    nl()
             else
-                DEBUG(zstr_(p_indent), zstr_(@child), " ", udec_(fileBytes), " bytes")
+                str(@"  ")
+                dec(fileBytes)
+                str(@" bytes")
+                nl()
         dfs.closeDirectoryHandle(handle)
 
 PRI join_path(p_dest, p_folder, p_name) : bJoined | folderLen, nameLen
-' Build "folder/name" from the root, leaving out a trailing "/" of either part.
+' Build "folder/name", leaving out a trailing "/" of either part.
 
-' @param p_dest - address of a buffer of NAME_BYTES bytes for the zstring
-' @param p_folder - address of a zstring containing the folder, from the root
+' @param p_dest - address of a buffer of NAME_BYTES + 1 bytes for the zstring
+' @param p_folder - address of a zstring containing the folder
 ' @param p_name - address of a zstring containing the name in it
-' @returns bJoined - TRUE when the path fits in a stored name
+' @returns bJoined - TRUE when the path fits in a stored name and its leading "/"
 
 ' Local Variables:
 ' @local folderLen - the characters of the folder, without a trailing "/"
@@ -260,44 +658,428 @@ PRI join_path(p_dest, p_folder, p_name) : bJoined | folderLen, nameLen
         BYTE[p_dest][folderLen] := "/"
         bytemove(p_dest + folderLen + 1, p_name, nameLen)
         BYTE[p_dest][folderLen + 1 + nameLen] := 0
+
+PRI folder_from_root(p_folder) : p_rooted | cwdLen
+' Return a folder as a path from the root: as it is when it starts with "/", else below the
+' calling cog's current folder.
+
+' @param p_folder - address of a zstring containing the folder
+' @returns p_rooted - address of the folder from the root, or 0 when it is too long
+
+' Local Variables:
+' @local cwdLen - the characters of the current folder
+
+    if BYTE[p_folder][0] == "/"
+        p_rooted := p_folder
     else
-        DEBUG("  (a path below ", zstr_(p_folder), " is too long to list)")
+        dfs.getcwd(@folderText, NAME_BYTES + 1)                                           ' "/" and the current folder
+        cwdLen := strsize(@folderText) - 1
+        p_rooted := 0
+        if join_path(@folderText + 1, @folderText + 1, p_folder)
+            if cwdLen == 0
+                bytemove(@folderText + 1, @folderText + 2, strsize(@folderText + 2) + 1)  ' the root has no folder before "/"
+            p_rooted := @folderText
 
-PRI indent(depth) : p_spaces
-' Return a zstring of spaces for a listing level.
+PRI indent(depth)
+' Write the spaces for a tree level.
 
-' @param depth - the level below the root
-' @returns p_spaces - address of a zstring of INDENT_STEP spaces per level, at most the whole of spaces
+' @param depth - the level below the first folder listed
 
-    p_spaces := @spaces + strsize(@spaces) - ((depth * INDENT_STEP) <# strsize(@spaces))
+    repeat depth * INDENT_STEP
+        tx(CH_SPACE)
 
-PRI report(p_what, status)
-' Show that a call succeeded, or why it failed.
+PRI show_cwd() | BYTE cwdText[NAME_BYTES + 1]
+' Write the calling cog's current folder from the root.
 
-' @param p_what - address of a zstring describing the call
-' @param status - the status the call returned
+' Local Variables:
+' @local cwdText - "/" and the current folder
 
-    if status == dfs.SUCCESS
-        DEBUG(zstr_(p_what), ": done")
-    else
-        show_error(p_what, status)
+    str(dfs.getcwd(@cwdText, NAME_BYTES + 1))
 
-PRI show_error(p_caller, errorCode)
-' Show a failed call and the text of its code.
+PRI show_prompt()
+' Write the prompt: the current folder, once the flash is mounted.
 
-' @param p_caller - address of a zstring naming the call
+    nl()
+    str(@"P2FFS")
+    if flash.mounted()
+        tx(":")
+        show_cwd()
+    str(@"> ")
+
+PRI show_count(p_label, count)
+' Write a label and a count on a line of their own.
+
+' @param p_label - address of the label's zstring
+' @param count - the count
+
+    str(p_label)
+    dec(count)
+    nl()
+
+PRI show_error(p_doing, errorCode)
+' Write what failed and the text of its code.
+
+' @param p_doing - address of a zstring naming what was being done
 ' @param errorCode - the code the call returned
 
-    DEBUG("Error in ", zstr_(p_caller), ": ", zstr_(dfs.string_for_error(errorCode)))
+    str(@"Error ")
+    str(p_doing)
+    str(@": ")
+    str(dfs.string_for_error(errorCode))
+    str(@" (")
+    dec(errorCode)
+    tx(")")
+    nl()
 
-DAT { file contents and the listing indent }
+PRI check_mount() : bMounted
+' Tell whether the flash is mounted, and say so when it is not.
 
-    textReadme      BYTE    "Start here.", 0
+' @returns bMounted - TRUE when it is mounted
+
+    bMounted := flash.mounted()
+    if NOT bMounted
+        str(@textNotMounted)
+
+PRI words_are(fewest, most) : bFits
+' Tell whether the line holds an allowed number of words, and say so when it does not.
+
+' @param fewest - the fewest words the command takes, itself included
+' @param most - the most words it takes
+' @returns bFits - TRUE when the count is in range
+
+    bFits := wordCount >= fewest AND wordCount <= most
+    if NOT bFits
+        str(@textSyntax)
+
+PRI are_you_sure() : bYes | count, charValue, BYTE answer[ANSWER_CHARS + 1]
+' Ask the user to confirm, and tell whether the answer is "y" or "yes", in any case.
+
+' @returns bYes - TRUE when the user agreed
+
+' Local Variables:
+' @local count - the characters of the answer
+' @local charValue - the character typed
+' @local answer - the answer, lower case
+
+    str(@"Are you sure? [y/n] ")
+    bytefill(@answer, 0, ANSWER_CHARS + 1)
+    count := 0
+    repeat
+        charValue := rx()
+        if charValue == CH_BACKSPACE OR charValue == CH_DELETE
+            if count > 0
+                erase_char()
+                answer[--count] := 0
+        elseif charValue == CH_RETURN OR charValue == CH_SPACE OR charValue == CH_TAB
+            nl()
+            quit
+        elseif count < ANSWER_CHARS AND charValue >= CH_FIRST_PRINT AND charValue <= CH_LAST_PRINT
+            tx(charValue)
+            answer[count++] := to_lower(charValue)
+    bYes := strcomp(@answer, @"yes") OR strcomp(@answer, @"y")
+
+PRI get_line() : length | charValue
+' Read a line from the terminal, echoing it, until Return. Backspace erases; a tab is a space.
+
+' @returns length - the characters in the line
+
+' Local Variables:
+' @local charValue - the character typed
+
+    length := 0
+    repeat
+        charValue := rx()
+        if charValue == CH_TAB
+            charValue := CH_SPACE
+        if charValue == CH_RETURN
+            nl()
+            quit
+        elseif charValue == CH_BACKSPACE OR charValue == CH_DELETE
+            if length > 0
+                erase_char()
+                length--
+        elseif length < LINE_BYTES - 1 AND charValue >= CH_FIRST_PRINT AND charValue <= CH_LAST_PRINT
+            tx(charValue)
+            lineText[length++] := charValue
+    lineText[length] := 0
+
+PRI split_words() | index, bInWord
+' Cut the line into words at spaces, keeping the first MAX_TOKENS. The line itself is kept whole.
+
+' Local Variables:
+' @local index - the character of the line being looked at
+' @local bInWord - TRUE while inside a word
+
+    bytemove(@wordText, @lineText, LINE_BYTES)
+    wordCount := 0
+    bInWord := FALSE
+    index := 0
+    repeat while wordText[index] <> 0
+        if wordText[index] == CH_SPACE
+            wordText[index] := 0
+            bInWord := FALSE
+        elseif NOT bInWord
+            bInWord := TRUE
+            if wordCount < MAX_TOKENS
+                wordAt[wordCount] := index
+            wordCount++
+        index++
+
+PRI word_pointer(wordIndex) : p_word
+' Return the address of a word of the line.
+
+' @param wordIndex - the word, 0 for the command
+' @returns p_word - address of the word's zstring
+
+    p_word := @wordText + wordAt[wordIndex]
+
+PRI find_command(p_word) : command | p_entry
+' Find a word in the command table.
+
+' @param p_word - address of the word, lower case
+' @returns command - its index in the table, or CMD_UNKNOWN
+
+' Local Variables:
+' @local p_entry - the table word being compared
+
+    command := CMD_UNKNOWN
+    p_entry := @textCommands
+    repeat while BYTE[p_entry] <> 0
+        command++
+        if strcomp(p_word, p_entry)
+            quit
+        p_entry += strsize(p_entry) + 1
+    if BYTE[p_entry] == 0
+        command := CMD_UNKNOWN                          ' the end of the table: no word matched
+
+PRI lower_case(p_word)
+' Make a word lower case in place.
+
+' @param p_word - address of the word
+
+    repeat strsize(p_word)
+        BYTE[p_word] := to_lower(BYTE[p_word])
+        p_word++
+
+PRI to_lower(charValue) : lowerValue
+' Return a character in lower case.
+
+' @param charValue - the character
+' @returns lowerValue - its lower case, or the character when it is not an upper-case letter
+
+    lowerValue := charValue
+    if charValue >= "A" AND charValue <= "Z"
+        lowerValue += CASE_OFFSET
+
+PRI start_terminal()
+' Start the serial cog, which runs the terminal's link through a receive and a transmit buffer.
+
+    longfill(@serialLink, 0, LINK_LONGS)
+    serialLink[LINK_RX_BUF] := @rxBuf
+    serialLink[LINK_TX_BUF] := @txBuf
+    serialLink[LINK_TIMING] := (muldiv64(clkfreq, $1_0000, BR_TERM) & $FFFF_FC00) | (UART_BITS - 1)
+    COGINIT(COGEXEC_NEW, @serialCog, @serialLink)
+
+PRI wait_for_terminal()
+' Discard anything received, then wait for a key, so the terminal is open before the first text.
+
+    serialLink[LINK_RX_TAIL] := serialLink[LINK_RX_HEAD]
+    rx()
+
+PRI rx() : charValue | tail
+' Wait for a character from the terminal and return it.
+
+' @returns charValue - the character
+
+' Local Variables:
+' @local tail - where the character is in the receive buffer
+
+    tail := serialLink[LINK_RX_TAIL]
+    repeat while tail == serialLink[LINK_RX_HEAD]
+    charValue := rxBuf[tail]
+    serialLink[LINK_RX_TAIL] := (tail + 1) // RX_BUF_SIZE
+
+PRI tx(charValue) | head
+' Put a character in the transmit buffer, waiting while it is full.
+
+' @param charValue - the character
+
+' Local Variables:
+' @local head - where the character goes in the transmit buffer
+
+    head := serialLink[LINK_TX_HEAD]
+    repeat while (head + 1) // TX_BUF_SIZE == serialLink[LINK_TX_TAIL]
+    txBuf[head] := charValue
+    serialLink[LINK_TX_HEAD] := (head + 1) // TX_BUF_SIZE
+
+PRI str(p_text)
+' Send a zstring to the terminal; each CR in it ends a line.
+
+' @param p_text - address of the zstring
+
+    repeat strsize(p_text)
+        tx(BYTE[p_text++])
+
+PRI nl()
+' End a line.
+
+    tx(CH_RETURN)
+
+PRI erase_char()
+' Erase the last character typed.
+
+    tx(CH_BACKSPACE)
+    tx(CH_SPACE)
+    tx(CH_BACKSPACE)
+
+PRI dec(value) | divisor, bStarted
+' Send a number in decimal.
+
+' @param value - the number
+
+' Local Variables:
+' @local divisor - the place being sent
+' @local bStarted - TRUE once a nonzero digit was sent
+
+    if value < 0
+        tx("-")
+        value := -value
+    divisor := 1_000_000_000
+    bStarted := FALSE
+    repeat MAX_DEC_DIGITS
+        if value / divisor > 0 OR bStarted OR divisor == 1
+            tx("0" + value / divisor)
+            bStarted := TRUE
+        value //= divisor
+        divisor /= DECIMAL_BASE
+
+PRI dec_width(value, width) | digits, scaled
+' Send a number in decimal, right-aligned in a field.
+
+' @param value - the number, 0 or more
+' @param width - the characters of the field
+
+' Local Variables:
+' @local digits - the digits of the number
+' @local scaled - the number, divided down to count its digits
+
+    digits := 1
+    scaled := value / DECIMAL_BASE
+    repeat while scaled > 0
+        digits++
+        scaled /= DECIMAL_BASE
+    repeat (width - digits) #> 0
+        tx(CH_SPACE)
+    dec(value)
+
+PRI hex(value, digits)
+' Send a number in hexadecimal.
+
+' @param value - the number
+' @param digits - the hex digits to send, from the lowest
+
+    repeat digits
+        tx(lookupz((value >> (--digits * HEX_DIGIT_BITS)) & HEX_DIGIT_MASK : "0".."9", "A".."F"))
+
+DAT { help, commands and messages }
+
+    textHelp        BYTE    "  help            show this help        dir, ls [folder]                      list a folder", CH_RETURN
+                    BYTE    "  version         show the versions     tree [folder]                         list folders below", CH_RETURN
+                    BYTE    "  cls, clear      clear the screen      cd [folder]                           go to or show folder", CH_RETURN
+                    BYTE    "  mount           mount the flash       pwd                                   show current folder", CH_RETURN
+                    BYTE    "  unmount         commit and unmount    type, cat {filename}                  show a file", CH_RETURN
+                    BYTE    "  format          format the flash      write {filename} {text...}            write text to a file", CH_RETURN
+                    BYTE    "  stats           show statistics       ren, mv {filename} {newname|folder}   rename or move a file", CH_RETURN
+                    BYTE    "  snum, uid       show serial number    copy, cp {srcfile} {destfile}         copy a file", CH_RETURN
+                    BYTE    "  demo            make demo files       del, rm {filename}                    delete a file", CH_RETURN
+                    BYTE    CH_RETURN
+                    BYTE    "  Names are /-separated: from the root when they start with /, else from the current folder;", CH_RETURN
+                    BYTE    "  .. is the folder above. A folder exists while it holds a file: make one by writing a file", CH_RETURN
+                    BYTE    "  in it after cd, or by mv of a file to it with a / at the end. It is gone with its last file.", CH_RETURN
+                    BYTE    "  Arguments: {required} [optional]", CH_RETURN
+                    BYTE    0
+
+    ' the command words, each with its zero, in the order of the CMD_ constants; a second zero ends the table
+    textCommands    BYTE    "help", 0, "version", 0, "cls", 0, "clear", 0, "mount", 0, "unmount", 0
+                    BYTE    "format", 0, "stats", 0, "dir", 0, "ls", 0, "tree", 0, "cd", 0, "pwd", 0
+                    BYTE    "type", 0, "cat", 0, "write", 0, "ren", 0, "mv", 0, "copy", 0
+                    BYTE    "cp", 0, "del", 0, "rm", 0, "demo", 0, "snum", 0, "uid", 0
+                    BYTE    0
+
+    textDirHeader   BYTE    "    Size    Name", CH_RETURN
+                    BYTE    "--------    --------------------------------", CH_RETURN, 0
+
+    textNotMounted  BYTE    "Flash not mounted", CH_RETURN, 0
+    textNotFound    BYTE    "The system cannot find the file specified", CH_RETURN, 0
+    textSyntax      BYTE    "The syntax of the command is incorrect", CH_RETURN, 0
+
+DAT { demo file contents }
+
+    textReadme      BYTE    "Start here. Type 'tree /' to see every folder.", 0
     textJan         BYTE    "January readings.", 0
     textFeb         BYTE    "February readings.", 0
-    textConfig      BYTE    "rate=10", 0
     textSummary     BYTE    "Two months logged.", 0
-    spaces          BYTE    "                ", 0
+    textConfig      BYTE    "rate=10", 0
+    textP2          BYTE    "Propeller 2 from Parallax", 0
+    textUsa         BYTE    "Made in the United States of America", 0
+    textFruits      BYTE    "Apples, Oranges, Pears", 0
+
+DAT { the serial cog }
+
+' Started with PTRA at serialLink. It loops: a character received goes into the receive buffer at
+' its head (a full buffer drops the oldest characters), and once the transmit pin is not busy, the
+' character at the transmit buffer's tail goes to the pin.
+
+                ALIGNL                                      ' the cog code follows byte data
+                ORG
+serialCog       RDLONG      bitClocks, ptra[LINK_TIMING]
+                RDLONG      rxBase, ptra[LINK_RX_BUF]
+                RDLONG      txBase, ptra[LINK_TX_BUF]
+                WRPIN       rxMode, #PGM_RX
+                WXPIN       bitClocks, #PGM_RX
+                DIRH        #PGM_RX
+                WRPIN       txMode, #PGM_TX
+                WXPIN       bitClocks, #PGM_TX
+                DIRH        #PGM_TX
+
+uartLoop        CALL        #rxSerial
+                CALL        #txSerial
+                JMP         #uartLoop
+
+rxSerial        TESTP       #PGM_RX             wc                  ' a character received?
+    if_nc       RET
+                RDPIN       pinChar, #PGM_RX
+                SHR         pinChar, #RX_DATA_SHIFT
+                RDLONG      bufIndex, ptra[LINK_RX_HEAD]
+                MOV         bufAddr, rxBase
+                ADD         bufAddr, bufIndex
+                WRBYTE      pinChar, bufAddr                        ' rxBuf[head] := the character
+                INCMOD      bufIndex, #RX_BUF_SIZE - 1
+    _ret_       WRLONG      bufIndex, ptra[LINK_RX_HEAD]
+
+txSerial        RDPIN       bufAddr, #PGM_TX    wc                  ' the busy flag into C
+    if_c        RET
+                RDLONG      bufIndex, ptra[LINK_TX_TAIL]
+                RDLONG      bufAddr, ptra[LINK_TX_HEAD]
+                CMP         bufAddr, bufIndex   wz                  ' a character to send?
+    if_z        RET
+                MOV         bufAddr, txBase
+                ADD         bufAddr, bufIndex
+                RDBYTE      pinChar, bufAddr                        ' the character at txBuf[tail]
+                WYPIN       pinChar, #PGM_TX
+                INCMOD      bufIndex, #TX_BUF_SIZE - 1
+    _ret_       WRLONG      bufIndex, ptra[LINK_TX_TAIL]
+
+rxMode          LONG    P_ASYNC_RX
+txMode          LONG    P_ASYNC_TX | P_OE
+
+                bitClocks   RES     1                               ' the bit period and word size
+                rxBase      RES     1                               ' the address of rxBuf
+                txBase      RES     1                               ' the address of txBuf
+                pinChar     RES     1                               ' the character moved
+                bufIndex    RES     1                               ' a buffer's head or tail
+                bufAddr     RES     1                               ' a buffer address, or a scratch value
+                FIT     $1F0
 
 CON { license }
 

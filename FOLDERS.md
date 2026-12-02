@@ -13,7 +13,7 @@ On this Page:
 
 - [What the object is](#what-the-object-is) - what it adds to flash_fs, and what it leaves to the driver
 - [Adding the object](#adding-the-object) - the two files, the OBJ lines and the mount
-- [A first program](#a-first-program) - mount, write a file in a folder, read it back, list a folder, and the two folder demos
+- [A first program](#a-first-program) - mount, write a file in a folder, read it back, list a folder, and the folder example and demo
 - [Paths](#paths) - absolute and relative forms, `.` and `..`, the 127-character limit and the current folder
 - [Folders](#folders) - what a folder is on a flash that stores files only, and what `stat()` tells
 - [A name is a file or a folder](#a-name-is-a-file-or-a-folder) - the rule, the two codes and the calls it checks
@@ -60,7 +60,7 @@ The object's own version is the constant `OBJECT_VERSION`, 2_02_00 (2.2.0). The 
 
 ## Adding the object
 
-1. **Get the two files.** Download **flash_fs_folders.zip** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases) and copy the **flash_fs_folders.spin2** and **flash_fs.spin2** it holds into your project. The zip also holds both interface documents and the two folder demos.
+1. **Get the two files.** Download **flash_fs_folders.zip** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases) and copy the **flash_fs_folders.spin2** and **flash_fs.spin2** it holds into your project. The zip also holds both interface documents and the interactive folder demo.
 2. **Declare both objects** in your top-level file, from one shared constant for the number of files that can be open:
 
    ```spin2
@@ -156,11 +156,11 @@ PRI showError(pCaller, errorCode)
 
 Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps your files.
 
-The [folder demo](flash_fs_folders_demo.spin2) takes the next steps in one run: it builds a small folder tree, lists every folder, and renames, moves, copies and deletes files between folders. It erases the flash first.
+The [folder example](examples/flash_fs_folders_example.spin2) takes the next steps in one run: it builds a small folder tree, lists every folder, and renames, moves, copies and deletes files between folders. It erases the flash first.
 
-The [folder shell](flash_fs_folders_shell.spin2) lets you try each step yourself. It is an interactive terminal at 230,400 baud on the programming port, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount` added. Its `mv` works as on Unix: to a new name, to a name in another folder, or into a folder, keeping the file's name. A name ending in `/` is a folder, even one that holds no file yet. The prompt shows the current folder. Type `help`, then `mount`, then `demo` to write a small tree of folders and files, and try `tree /`, `cd logs/2026`, `dir` and `mv feb.txt /archive/`.
+The [folder demo](flash_fs_folders_demo.spin2) lets you try each step yourself. It is an interactive terminal at 230,400 baud on the programming port, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount` added. Its `mv` works as on Unix: to a new name, to a name in another folder, or into a folder, keeping the file's name. A name ending in `/` is a folder, even one that holds no file yet. The prompt shows the current folder. Type `help`, then `mount`, then `demo` to write a small tree of folders and files, and try `tree /`, `cd logs/2026`, `dir` and `mv feb.txt /archive/`.
 
-The shell changes nothing on the flash until a command does: `format` erases every file, after it asks.
+The demo changes nothing on the flash until a command does: `format` erases every file, after it asks.
 
 To list a folder, open it, read entries until `readDirectoryHandle()` returns 0, and close it. A subfolder is an entry of its own, listed once however many files lie in it. A return of 0 is the end of the folder or a failure, and `error()` tells which:
 
@@ -397,8 +397,8 @@ The same measurement, program by program:
 | Both objects, defaults (2 open files) | 1 | 39,792 | 24 | 39,816 |
 | Both objects, `FILES_OPEN` = 3 in both declarations | 1 | 44,056 | 24 | 44,080 |
 | Both objects, 3 open files on the object and 2 on the driver (mismatched) | 2 | 77,652 | 24 | 77,676 |
-| The folder shell, `flash_fs_folders_shell.spin2` | 1 | 50,160 | 988 | 51,148 |
-| The folder demo, `flash_fs_folders_demo.spin2` | 1 | 45,412 | 24 | 45,436 |
+| The folder demo, `flash_fs_folders_demo.spin2` | 1 | 50,160 | 988 | 51,148 |
+| The folder example, `examples/flash_fs_folders_example.spin2` | 1 | 45,412 | 24 | 45,436 |
 
 Declaring the object beside the driver adds 6,152 bytes of code and DAT and 12 bytes of VAR, at either open-file count. The two declarations of the driver are one image, so a program that agrees holds one driver. The mismatched build holds a whole second copy of it. A listing takes no driver handle and no 4 KB buffer; the listing table is part of the object's DAT.
 

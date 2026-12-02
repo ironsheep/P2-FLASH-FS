@@ -11,9 +11,9 @@ Folders over the flash, `sync()`, and the rule that a name is a file or a folder
 - `MAX_OPEN_DIRS` (default 3) sets how many listings can be open at one time. A listing handle is its own kind of handle and takes no driver handle
 - `sync()` commits every file open for writing, as `flush()` does for one, and leaves each open. It goes on past a file that fails and returns the first failure
 - New error codes: `E_NOT_A_DIR` (-22) and `E_NOT_A_FILE` (-23)
-- `flash_fs_folders_shell.spin2`: an interactive terminal demo of folders, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount`. Its `mv` renames a file or moves it into a folder, as on Unix. The prompt shows the current folder
-- `flash_fs_folders_demo.spin2`: a short demo that builds a folder tree, lists it, and moves, copies and renames files between folders
-- Each release offers two zips, each with a `_README_.txt` listing its files, the CHANGELOG, the copyright and the license. `cgsm_flash_file_demo.zip` holds the driver, its interface document and Jon McPhalen's interactive demo. `flash_fs_folders.zip` holds the driver, the folder object, both interface documents and the two folder demos
+- `flash_fs_folders_demo.spin2`: an interactive terminal demo of folders, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount`. Its `mv` renames a file or moves it into a folder, as on Unix. The prompt shows the current folder
+- `examples/flash_fs_folders_example.spin2`: a short example program that builds a folder tree, lists it, and moves, copies and renames files between folders
+- Each release offers two zips, each with a `_README_.txt` listing its files, the CHANGELOG, the copyright and the license. `cgsm_flash_file_demo.zip` holds the driver, its interface document and Jon McPhalen's interactive demo. `flash_fs_folders.zip` holds the driver, the folder object, both interface documents and the folder demo
 
 ### Improvements
 

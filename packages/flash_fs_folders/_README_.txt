@@ -1,4 +1,4 @@
-flash_fs_folders - the Flash FS driver, the folder object and their demos
+flash_fs_folders - the Flash FS driver, the folder object and its demo
 Release v2.2.0
 
 The flash filesystem for the 16 MB flash chip on the P2 Edge Module, with the folder
@@ -7,8 +7,7 @@ and folder listings, with the folder calls of the dual SD/flash driver's flash A
 driver mounts the flash and does every call on an open file.
 
 Files:
-  flash_fs_folders_shell.spin2  an interactive terminal demo: the top-level file to run
-  flash_fs_folders_demo.spin2   a short demo that writes to the debug window
+  flash_fs_folders_demo.spin2   an interactive terminal demo: the top-level file to run
   flash_fs_folders.spin2        the folder object
   flash_fs_folders.txt          the folder object's interface: every method, constant
                                 and error code
@@ -30,15 +29,14 @@ Your program mounts the flash and reads and writes open files through flash_fs, 
 files and folders through flash_fs_folders: its open() returns the driver's handle. With
 the same counts on both declarations the compiler builds one driver.
 
-To run the interactive demo: compile flash_fs_folders_shell.spin2 and download it to the
+To run the interactive demo: compile flash_fs_folders_demo.spin2 and download it to the
 P2 Edge, then open a terminal at 230,400 baud on the programming port and press a key.
 Type "help" for the commands, "mount" to mount the flash, then "demo" to write a small
 tree of folders and files. It has the commands of the flash-only demo, and cd, pwd, tree,
 write and unmount. Its mv renames a file, or moves it to another folder or into a folder.
 The prompt shows the current folder.
 
-To run the short demo: compile flash_fs_folders_demo.spin2 with debug enabled and run it.
-It erases the filesystem area of the flash first.
+A short example program, examples/flash_fs_folders_example.spin2, is in the repository.
 
 "format" erases every file in the filesystem area of the flash.
 

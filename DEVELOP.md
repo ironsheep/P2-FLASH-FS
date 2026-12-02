@@ -33,7 +33,7 @@ Every time you wish to start a project using the flash filesystem you will want 
 | Release zip | Download it for |
 | --- | --- |
 | `cgsm_flash_file_demo.zip` | The driver alone, with Jon McPhalen's interactive demo |
-| `flash_fs_folders.zip` | Folders: the driver and the folder object, **flash_fs_folders.spin2**, with its interface document and two folder demos |
+| `flash_fs_folders.zip` | Folders: the driver and the folder object, **flash_fs_folders.spin2**, with its interface document and the interactive folder demo |
 
 The folder object needs `flash_fs.spin2` beside it, and [Adding the object](FOLDERS.md#adding-the-object) takes you from there.
 
@@ -184,7 +184,7 @@ Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps y
 
 Now that your filesystem is mounted you are free to do normal file operations. The filesystem API is very similar to the ANSI-C file handling API so this all should feel pretty natural to you. Where it differs, [Differences from ANSI C](USING.md#differences-from-ansi-c) says how and why. The driver does not check some things, such as another user of the flash pins, and the README lists them under [Known limits](README.md#known-limits).
 
-Review the [Flash FS Object I/F Documentation](flash_fs.txt) then start reading and writing files! With the folder object, its [Object I/F Documentation](flash_fs_folders.txt), the [folder shell](flash_fs_folders_shell.spin2) and the [folder demo](flash_fs_folders_demo.spin2) are the next steps.
+Review the [Flash FS Object I/F Documentation](flash_fs.txt) then start reading and writing files! With the folder object, its [Object I/F Documentation](flash_fs_folders.txt), the [folder demo](flash_fs_folders_demo.spin2) and the [folder example](examples/flash_fs_folders_example.spin2) are the next steps.
 
 That's all there is to it! Please Enjoy!
 
