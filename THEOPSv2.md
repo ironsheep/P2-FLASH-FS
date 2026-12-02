@@ -33,6 +33,7 @@ On this Page:
 - [Names and folders [N]](#names-and-folders-n) - a name is a file or a folder, never both, and how a new name is checked
 - [Locking: how cogs share the filesystem [K]](#locking-how-cogs-share-the-filesystem-k) - one hub lock, held for each call
 - [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
+- [Damaged blocks [C]](#damaged-blocks-c) - the CRC checked each time a block is loaded
 - [Something missing?](#something-missing) - tell us what else you would like explained
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
 
@@ -461,7 +462,7 @@ A mount builds the tables from the flash and frees every handle. A filesystem th
 Our wear leveling is accomplished by two mechanisms:
 
 1. The first is by how we choose a block to be allocated. We randomly pick a block from within the entire flash filesystem space, skipping blocks that are `B_TEMP` (taken by a writer and not yet activated, so never moved). The pick is made first; the free blocks are counted only as far as the pick needs.
-2. The 2nd mechanism then ensures the leveling. Once the new location is randomly determined then if the block is already in use (`B_HEAD` or `B_BODY`) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves.
+2. The 2nd mechanism then ensures the leveling. Once the new location is randomly determined then if the block is already in use (`B_HEAD` or `B_BODY`) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves. The block to be moved is read whole and its CRC checked first. A block that fails is never copied: it stays where it is, the free block chosen for its copy takes the new content instead, and the next mount() removes the file that holds it (see [Damaged blocks [C]](#damaged-blocks-c)).
 
 A block that is picked and is free is taken at once when no spare block is asked for. A block written when a next block must follow it asks for one spare free block, so the block after it can be written. The spare is not held for the handle: another call can take it first, and the close() of a file whose last block then finds none is described under sequential writing. When too few blocks are free the result is `E_DRIVE_FULL` and no table and no block is changed.
 
@@ -497,6 +498,15 @@ The tables, the handle arrays and the block buffers are in DAT, shared by every 
 ## Device faults [D]
 
 A flash erase or program that the chip does not finish within the bound (1 second, set against the datasheet's 400 ms maximum for a 4 KB erase and 3 ms for a page program) is a device fault, as is a request to program a block outside the filesystem. The call that finds it returns `E_FLASH_TIMEOUT`, and the filesystem is left unmounted: every handle is freed with no commit, and every later call returns `E_NOT_MOUNTED` until mount() or format() is called. Nothing already written is undone, so the flash is as a power loss at that step would leave it, and the next mount() recovers it: it keeps the older or the newer of two copies, and cancels blocks no file reaches. Data a handle held that had not been written to the flash is lost, in every open file. mount() waits for the chip to finish any erase or program a failed wait left running before it reads a block.
+
+## Damaged blocks [C]
+
+Every block carries a CRC32 of its first 4,092 bytes. mount() checks it on every active block and cancels a block that fails, as [M1] describes. A block can also go bad after the mount, and a block rewritten from a damaged copy would be given a fresh CRC that matches, so the damage could never be found again. The driver therefore checks the CRC each time a call loads a whole block of a file from the flash:
+
+- a read, a seek, `open()` for reading, appending or "r+", a rewrite in "r+" or "w+", the commit of a "w+" file, rename() and the trim of a circular file each return `E_BAD_BLOCK` (-24) when the block fails, and change nothing on the flash. A read handle stays open at the position before the bad block, and a seek leaves the position where it was;
+- the wear-leveling move leaves a failing block where it is, as described under [L].
+
+A damaged block is never copied or rewritten, so it stays detectable: the next mount() cancels it, removes the file that holds it, and returns `E_BAD_BLOCKS_REMOVED`. A call that reads only part of a block (a name lookup, a file size, a listing) does not check the CRC.
 
 ## Something missing?
 

@@ -10,7 +10,7 @@
 ''   E-mail..... stephen@ironsheep.biz
 ''   Version.... 2.2.0
 ''   Started.... AUG 2023
-''   Updated.... 28 NOV 2026
+''   Updated.... 02 DEC 2026
 ''
 '' ================================================================================================
 ''
@@ -47,6 +47,13 @@
 '' mount(), format() and can_mount() check the configuration first, before they take the lock or
 '' touch the flash: E_NO_HANDLE when MAX_FILES_OPEN is below 1, E_BAD_HANDLE when HANDLE_BASE
 '' is not 0 or 1.
+''
+'' A call that loads a whole block of a file from the flash checks the block's CRC before it uses
+'' the block. A block that fails gives E_BAD_BLOCK, and the call changes nothing on the flash: the
+'' file stays as it is, and the next mount() removes it and reports E_BAD_BLOCKS_REMOVED. A read
+'' handle that meets such a block stays open at the position it had. A close() or flush() that
+'' commits a file before its circular trim meets such a block keeps the commit, as it does when
+'' the trim finds no free block.
 ''
 '' E_FILE_WRITING (-5), E_FILE_READING (-6) and E_SHORT_TRANSER (-16) are reserved: the driver never
 '' returns them. Their values are kept so the numbering of the other codes does not change.
@@ -89,13 +96,14 @@
 '' ------------
 ' -- A power loss part-way through moving a block leaves two blocks with one ID. mount() resolves that
 '    pair by keeping the newer. It assumes no ID is held by more than two blocks.
-'' -- A bit error in stored data can be carried silently into a new copy when the driver moves data
-''    to wear-level the flash.
-' -- When a block is moved to wear-level the flash, its data is copied with a new CRC computed over the
-'    copy. The CRC of the block being moved is not checked first, so a bit error in it is copied.
-'' -- Every call that reaches the flash takes over pins 58 to 61, the flash chip's pins, and does
-''    not check whether another user of those pins (such as an SD card) holds them.
-'' -- The driver is tested at a 320 MHz system clock. Its SPI timing holds up to 350 MHz.
+'' -- A bit error in stored data is found when a call loads its block, or at the next mount(). No
+''    block is copied or rewritten without its CRC checked: the call returns E_BAD_BLOCK and changes
+''    nothing, a block move to wear-level the flash leaves the block where it is and takes another,
+''    and the next mount() removes the file that holds it.
+' -- A call that reads only part of a block (a name lookup, a size, a listing) does not check its CRC.
+'' -- The driver works at any system clock from 80 MHz to 320 MHz: its SPI timing is counted in
+''    system clocks and every wait is set from clkfreq. It is tested at 320 MHz; its SPI timing
+''    holds up to 350 MHz.
 ''
 '' Version history:
 '' v1.2.0 - initial release of flash_fs with full API
@@ -106,8 +114,9 @@
 '' v2.0.0 - Add read/modify/write, non-destructive mount check can_mount(), and create_file()
 '' v2.1.0 - Every call reports its error, open modes behave as documented, faster read() and write(),
 ''          HANDLE_BASE, E_BAD_FILENAME and E_FLASH_TIMEOUT
-'' v2.2.0 - Add sync(), which commits every file open for writing, and the file-or-folder rule of names
-''          (E_NOT_A_DIR and E_NOT_A_FILE)
+'' v2.2.0 - Add sync(), which commits every file open for writing, the file-or-folder rule of names
+''          (E_NOT_A_DIR and E_NOT_A_FILE), and E_BAD_BLOCK: no block is rewritten without its CRC
+''          checked
 '' -------------------------------------------------------------------------------------------------
 
 CON { version }
@@ -174,6 +183,7 @@ CON { PUBLIC driver constants }
     E_FLASH_TIMEOUT       = -21                                     ' Error: Flash chip did not finish an erase or program in time, filesystem unmounted
     E_NOT_A_DIR           = -22                                     ' Error: A folder of the name is a file (a name is a file or a folder, never both)
     E_NOT_A_FILE          = -23                                     ' Error: The name is a folder: files lie under it
+    E_BAD_BLOCK           = -24                                     ' Error: A block of the file fails its CRC check; nothing was changed
 
     BYTES_IN_HEAD_BLOCK   = 3956                                    ' first block in file contains 3956 bytes, 140 bytes overhead
     WORDS_IN_HEAD_BLOCK   = BYTES_IN_HEAD_BLOCK/2
@@ -367,8 +377,8 @@ DAT { pre-initialized: driver state tracking tables }
     fsSkipCreateChecks  LONG                    FALSE
 
 ' NOT_ENABLED in normal operation. Otherwise a block address that next_block_address() takes, in place of a
-' random pick, whenever that block is not B_TEMP; the name is cleared when the block is moved to a free block.
-' Only a regression-test method sets it.
+' random pick, whenever that block is not B_TEMP; the name is cleared when the block is moved to a free block, or
+' is found to fail its CRC check and is left where it is. Only a regression-test method sets it.
     fsTargetBlock       LONG                    NOT_ENABLED
 
 VAR ' ---- per-instance state ----
@@ -681,6 +691,7 @@ PUB unmount() : status | handle, tmpStatus
 '' @returns status - return style status: 0 (SUCCESS) if successful,
 '' .. E_NOT_MOUNTED if filesystem had not been mounted,
 '' .. E_DRIVE_FULL if a file could not be committed, trimmed or rewritten for lack of a free block,
+'' .. E_BAD_BLOCK if a block of a file fails its CRC check, as close() describes,
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the commits stop at that
 ''    file, every handle is freed, the data of every file not yet committed is lost, and the next
 ''    mount() recovers the flash as it would after a power loss
@@ -762,7 +773,9 @@ PUB open(p_filename, mode) : handle | status, bFileExists, signature
 '' .. E_FILE_OPEN if file is already open,
 '' .. E_FILE_NOT_FOUND if file does not exist (read mode, "r" or "r+"),
 '' .. E_NOT_A_DIR if a new name has a folder that is a file ("a/b" when the file "a" exists),
-'' .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists)
+'' .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists),
+'' .. E_BAD_BLOCK if the block of the file the open loads fails its CRC check (the head block for
+''    "r" and "r+", the last block for "a"): no handle is taken and nothing is changed
 
 ' Local Variables:
 ' @local status - SUCCESS, or the reason no handle is returned
@@ -884,7 +897,9 @@ PUB open_circular(p_filename, mode, max_file_length) : handle | status, bFileExi
 '' .. E_DRIVE_FULL if flash filesystem is full (write/append mode),
 '' .. E_FILE_OPEN if file is already open,
 '' .. E_NOT_A_DIR if a new name has a folder that is a file ("a/b" when the file "a" exists),
-'' .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists)
+'' .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists),
+'' .. E_BAD_BLOCK if the block of the file the open loads fails its CRC check (the block a read
+''    starts in for "r", the last block for "a"): no handle is taken and nothing is changed
 
 ' Local Variables:
 ' @local status - SUCCESS, or the reason no handle is returned
@@ -977,6 +992,11 @@ PUB flush(handle) : status | fileOffset, seekStatus
 '' .. E_BAD_HANDLE if the handle is not an open handle,
 '' .. E_DRIVE_FULL if the file could not be committed, trimmed or rewritten for lack of a free block
 ''    (it stays open),
+'' .. E_BAD_BLOCK if a block of the file fails its CRC check: a "w+" file whose head block fails is
+''    not committed and stays open as it was; a "w+" file committed whose block at the position
+''    fails stays open at the start of the file; a circular file whose trim meets the block is
+''    committed whole, as for E_DRIVE_FULL; a "w" or "a" file whose last block, read back after
+''    its commit, fails is committed and its handle is freed,
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the filesystem is unmounted
 ''    and every handle freed, and the next mount() recovers the flash as it would after a power
 ''    loss
@@ -1010,7 +1030,9 @@ PUB flush(handle) : status | fileOffset, seekStatus
                     if hModified[handle]                                                         ' only when something was written since the last commit
                         status := close_no_lock(handle, FALSE)                                   ' commit the file, keeping the handle
                         if hModified[handle] == FALSE AND fsDeviceFault == FALSE                 ' committed (a trim that failed leaves the file whole), else left as it was..
-                            start_modify(handle, H_APPEND, hHeadBlockID[handle], $FFFFFF, TRUE)  ' ..reopen file in append mode
+                            if start_modify(handle, H_APPEND, hHeadBlockID[handle], $FFFFFF, TRUE)  ' ..reopen file in append mode: SUCCESS, or its last block,
+                                status := E_BAD_BLOCK                                               ' ..read back, fails its CRC check: the file is committed,
+                                free_handle(handle)                                                 ' ..and the handle, with no block to append to, is freed
 
                 H_READWRITE:                                                                     ' modify mode?
                     if hHeadPending[handle]                                                      ' a "w+" file not yet committed..
@@ -1019,6 +1041,8 @@ PUB flush(handle) : status | fileOffset, seekStatus
                             status := commit_new_chain(handle)                                   ' ....commit it now
                             if fsDeviceFault == FALSE                                            ' ....a failed flash write leaves the handle to the fault exit
                                 seekStatus := seek_no_locks(handle, fileOffset)                  ' ....and return to the position, which the commit may have left
+                                if seekStatus <> SUCCESS                                         ' ....the block there fails its CRC check: the start of the file,
+                                    seek_no_locks(handle, 0)                                     ' ....in the head block in the buffer, is a position the handle holds
                                 if status == SUCCESS                                             ' ....a failed commit is the status, not the seek after it
                                     status := seekStatus
                     elseif hModified[handle]                                                     ' if block was modified...
@@ -1075,6 +1099,9 @@ PUB close(handle) : status
 '' .. E_NOT_MOUNTED if filesystem has not been mounted,
 '' .. E_BAD_HANDLE if the handle is not an open handle,
 '' .. E_DRIVE_FULL if the flash has no free block for the commit, the trim or the rewrite,
+'' .. E_BAD_BLOCK if a block of the file fails its CRC check: a "w+" file whose head block fails is
+''    not committed, any file it would replace stays, and the blocks it wrote are left on the flash
+''    for the next mount() to remove; a circular file whose trim meets the block is committed whole,
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the filesystem is unmounted
 ''    and every handle freed, and the next mount() recovers the flash as it would after a power
 ''    loss
@@ -1115,9 +1142,9 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 ''
 '' When more than one reason applies, the one reported is the first of these checks, in this order:
 '' E_NOT_MOUNTED, E_BAD_FILENAME, E_FILE_OPEN, E_DRIVE_FULL, E_FILE_EXISTS, E_FILE_NOT_FOUND,
-'' E_NOT_A_DIR, E_NOT_A_FILE. So when the new name is in use and the old file does not exist the
-'' result is E_FILE_EXISTS, and a full flash hides both. The old file's own name counts in the last
-'' two: renaming "a" to "a/b" is E_NOT_A_DIR, as "a" is a file.
+'' E_NOT_A_DIR, E_NOT_A_FILE, E_BAD_BLOCK. So when the new name is in use and the old file does not
+'' exist the result is E_FILE_EXISTS, and a full flash hides both. The old file's own name counts in
+'' E_NOT_A_DIR and E_NOT_A_FILE: renaming "a" to "a/b" is E_NOT_A_DIR, as "a" is a file.
 ''
 '' @param p_cur_filename - address of a zstring containing the existing filename
 '' @param p_new_filename - address of a zstring containing the new filename
@@ -1130,6 +1157,8 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 '' .. E_FILE_NOT_FOUND if old file doesn't exist,
 '' .. E_NOT_A_DIR if the new name has a folder that is a file ("a/b" when the file "a" exists),
 '' .. E_NOT_A_FILE if the new name is a folder: files lie under it ("a" when the file "a/b" exists),
+'' .. E_BAD_BLOCK if the file's head block fails its CRC check (the file keeps its old name and the
+''    flash is unchanged),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the filesystem is unmounted,
 ''    and the next mount() finds the file under its old name or its new one, as after a power loss
 
@@ -1171,6 +1200,9 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 
         elseif clashStatus := name_clash(p_new_filename)                               ' if the new name is a folder or has a file for a folder, abort
             status := clashStatus
+
+        elseifnot block_id_crc_ok(signature.[19..8])                                   ' if the head block the rename copies fails its CRC check, abort
+            status := E_BAD_BLOCK
 
         else
             ' a file rename consists of replacing the current head block of the file with a new head block containing the new filename
@@ -1542,6 +1574,8 @@ PUB seek(handle, position, whence) : end_position | status, file_position, block
 '' .. E_FILE_MODE if the file is not open in a mode supporting seeks (only "r", "r+" and "w+" do),
 '' .. E_FILE_SEEK if attempted seek past either end of file (and didn't use POSX for tail),
 '' .. E_DRIVE_FULL if a modified block could not be rewritten,
+'' .. E_BAD_BLOCK if the block holding the position fails its CRC check: the position does not
+''    change, a modified block is not rewritten, and the handle stays open,
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified block in time (the
 ''    filesystem is unmounted)
 
@@ -1633,6 +1667,9 @@ PUB write(handle, p_buffer, count) : bytes_written | status
 '' .. E_BAD_FILE_LENGTH if count is negative (nothing is written),
 '' .. E_DRIVE_FULL if the flash has no room for the block the next byte needs (returned when no
 ''    byte was written; otherwise the count written, with E_DRIVE_FULL in error()),
+'' .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check: the write stops
+''    before it, the block in the buffer is not rewritten, and the handle stays open (returned when
+''    no byte was written; otherwise the count written, with E_BAD_BLOCK in error()),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted;
 ''    returned when no byte was written, otherwise the count written, with E_FLASH_TIMEOUT in
 ''    error())
@@ -1677,6 +1714,8 @@ PUB wr_byte(handle, byte_value) : status | pBuff, bSeeking, endPtr
 '' .. E_BAD_HANDLE if the handle is not an open handle,
 '' .. E_FILE_MODE if the file is not open for writing,
 '' .. E_DRIVE_FULL if the flash has no room for the block the byte needs (the byte is not written),
+'' .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (the byte is not
+''    written),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
 ' A byte that fits in the block in the buffer is written here; at the end of the block's data wr_bytes_no_locks()
@@ -1734,6 +1773,8 @@ PUB wr_word(handle, word_value) : status
 '' .. E_FILE_MODE if the file is not open for writing,
 '' .. E_DRIVE_FULL if the flash has no room for the block a byte needs (fewer than 2 bytes may be
 ''    written),
+'' .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (fewer than 2 bytes
+''    may be written),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
     status := write_value(handle, @word_value, 2)       ' SUCCESS, or the reason the write stopped
@@ -1753,6 +1794,8 @@ PUB wr_long(handle, long_value) : status
 '' .. E_FILE_MODE if the file is not open for writing,
 '' .. E_DRIVE_FULL if the flash has no room for the block a byte needs (fewer than 4 bytes may be
 ''    written),
+'' .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (fewer than 4 bytes
+''    may be written),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
     status := write_value(handle, @long_value, 4)       ' SUCCESS, or the reason the write stopped
@@ -1772,6 +1815,8 @@ PUB wr_str(handle, p_str) : status | writeLength, strBytes
 '' .. E_FILE_MODE if the file is not open for writing,
 '' .. E_DRIVE_FULL if the flash has no room for the block a byte needs (fewer bytes than the string
 ''    may be written),
+'' .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (fewer bytes than the
+''    string may be written),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
 ' Local Variables:
@@ -1810,6 +1855,9 @@ PUB read(handle, p_buffer, count) : bytes_read | status
 '' .. E_END_OF_FILE if attempted read beyond written data,
 '' .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block
 ''    (the read stops there, and the block stays modified in the handle),
+'' .. E_BAD_BLOCK if the next block of the file fails its CRC check: the read stops before it, the
+''    bytes read before it are counted, and the handle stays open at the position after them, with
+''    a modified "r+"/"w+" block not rewritten,
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
 ''    time (the filesystem is unmounted)
 
@@ -1849,6 +1897,8 @@ PUB rd_byte(handle) : byte_value | status, pBuff, bSeeking, endPtr
 '' .. E_FILE_MODE if the file is not open for reading,
 '' .. E_END_OF_FILE if no more data,
 '' .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+'' .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+''    position after the bytes read before it),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
 ''    time (the filesystem is unmounted)
 
@@ -1904,6 +1954,8 @@ PUB rd_word(handle) : word_value | status
 '' .. E_FILE_MODE if the file is not open for reading,
 '' .. E_END_OF_FILE if attempted read beyond written data (fewer than 2 bytes were left),
 '' .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+'' .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+''    position after the bytes read before it),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
 ''    time (the filesystem is unmounted)
 
@@ -1930,6 +1982,8 @@ PUB rd_long(handle) : long_value | status
 '' .. E_FILE_MODE if the file is not open for reading,
 '' .. E_END_OF_FILE if attempted read beyond written data (fewer than 4 bytes were left),
 '' .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+'' .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+''    position after the bytes read before it),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
 ''    time (the filesystem is unmounted)
 
@@ -1969,6 +2023,8 @@ PUB rd_str(handle, p_str, buf_size) : bytes_read | status
 '' .. E_TRUNCATED_STRING if the buffer filled before the string's terminator was read,
 '' .. E_INCOMPLETE_STRING if the file ended before the string's terminator,
 '' .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+'' .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+''    position after the bytes read before it),
 '' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
 ''    time (the filesystem is unmounted)
 
@@ -2129,14 +2185,16 @@ PUB string_for_error(status) : p_interpretation
         E_FLASH_TIMEOUT:        p_interpretation := @"E_FLASH_TIMEOUT: Flash chip did not finish an erase or program in time, filesystem unmounted"
         E_NOT_A_DIR:            p_interpretation := @"E_NOT_A_DIR: A folder of the name is a file"
         E_NOT_A_FILE:           p_interpretation := @"E_NOT_A_FILE: The name is a folder, not a file"
+        E_BAD_BLOCK:            p_interpretation := @"E_BAD_BLOCK: A block of the file fails its CRC check"
         other:                  p_interpretation := @"???: Unknown error code ???"
 
 CON ' --- Private Methods ---
 
 CON ' >>>  parameter type (p_filename)  <<<
 
-PRI finish_open_read(p_filename, max_file_length, signature) : handle | block_id, lenInBytes, offsetInBytes, bNeedSeek
+PRI finish_open_read(p_filename, max_file_length, signature) : handle | block_id, lenInBytes, offsetInBytes, bNeedSeek, openStatus
 ' Open a file for reading, returning handle if success
+' -- the block the read starts in is loaded and its CRC checked; a block that fails frees the handle again
 '
 ' @param p_filename - address of a zstring containing the filename
 ' @param max_file_length - the circular file length limit in bytes, 0 for a file with no limit
@@ -2144,15 +2202,18 @@ PRI finish_open_read(p_filename, max_file_length, signature) : handle | block_id
 ' @returns handle - handle to open file if successful,
 ' .. or E_FILE_NOT_FOUND if file doesn't exist,
 ' .. or E_NO_HANDLE if no handle is available,
+' .. or E_BAD_BLOCK if the block the read starts in fails its CRC check (no handle is taken)
 
 ' Local Variables:
 ' @local block_id - the head block id of the file, then the block an old-format circular read starts in
 ' @local lenInBytes - the length of an old-format circular file
 ' @local offsetInBytes - the file offset of the first byte an old-format circular read keeps
 ' @local bNeedSeek - TRUE when the handle starts at the first byte of the file
+' @local openStatus - SUCCESS, or E_BAD_BLOCK when the block the read starts in fails its CRC check
 
 'debug("* finish_open_read([", zstr_(p_filename), "], bytes=", udec_(max_file_length), ") - ENTRY")
 
+    openStatus := SUCCESS
     ifnot signature                                                                                        ' if file doesn't exist, abort
         handle := (LONG[@errorCode][COGID()] := E_FILE_NOT_FOUND)
     else
@@ -2176,9 +2237,14 @@ PRI finish_open_read(p_filename, max_file_length, signature) : handle | block_id
                     hWindowStart[handle] := offsetInBytes                                                  ' seek positions of this handle count from the start of the data
                     block_id, hEndPtr[handle], _ := locate_file_byte(block_id, offsetInBytes)              ' reqest position beyond end to get last byte/block in file
                     flash_read_block_id(block_id, buffer_pointer(handle), $000, $FFF)                      ' read new block into buffer
+                    ifnot block_crc_ok(buffer_pointer(handle))                                             ' ..which must pass its CRC check
+                        openStatus := E_BAD_BLOCK
             ' debug(" open_read() ", udec(offsetInBytes, block_address, endPtr))
             if bNeedSeek
-                seek_no_locks(handle, 0)                                                                   ' seek to start of file
+                openStatus := seek_no_locks(handle, 0)                                                     ' seek to start of file: SUCCESS, or E_BAD_BLOCK
+            if openStatus <> SUCCESS                                                                       ' the block the read starts in fails its CRC check:
+                free_handle(handle)                                                                        ' ..no handle is taken
+                handle := openStatus
 
     ' debug(" -- open_read() freed sem #", udec_(fsLock))
     handle := release_lock(handle)                                                                         ' release the lock, we're done with it
@@ -2236,7 +2302,8 @@ PRI finish_open_append(p_filename, max_file_length, signature) : handle | head_b
 ' @param max_file_length - the circular file length limit in bytes, 0 for a file with no limit
 ' @param signature - the first long of the head block of the file of this name, as get_file_head_signature() returned it, or 0 when there is none
 ' @returns handle - handle to open file if successful, E_NO_HANDLE if no handle is available,
-' .. or E_DRIVE_FULL if a new file has no free block ID for its head block
+' .. or E_DRIVE_FULL if a new file has no free block ID for its head block,
+' .. or E_BAD_BLOCK if the last block of the existing file fails its CRC check (no handle is taken)
 
 ' Local Variables:
 ' @local head_block_id - the head block id of a new file
@@ -2256,7 +2323,9 @@ PRI finish_open_append(p_filename, max_file_length, signature) : handle | head_b
             hCircularLength[handle] := max_file_length  ' set size limit if non-zero
 
             if signature                                ' if file already exists, append it
-                start_modify(handle, H_APPEND, signature.[19..8], $FFFFFF, TRUE)
+                if start_modify(handle, H_APPEND, signature.[19..8], $FFFFFF, TRUE)
+                    free_handle(handle)                 ' ..its last block fails its CRC check: no handle is taken
+                    handle := E_BAD_BLOCK
             else                                        ' else, write it
                 start_write(handle, H_WRITE, head_block_id, %011)
     ' NO, we don't write empty files!
@@ -2279,7 +2348,8 @@ PRI finish_open_readwrite(p_filename, bNewFile, signature) : handle | head_block
 ' @param bNewFile - TRUE for "w+": start a new file, which replaces an existing file at close
 ' @param signature - the first long of the head block of the file of this name, as get_file_head_signature() returned it, or 0 when there is none
 ' @returns handle - handle to open file, E_NO_HANDLE if no handle is available,
-' .. or E_DRIVE_FULL if a new file has no free block ID for its head block
+' .. or E_DRIVE_FULL if a new file has no free block ID for its head block,
+' .. or E_BAD_BLOCK if the head block of the file "r+" opens fails its CRC check (no handle is taken)
 
 ' Local Variables:
 ' @local head_block_id - id of block being checked
@@ -2296,7 +2366,9 @@ PRI finish_open_readwrite(p_filename, bNewFile, signature) : handle | head_block
         if handle >= 0                                                            ' no handle: nothing else is touched, error() holds E_NO_HANDLE
             if signature AND NOT bNewFile                                         ' if "r+" of a file that exists
                 ' file exists, allow modification and append-only extension (no gaps)
-                start_modify(handle, H_READWRITE, signature.[19..8], 0, TRUE)
+                if start_modify(handle, H_READWRITE, signature.[19..8], 0, TRUE)
+                    free_handle(handle)                                           ' ..its head block fails its CRC check: no handle is taken
+                    handle := E_BAD_BLOCK
             else
                 ' a new file, allow modification after append-only extension (no gaps)
                 ' no starting block-id means create new head!
@@ -2554,14 +2626,17 @@ PRI start_write(handle, open_mode, head_block_id, head_cycle)
     hEndPtr[handle] := $088                                                            ' point to first byte in head block
     hCacheBlockID[handle] := NO_CACHED_BLOCK                                           ' the seek cache starts empty for the file the handle now has
 
-PRI start_modify(handle, open_mode, head_block_id, file_position, bFileExists) | block_id, pBuff
+PRI start_modify(handle, open_mode, head_block_id, file_position, bFileExists) : status | block_id, pBuff
 ' configure file for H_APPEND or H_READWRITE
+' -- the block located in an existing file is loaded and its CRC checked; a block that fails leaves the handle's
+'    mode and chain fields unset, and the caller frees the handle
 '
 ' @param handle - a handle to an open file
 ' @param open_mode - desired open mode
 ' @param head_block_id - the head block id for this new file
 ' @param file_position - the file offset the handle starts at ($FFFFFF for the end of the file)
 ' @param bFileExists - TRUE when the file is on the flash, FALSE for a new file whose head block is already in the buffer
+' @returns status - SUCCESS, or E_BAD_BLOCK when the located block fails its CRC check
 
 ' Local Variables:
 ' @local block_id - temporary block id
@@ -2569,21 +2644,25 @@ PRI start_modify(handle, open_mode, head_block_id, file_position, bFileExists) |
 
 'debug("* srt_modify() ", udec(handle, head_block_id, file_position))
 
+    status := SUCCESS
     hCacheBlockID[handle] := NO_CACHED_BLOCK                                                                  ' the seek cache starts empty for the file the handle now has
     pBuff := buffer_pointer(handle)                                                                           ' get block buffer pointer
     if bFileExists                                                                                            ' if file exists... (new file block is already in buffer)
         block_id, hEndPtr[handle], hSeekFileOffset[handle] := locate_file_byte(head_block_id, file_position)  ' locate block and block pointer by file_position
         flash_read_block_id(block_id, pBuff, $000, $FFF)                                                      ' .. read located block into buffer
-        if open_mode == H_READWRITE                                                                           ' .. if read/modify/write
+        ifnot block_crc_ok(pBuff)                                                                             ' .. the block fails its CRC check: the handle is not set up
+            status := E_BAD_BLOCK
+        elseif open_mode == H_READWRITE                                                                       ' .. if read/modify/write
             hSeekPtr[handle] := hEndPtr[handle]                                                               ' .... enable seek
     else
         hSeekPtr[handle] := hEndPtr[handle] := $088                                                           ' new file, seek is enabled and
         hSeekFileOffset[handle] := 0                                                                          ' file offset starts at zero
 
-    hStatus[handle] := open_mode                                                                              ' set status
-    hHeadBlockID[handle] := head_block_id                                                                     ' set head block ID
-    hChainBlockID[handle] := block_id                                                                         ' set fork block ID to located block ID
-    hChainLifeCycle[handle] := next_active_cycle(LONG[pBuff].[7..5])                                          ' set fork cycle to next cycle of located block
+    if status == SUCCESS
+        hStatus[handle] := open_mode                                                                          ' set status
+        hHeadBlockID[handle] := head_block_id                                                                 ' set head block ID
+        hChainBlockID[handle] := block_id                                                                     ' set fork block ID to located block ID
+        hChainLifeCycle[handle] := next_active_cycle(LONG[pBuff].[7..5])                                      ' set fork cycle to next cycle of located block
     ' debug(" -- ", uhex_word(hChainBlockAddr[handle]), udec(block_id), uhex_word(hEndPtr[handle]), udec(hSeekFileOffset[handle]))
 
 PRI read_value(handle, p_value, count) : status | pBuff, bSeeking, endPtr
@@ -2687,6 +2766,10 @@ PRI rd_bytes_no_locks(handle, p_buffer, count, bToTerminator) : bytes_read, stat
 ' block for the rewrite the read stops where it is, the block stays in the buffer still modified, and the status is
 ' E_DRIVE_FULL. The seek pointer, when it is in use, or else the end pointer moves with every run.
 '
+' The next block is loaded only when it passes its CRC check, which a modified block's rewrite waits for. A next
+' block that fails stops the read where it is, with the status E_BAD_BLOCK: the buffer keeps its block, a modified
+' block is not rewritten, and the pointer stays at the end of the block's data.
+'
 ' With bToTerminator TRUE the bytes of each run are scanned in the block buffer before they are moved, and the run
 ' ends at the first 0 byte: the read stops just past that terminator, which is the last byte moved.
 '
@@ -2699,6 +2782,7 @@ PRI rd_bytes_no_locks(handle, p_buffer, count, bToTerminator) : bytes_read, stat
 ' .. E_END_OF_FILE if no more data,
 ' .. E_FILE_MODE if read not allowed for this file,
 ' .. E_DRIVE_FULL if a modified block could not be rewritten,
+' .. E_BAD_BLOCK if the next block fails its CRC check,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite in time (the read stops at the one exit)
 
 ' Local Variables:
@@ -2725,13 +2809,17 @@ PRI rd_bytes_no_locks(handle, p_buffer, count, bToTerminator) : bytes_read, stat
                 signature := LONG[pBuff]
                 if signature.[0] AND endPtr == ADDR_DATA_END                                                   ' the data of a block that has a next block is used up..
                     if (hStatus[handle] & H_MODIFY) AND hModified[handle]                                      ' ..in modify mode a modified block is rewritten first (might move a block)
-                        status := rewrite_block(handle)
-                        if status == SUCCESS
-                            hModified[handle]~
+                        ifnot block_id_crc_ok(signature.[31..20])                                              ' ....once the next block passes its CRC check
+                            status := E_BAD_BLOCK
+                        else
+                            status := rewrite_block(handle)
+                            if status == SUCCESS
+                                hModified[handle]~
                     if status == SUCCESS
-                        flash_read_block_addr(field[IDToBlock][signature.[31..20]], pBuff, 0, BLOCK_SIZE - 1)  ' ..load the next block
-                        endPtr := ADDR_BODY_DATA                                                               ' ..its first data byte
-                        signature := LONG[pBuff]
+                        status := load_file_block(handle, signature.[31..20])                                  ' ..load the next block, E_BAD_BLOCK when it fails its CRC check
+                        if status == SUCCESS
+                            endPtr := ADDR_BODY_DATA                                                           ' ..its first data byte
+                            signature := LONG[pBuff]
                 if status == SUCCESS
                     runLength := ((signature.[0] ? ADDR_DATA_END : signature.[31..20]) - endPtr) #> 0 <# (count - bytes_read)
                     if runLength == 0                                                                          ' the last block holds no more data
@@ -2773,6 +2861,10 @@ PRI wr_bytes_no_locks(handle, p_buffer, count) : bytes_written, status | pBuff, 
 ' step. That needs a free block ID and two free blocks; without them the write stops where it is, nothing more
 ' changes, and the status is E_DRIVE_FULL.
 '
+' In modify mode the next block of the file is loaded only when it passes its CRC check, which a modified block's
+' rewrite waits for. A next block that fails stops the write where it is, with the status E_BAD_BLOCK: the buffer
+' keeps its block and the bytes written to it, still modified, and nothing on the flash changes.
+'
 ' @param handle - handle to a file that is open for write or rewrite
 ' @param p_buffer - the address of the buffer containing the users' data to write
 ' @param count - the number of bytes to write to the file (0 or below writes nothing and is not an error)
@@ -2780,6 +2872,7 @@ PRI wr_bytes_no_locks(handle, p_buffer, count) : bytes_written, status | pBuff, 
 ' @returns status - SUCCESS when count bytes were written, or the reason the write stopped:
 ' .. E_FILE_MODE if the file is not open for writing,
 ' .. E_DRIVE_FULL if the flash has no room for the block the next byte needs,
+' .. E_BAD_BLOCK if the next block of a file in modify mode fails its CRC check,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the write stops at the one exit, and
 '    nothing written is undone)
 
@@ -2850,12 +2943,16 @@ PRI wr_bytes_no_locks(handle, p_buffer, count) : bytes_written, status | pBuff, 
                                         field[BlockState][newBlockAddress] := B_FREE
                                         field[IDValid][nextBlockID]~                                    ' ......release the ID
                     elseif hModified[handle]                                                            ' ..else if block was modified
-                        status := rewrite_block(handle)                                                 ' ..then rewrite block (might move a block)
-                        if status == SUCCESS
-                            hModified[handle]~
+                        ifnot block_id_crc_ok(LONG[pBuff].[31..20])                                     ' ..then, once the next block passes its CRC check,
+                            status := E_BAD_BLOCK
+                        else
+                            status := rewrite_block(handle)                                             ' ..rewrite block (might move a block)
+                            if status == SUCCESS
+                                hModified[handle]~
                     if status == SUCCESS
-                        flash_read_block_id(LONG[pBuff].[31..20], pBuff, 0, BLOCK_SIZE - 1)             ' ..read next block (a new last block already holds the next byte)
-                        endPtr := ADDR_BODY_DATA                                                        ' ..point to start of data in next block
+                        status := load_file_block(handle, LONG[pBuff].[31..20])                         ' ..read next block (a new last block already holds the next byte)
+                        if status == SUCCESS
+                            endPtr := ADDR_BODY_DATA                                                    ' ..point to start of data in next block
                 if status == SUCCESS
                     runLength := (ADDR_DATA_END - endPtr) <# (count - bytes_written)                    ' the bytes that fit in this block
                     hModified[handle]~~                                                                 ' set modified flag
@@ -2880,6 +2977,7 @@ PRI seek_no_locks(handle, file_position) : status | block_id, endPtr, fileOffset
 ' @param handle - handle to open file
 ' @param file_position - desired file postion
 ' @returns status - 0 (SUCCESS) if the position was set, E_DRIVE_FULL if a modified block could not be rewritten,
+' .. E_BAD_BLOCK if the block holding the position fails its CRC check,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish that rewrite in time
 
 ' Local Variables:
@@ -2932,11 +3030,16 @@ PRI seek_to(handle, block_id, endPtr, fileOffset) : status | pBuff, bInBuffer
 ' handle can hold a block left from an earlier file. A block move made by the rewrite keeps every block ID, so the
 ' located block is read by its ID.
 '
+' The located block is loaded only when it passes its CRC check, which a modified block's rewrite waits for. A block
+' that fails leaves the handle as it was, with the status E_BAD_BLOCK: the position does not change, the buffer
+' keeps its block, and a modified block is not rewritten.
+'
 ' @param handle - handle to open file
 ' @param block_id - the block holding the located position
 ' @param endPtr - offset within the located block of the byte at the located position
 ' @param fileOffset - the position within the file that was located
 ' @returns status - 0 (SUCCESS) if the position was set, E_DRIVE_FULL if a modified block could not be rewritten,
+' .. E_BAD_BLOCK if the located block fails its CRC check,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish that rewrite in time (the located block is not read)
 
 ' Local Variables:
@@ -2950,15 +3053,19 @@ PRI seek_to(handle, block_id, endPtr, fileOffset) : status | pBuff, bInBuffer
         if block_id == LONG[pBuff].[19..8]                                      ' ..and the block is the one in the buffer, keep it
             bInBuffer := TRUE
         elseif hModified[handle]                                                ' ..else if the buffered block was modified
-            status := rewrite_block(handle)                                     ' ..then rewrite block (might move a block)
-            if status == SUCCESS
-                hModified[handle]~
+            ifnot block_id_crc_ok(block_id)                                     ' ..then, once the located block passes its CRC check,
+                status := E_BAD_BLOCK
+            else
+                status := rewrite_block(handle)                                 ' ..rewrite block (might move a block)
+                if status == SUCCESS
+                    hModified[handle]~
+
+    if status == SUCCESS AND bInBuffer == FALSE
+        status := load_file_block(handle, block_id)                             ' read new block into buffer, E_BAD_BLOCK when it fails its CRC check
 
     if status == SUCCESS
         hSeekFileOffset[handle] := fileOffset                                   ' we moved keep track
         hSeekPtr[handle] := hEndPtr[handle] := endPtr                           ' point to start of data in body block
-        if bInBuffer == FALSE
-            flash_read_block_id(block_id, pBuff, $000, $FFF)                    ' read new block into buffer
 
 PRI locate_handle_byte(handle, file_position) : block_id, blockOfs, fileOffset | startID, startOfs, blockStart
 ' Locate a position in the file a handle has open, as locate_file_byte() does, walking on from the handle's seek cache
@@ -3076,6 +3183,12 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
 ' the head block ID a new "w+" file took is released, and the status is SUCCESS. A "w+" file that holds data is
 ' committed by commit_new_chain(), which replaces an existing file of the same name.
 '
+' A "w+" file whose inactive head copy fails its CRC check is not committed, and the status is E_BAD_BLOCK. Its chain
+' is not followed from a block that failed: when the handle is freed its head block ID is released and its blocks
+' are left on the flash as they are, inactive head copy and active body blocks that no file reaches, which the next
+' mount() removes. A circular file whose trim meets a block that fails stays committed and whole, and the status is
+' E_BAD_BLOCK, as for E_DRIVE_FULL.
+'
 ' When the handle is being freed, a new file that is not created gives back the head block ID its open took: a new
 ' "w"/"a" file closed with nothing written, and a new "w"/"a" or "w+" file whose commit finds no free block. No
 ' committed block uses that ID. An ID that a committed block uses (the head of an existing file being replaced or
@@ -3098,6 +3211,7 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
 '
 ' @returns status - 0 (SUCCESS) if successful,
 ' .. E_DRIVE_FULL if the flash has no free block for the last block, the trim, the rewrite or a "w+" head block,
+' .. E_BAD_BLOCK if a "w+" head copy or a block the trim copies fails its CRC check,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time
 
 ' Local Variables:
@@ -3124,8 +3238,9 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
         else
             status := commit_new_chain(handle)                                               ' ..that holds data: commit it
             if status < 0 AND bFreeHandle                                                    ' ..not committed: no committed block uses the IDs it took
-                if fsDeviceFault == FALSE AND field[IDToBlock][head_block_id] < BLOCKS       ' ....no room, and its inactive head copy is on the flash:
-                    delete_chain_from_id(head_block_id, 0, 0, FALSE)                         ' ......cancel and free the copy and the body blocks it links to
+                if fsDeviceFault == FALSE AND status <> E_BAD_BLOCK                          ' ....no room (a head copy that failed its CRC check is not followed),
+                    if field[IDToBlock][head_block_id] < BLOCKS                              ' ....and its inactive head copy is on the flash:
+                        delete_chain_from_id(head_block_id, 0, 0, FALSE)                     ' ......cancel and free the copy and the body blocks it links to
                 field[IDValid][head_block_id]~                                               ' ....release the head block ID its open took
                 field[IDToBlock][head_block_id] := 0
 
@@ -3306,10 +3421,13 @@ PRI commit_new_chain(handle) : status | pBuff, head_block_id, replaced_block_id,
 ' unreached), after it mount() keeps the newer of the two heads. With no free block for a rewrite or for the head
 ' block nothing is activated, the file stays uncommitted, any existing file stays as it was, and the status is
 ' E_DRIVE_FULL. A flash write that fails stops the commit at that step, as a power loss there would, and the
-' status is E_FLASH_TIMEOUT.
+' status is E_FLASH_TIMEOUT. The head copy brought back from the flash, and the head copy activated in place, is
+' checked first, before anything changes: a copy that fails its CRC check leaves the buffer, the tables and the
+' flash as they were, and the status is E_BAD_BLOCK.
 '
 ' @param handle - a handle to a "w+" file that is not yet committed and holds data
 ' @returns status - 0 (SUCCESS) if the file was committed, E_DRIVE_FULL if the flash has no free block for it,
+' .. E_BAD_BLOCK if its head copy fails its CRC check,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time
 
 ' Local Variables:
@@ -3329,12 +3447,17 @@ PRI commit_new_chain(handle) : status | pBuff, head_block_id, replaced_block_id,
     head_address := field[IDToBlock][head_block_id]
 
     if LONG[pBuff].[19..8] <> head_block_id                                                                ' the buffer holds a body block..
-        if hModified[handle]                                                                               ' ..rewrite it if it was modified
+        ifnot block_id_crc_ok(head_block_id)                                                               ' ..the head copy it brings back fails its CRC check: nothing changes
+            status := E_BAD_BLOCK
+        elseif hModified[handle]                                                                           ' ..rewrite it if it was modified
             status := rewrite_block(handle)
             if status == SUCCESS
                 hModified[handle]~
         if status == SUCCESS                                                                               ' ..then bring back the head, which has a copy whenever a body exists
             flash_read_block_addr(head_address, pBuff, $000, $FFF)
+    elseif head_address < BLOCKS AND replaced_block_id == NOT_VALID AND NOT hModified[handle]              ' the head in the buffer is the inactive copy the commit activates..
+        ifnot block_id_crc_ok(head_block_id)                                                               ' ..which fails its CRC check: nothing changes
+            status := E_BAD_BLOCK
 
     if status == SUCCESS
         if head_address < BLOCKS AND replaced_block_id == NOT_VALID AND NOT hModified[handle]              ' a new file whose inactive head copy is current..
@@ -3417,7 +3540,52 @@ PRI ensure_handle_mode(handle, open_mode_bits) : status
     else
         status :=  E_FILE_MODE
 
+PRI load_file_block(handle, block_id) : status | pBuff
+' Read a whole block of the file a handle has open into the handle's buffer, by its ID, and check its CRC
+' -- the block is read into tmpBlockBuffer and checked there: a block that passes is copied into the handle's
+'    buffer, and the status is SUCCESS
+' -- a block that fails never reaches the handle's buffer, so the handle holds what it held, and the status is
+'    E_BAD_BLOCK
+'
+' @param handle - index in the handle tables of the handle
+' @param block_id - the ID of the block of the file to load
+' @returns status - SUCCESS, or E_BAD_BLOCK when the block fails its CRC check
+
+' Local Variables:
+' @local pBuff - the address of the 4KB buffer of the handle
+
+    status := SUCCESS
+    pBuff := buffer_pointer(handle)
+    if block_id_crc_ok(block_id)                                                ' read whole into tmpBlockBuffer and checked
+        bytemove(pBuff, @tmpBlockBuffer, BLOCK_SIZE)                            ' only a block that passes reaches the handle's buffer
+    else
+        status := E_BAD_BLOCK
+
+PRI free_handle(handle)
+' Free a handle whose open, or whose reopen after a commit, met a block that fails its CRC check, as close() frees one
+' -- nothing is committed: the handle holds nothing that is not on the flash
+'
+' @param handle - index in the handle tables of the handle
+
+    hStatus[handle]~                                                            ' no file-mode associated
+    hCircularLength[handle] := 0                                                ' no size limit
+    hHeadBlockID[handle] := NOT_VALID                                           ' no association with a file
+    hEndPtr[handle] := 0                                                        ' no valid end pointer
+    hSeekPtr[handle] := NOT_ENABLED                                             ' seek mode disabled
+    fsFreeHndlCt++                                                              ' the handle is available again
+
 CON ' >>>  parameter type (block_id)  <<<
+
+PRI block_id_crc_ok(block_id) : bOk
+' Read a block of a file whole into tmpBlockBuffer, by its ID, and tell whether it passes its CRC check
+' -- a call checks a block this way before it changes anything, so that a block that fails stops the call with the
+'    flash, the tables and every handle as they were
+'
+' @param block_id - the ID of the block
+' @returns bOk - TRUE when the block's stored CRC matches it
+
+    flash_read_block_id(block_id, @tmpBlockBuffer, $000, $FFF)
+    bOk := block_crc_ok(@tmpBlockBuffer)
 
 PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block_address, new_head_block_id, block_offset, body_signature, delete_mode, prior_block_id, data_offset
 ' Remove leading block(s) from file that exceeds the circular size limit
@@ -3425,13 +3593,18 @@ PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block
 ' The trim writes a new head block first. With no free block for it nothing is changed and the file stays whole.
 ' A flash write that fails stops the trim at that step, as a power loss there would.
 '
+' The new head block is built from the first bytes of the old head block (its name) and the data of one block of
+' the file, read in parts. Both blocks are read whole first and their CRCs checked, before a block is taken: a block
+' that fails leaves the file whole and the flash and the tables unchanged, and the status is E_BAD_BLOCK.
+'
 ' The walk to the block before the data block follows at most BLOCKS links, the longest a chain can be: a walk
 ' that reaches that bound takes the last block it reached as that block, as it does at the end of the chain.
 '
 ' @param head_block_id - block id of file
 ' @param limit_in_bytes - the file size limit in bytes
 ' @returns status - 0 (SUCCESS) if the file is within the limit or was trimmed to it, E_DRIVE_FULL if the flash
-' .. has no free block for the new head block, E_FLASH_TIMEOUT if the flash chip did not finish a write in time
+' .. has no free block for the new head block, E_BAD_BLOCK if the old head block or the block whose data the new
+' .. head takes fails its CRC check, E_FLASH_TIMEOUT if the flash chip did not finish a write in time
 
 ' Local Variables:
 ' @local size_in_bytes - current length of file in bytes
@@ -3440,7 +3613,7 @@ PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block
 ' @local block_offset - temporary offset into block
 ' @local body_signature - temporary signature bits for body block
 ' @local delete_mode - desired delete mode for prior-file chain
-' @local prior_block_id - former head block id
+' @local prior_block_id - the block whose data the new head block takes: the data block, or the block before it
 ' @local data_offset - temporary offset in block
 
     status := SUCCESS
@@ -3448,25 +3621,10 @@ PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block
 
     ' if have extra blocks beyond limit requested at open, then remove them
     if size_in_bytes > limit_in_bytes                                                                          ' if file is oversize..
-        block_address := next_block_address(0)                                                                 ' get a new block now (may alter tmpBlockBuffer and IDToBlock)
-        if block_address < 0                                                                                   ' no free block (E_DRIVE_FULL, the file stays whole), or a block move failed (E_FLASH_TIMEOUT)
-            status := block_address
-
-    if size_in_bytes > limit_in_bytes AND status == SUCCESS                                                    ' if file is oversize and has its new head block..
-
         new_head_block_id, block_offset, _ := locate_file_byte(head_block_id, size_in_bytes - limit_in_bytes)  ' find block with start of data (might be head block)
-        if showRTdebug
-            DEBUG("* froncate(id=", udec_(head_block_id), ", ", udec_(limit_in_bytes), ") ", udec(size_in_bytes, new_head_block_id), uhex_word(block_offset), "(", udec_word_(block_offset), ")")
-
-        if block_offset > $88
-            ' make this block the new head
-            flash_read_block_id(new_head_block_id, @body_signature, $000, $003)                                ' get data block signature
-            flash_read_block_id(new_head_block_id, @tmpBlockBuffer + $88, $088, $FFF)                          ' load data bytes into head block buffer
-            data_offset := block_offset - $088                                                                 ' ..set data offset to point within head block
-
-        else
-            ' locate prior block in chain to make it the new head with calc offset
-            ' locate prior block
+        if block_offset > $88                                                                                  ' the data block itself becomes the new head..
+            prior_block_id := new_head_block_id
+        else                                                                                                   ' ..or the block before it, its data offset reaching into the data block
             prior_block_id := head_block_id
             repeat BLOCKS                                                                                      ' a chain has no more than BLOCKS blocks
                 flash_read_block_id(prior_block_id, @body_signature, $000, $003)                               ' get head block signature
@@ -3477,7 +3635,28 @@ PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block
                         quit
                 else
                     quit
-            ' prior block is our new head
+        ifnot block_id_crc_ok(head_block_id)                                                                   ' the old head block, whose name the new head takes,
+            status := E_BAD_BLOCK                                                                              ' ..and the block whose data it takes must pass their
+        elseifnot block_id_crc_ok(prior_block_id)                                                              ' ..CRC checks, or nothing is changed
+            status := E_BAD_BLOCK
+        else
+            block_address := next_block_address(0)                                                             ' get a new block now (may alter tmpBlockBuffer and IDToBlock)
+            if block_address < 0                                                                               ' no free block (E_DRIVE_FULL, the file stays whole), or a block move failed (E_FLASH_TIMEOUT)
+                status := block_address
+
+    if size_in_bytes > limit_in_bytes AND status == SUCCESS                                                    ' if file is oversize and has its new head block..
+
+        if showRTdebug
+            DEBUG("* froncate(id=", udec_(head_block_id), ", ", udec_(limit_in_bytes), ") ", udec(size_in_bytes, new_head_block_id), uhex_word(block_offset), "(", udec_word_(block_offset), ")")
+
+        if block_offset > $88
+            ' make this block the new head
+            flash_read_block_id(new_head_block_id, @body_signature, $000, $003)                                ' get data block signature
+            flash_read_block_id(new_head_block_id, @tmpBlockBuffer + $88, $088, $FFF)                          ' load data bytes into head block buffer
+            data_offset := block_offset - $088                                                                 ' ..set data offset to point within head block
+
+        else
+            ' prior block is our new head, found above
             if showRTdebug
                 DEBUG("* froncate(id=", udec_(head_block_id), ", ", udec_(limit_in_bytes), ") ", udec(size_in_bytes), ", AWAKEN PRIOR HEAD ", udec(prior_block_id))
             flash_read_block_id(prior_block_id, @body_signature, $000, $003)                                   ' get data block signature
@@ -3948,6 +4127,13 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
 ' A flash write of a move that fails leaves the two copies as a power loss would, changes no table, and leaves at
 ' the same exit with E_FLASH_TIMEOUT, so every caller stops on the negative result as it does on E_DRIVE_FULL.
 '
+' A block picked to be moved is read whole and its CRC checked before it is copied. A block that fails is never
+' copied: it stays where it is, its state and the tables unchanged, so the next mount() finds it and removes its
+' file. The free block chosen for its copy is taken in its place, as a free block that is picked is taken, so the
+' caller's allocation does not fail because another file's block is damaged. No pick is made again, so damaged
+' blocks can never hold the allocation in a loop; with no free block to take the result is E_DRIVE_FULL, from the
+' free-block count made before the block is read.
+'
 ' @param spareBlocks - free blocks that must remain once this block is taken (0 when none need to)
 ' @returns block_address - the address of the next block to use, now B_TEMP, or E_DRIVE_FULL if no more than
 ' .. spareBlocks blocks are free, or every block is B_TEMP, or E_FLASH_TIMEOUT if a flash write of a move failed
@@ -4005,16 +4191,20 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
             ' evict this block!
             ' debug("* nbaddr() evicting block ", uhex_word(block_address, freeBlockAddress))
             flash_read_block_addr(block_address, @tmpBlockBuffer, $000, $FFF)                   ' read the B_HEAD/B_BODY block
-            next_cycle_bits := next_active_cycle(LONG[@tmpBlockBuffer].[7..5])                  ' advance its lifecycle
-            flash_program_block(freeBlockAddress, @tmpBlockBuffer, next_cycle_bits)             ' program the B_FREE block with the B_HEAD/B_BODY data
-            flash_activate_block(freeBlockAddress, next_cycle_bits)                             ' activate the B_FREE block, now superior to the original block
-            flash_cancel_block(block_address)                                                   ' cancel the original block to complete the move
-
-            if fsDeviceFault                                                                    ' the flash failed: no table is changed, the move is left as a power loss leaves it
-                bFault := TRUE
+            ifnot block_crc_ok(@tmpBlockBuffer)                                                 ' a block that fails its CRC check is never copied: it stays where it is..
+                block_address := freeBlockAddress                                               ' ..and the free block chosen for its copy is taken in its place
+                field[BlockState][block_address] := B_TEMP
             else
-                field[IDToBlock][LONG[@tmpBlockBuffer].[19..8]] := freeBlockAddress             ' update IDToBlock table
-                field[BlockState][freeBlockAddress] := field[BlockState][block_address]\B_TEMP  ' free block gets curr block state, -AND- set new block to B_TEMP
+                next_cycle_bits := next_active_cycle(LONG[@tmpBlockBuffer].[7..5])              ' advance its lifecycle
+                flash_program_block(freeBlockAddress, @tmpBlockBuffer, next_cycle_bits)         ' program the B_FREE block with the B_HEAD/B_BODY data
+                flash_activate_block(freeBlockAddress, next_cycle_bits)                         ' activate the B_FREE block, now superior to the original block
+                flash_cancel_block(block_address)                                               ' cancel the original block to complete the move
+
+                if fsDeviceFault                                                                ' the flash failed: no table is changed, the move is left as a power loss leaves it
+                    bFault := TRUE
+                else
+                    field[IDToBlock][LONG[@tmpBlockBuffer].[19..8]] := freeBlockAddress         ' update IDToBlock table
+                    field[BlockState][freeBlockAddress] := field[BlockState][block_address]\B_TEMP  ' free block gets curr block state, -AND- set new block to B_TEMP
 
     if bFull                                                                                    ' no block can be taken: fail with E_DRIVE_FULL, nothing was changed
         block_address := (LONG[@errorCode][COGID()] := E_DRIVE_FULL)
@@ -4242,6 +4432,24 @@ PRI block_crc(p_block_buffer) : crc
 ' @returns crc - the calculated CRC for the block
 
     crc := getcrc(p_block_buffer, $AD0424F3 REV 31, BLOCK_SIZE - 4)             ' compute CRC of a buffered block
+
+PRI block_crc_ok(p_block_buffer) : bOk | cycleBits
+' Tell whether a block read whole from the flash still holds the CRC it was programmed with, as mount() checks it
+' -- the CRC was computed with the block's active lifecycle in its first byte. An inactive block (lifecycle %111) is
+'    the head copy of a "w+" file not yet committed, which is programmed with the first active lifecycle (%011): that
+'    lifecycle is put in place for the compare, and the image is then left as it was read
+'
+' @param p_block_buffer - the address of the whole block, as read from the flash
+' @returns bOk - TRUE when the stored CRC matches the block
+
+' Local Variables:
+' @local cycleBits - the lifecycle bits of the block as read
+
+    cycleBits := BYTE[p_block_buffer].[7..5]
+    if cycleBits == %111                                                        ' an inactive "w+" head copy: compare as it was programmed
+        BYTE[p_block_buffer].[7..5] := %011
+    bOk := LONG[p_block_buffer + ADDR_DATA_END] == block_crc(p_block_buffer)
+    BYTE[p_block_buffer].[7..5] := cycleBits                                    ' the image as it was read
 
 PRI block_fields_in_range(pBlock) : bInRange | signature, dataStart, DATAOFFSET
 ' Tell whether a block read whole holds only control values the driver can use: a block whose CRC matches can still
@@ -5063,6 +5271,52 @@ PUB TEST_changeBlock(blockOp, block_address, p_source, cycle_bits) : status | BY
     LONG[@errorCode][cogid()] := status
 
 
+PUB TEST_damageBlock(block_address) : status | byteOffset, BYTE dataByte
+'' TEST METHOD: clear one bit of the data area of one block on the flash while the file system is MOUNTED, so that
+'' the block's stored CRC no longer matches it, as a bit error that arises after the mount leaves a block
+''
+'' Only the flash changes: the driver's tables are not updated, and the block keeps its lifecycle bits. The bit
+'' cleared is the lowest 1 bit of the first byte at or after ADDR_HEAD_DATA that holds one, a byte of the data area
+'' of a head block and of a body block (a flash write can only clear bits). The block address is checked before
+'' any flash command is sent, so no call can write below the file system or past its end.
+''
+'' @param block_address - the block offset within the file system
+'' @returns status - SUCCESS (0) if a bit was cleared, E_NOT_MOUNTED if the file system is not mounted,
+'' .. E_TEST_BAD_BLOCK_ARG if block_address is outside 0..BLOCKS-1 or the data area holds no 1 bit (nothing is sent
+'' .. to the flash), or E_FLASH_TIMEOUT if the flash failed (the call takes the fault exit, unmounted)
+
+' Local Variables:
+' @local byteOffset - the offset in the block of the byte whose bit is cleared
+' @local dataByte - that byte, with the bit cleared
+
+    status := SUCCESS
+    ifnot fsMounted
+        status := E_NOT_MOUNTED
+    elseif block_address < 0 or block_address > BLOCKS - 1                     ' refuse an address outside the file system
+        status := E_TEST_BAD_BLOCK_ARG
+
+    if status == SUCCESS
+        repeat while locktry(fsLock) == 0                                       ' lock for exlusive use
+
+        flash_read_block_addr(block_address, @blockForUser, $000, BLOCK_SIZE - 1) ' read the whole block
+        status := E_TEST_BAD_BLOCK_ARG                                          ' until a byte with a 1 bit is found
+        repeat byteOffset from ADDR_HEAD_DATA to ADDR_DATA_END - 1
+            if BYTE[@blockForUser][byteOffset] <> 0
+                status := SUCCESS
+                quit
+        if status == SUCCESS
+            dataByte := BYTE[@blockForUser][byteOffset]
+            dataByte &= dataByte - 1                                            ' clear the lowest 1 bit, nothing else
+            flash_command($06, 1)                                               ' enable write
+            flash_command($02 | (FIRST_BLOCK + block_address) << 20 | byteOffset << 8, 4) ' program the one byte
+            flash_send(@dataByte, 1)
+            if flash_wait() <> SUCCESS                                          ' a timeout raises the device fault
+                status := E_FLASH_TIMEOUT
+        status := release_lock(status)                                          ' release the lock, we're done with it
+
+    LONG[@errorCode][cogid()] := status
+
+
 PUB TEST_refusedBlockCount() : refusedCount
 '' TEST METHOD: return the number of block programs this object instance has refused
 ''
@@ -5221,7 +5475,9 @@ PUB TEST_setTargetBlock(block_address) : status
 ''
 '' While a block is named, every block allocation whose free-block check passes takes the named block if its
 '' state is not B_TEMP: a free named block becomes the new block and stays named, and a B_HEAD/B_BODY named block
-'' is moved to a free block, which clears the name. NOT_ENABLED clears the name. The lock is not taken.
+'' is moved to a free block, which clears the name. A B_HEAD/B_BODY named block that fails its CRC check is left
+'' where it is, the free block chosen for its copy is taken in its place, and the name is cleared too.
+'' NOT_ENABLED clears the name. The lock is not taken.
 ''
 '' @param block_address - the block offset within the file system, or NOT_ENABLED
 '' @returns status - SUCCESS (0) if the name was set or cleared, E_TEST_BAD_BLOCK_ARG if block_address is neither

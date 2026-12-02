@@ -2,7 +2,7 @@
 
 ## v2.2.0 (2026-12-02)
 
-Folders over the flash, `sync()`, and the rule that a name is a file or a folder, never both.
+Folders over the flash, `sync()`, the rule that a name is a file or a folder, never both, and a CRC check on every block a call loads.
 
 ### New Features
 
@@ -10,13 +10,17 @@ Folders over the flash, `sync()`, and the rule that a name is a file or a folder
 - The folder object's `open()` and `open_circular()` return driver handles. Declare both objects from one shared open-file constant, and the compiler builds one driver
 - `MAX_OPEN_DIRS` (default 3) sets how many folder listings can be open at once. A listing takes no driver handle
 - `sync()` commits every file open for writing and leaves each open. It returns the first failure
-- New error codes: `E_NOT_A_DIR` (-22) and `E_NOT_A_FILE` (-23)
+- New error codes: `E_NOT_A_DIR` (-22), `E_NOT_A_FILE` (-23) and `E_BAD_BLOCK` (-24)
 - `flash_fs_folders_demo.spin2`: an interactive terminal demo of folders, with Jon McPhalen's demo commands made folder-aware, plus `cd`, `pwd` and `tree`
 - `examples/flash_fs_folders_example.spin2`: a short program that builds a folder tree, lists it, and moves, copies and renames files
 
 ### Breaking Changes
 
 - **BREAKING**: `open()` in "w", "a" or "w+", `open_circular()`, `create_file()` and `rename()` refuse a name that is both a file and a folder, such as `a/b` beside the file `a`, with `E_NOT_A_DIR` or `E_NOT_A_FILE`. Names without `/` are unaffected; files on the flash stay readable.
+
+### Bug Fixes
+
+- A block damaged after `mount()` is never copied or rewritten with a fresh CRC. The call returns `E_BAD_BLOCK`, and the next `mount()` removes the file
 
 ## v2.1.0 (2026-11-26)
 

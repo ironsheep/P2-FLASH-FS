@@ -12,6 +12,7 @@ v2.2.0 (2026-12-02)
 - New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
 - New: sync() in the driver
 - Changed: a name is a file or a folder, never both
+- Fixed: a damaged block is never copied or rewritten; the call returns E_BAD_BLOCK
 - Upgrading from v2.1? See MIGRATING.md
 ```
 
@@ -167,9 +168,8 @@ Please Enjoy!
 The driver does not check or handle these. They are also listed in the driver's header.
 
 - **Two copies of an ID, at most.** A power loss part-way through moving a block leaves two blocks with one ID, and `mount()` resolves the pair by keeping the newer. It assumes no ID is held by more than two blocks.
-- **Moving a block does not check its CRC first.** When the driver moves a block to wear-level the flash, it copies the data and computes a new CRC over the copy. The CRC of the block being moved is not checked, so a bit error in it is copied into a block that then looks good.
-- **Pins 58 to 61 are taken on every call.** Every call that reaches the flash drives the flash chip's pins and does not check whether another user of those pins (an SD card, for example) holds them. The [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md#4-p2-edge-hardware-constraints) lists the pins.
-- **The driver is tested at a 320 MHz system clock.** Its SPI timing is designed to hold up to 350 MHz.
+- **A partial read does not check the CRC.** Every call that loads a whole block checks its CRC, and returns E_BAD_BLOCK on a damaged block without changing the flash. A call that reads only part of a block (a name lookup, a file size, a listing) does not, and the next `mount()` removes a damaged file.
+- **Any system clock from 80 MHz to 320 MHz.** The driver works anywhere in that range without restriction: its SPI timing is counted in system clocks, so a slower clock only lengthens it, and every wait is set from `clkfreq`. It is tested at 320 MHz, and its SPI timing is designed to hold up to 350 MHz.
 
 ## How to Contribute
 

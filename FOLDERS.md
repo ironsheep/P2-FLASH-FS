@@ -473,6 +473,7 @@ Every code is the driver's. The object defines the names its calls return, as th
 | E_FLASH_TIMEOUT | Flash chip did not finish an erase or program in time, filesystem unmounted |
 | E_NOT_A_DIR | A folder of the name is a file |
 | E_NOT_A_FILE | The name is a folder, not a file |
+| E_BAD_BLOCK | A block of the file fails its CRC check; nothing was changed |
 
 SUCCESS is also defined, with the text "SUCCESS: No error". In the object, E_BAD_FILENAME also means a path that names a folder where a file is needed. E_NO_HANDLE means that `MAX_FLASH_BUFFERS` files are open, or that `MAX_OPEN_DIRS` listings are. The driver's other codes (E_END_OF_FILE, E_FILE_SEEK, E_BAD_SEEK_ARG, E_BAD_BLOCKS_REMOVED and E_INCOMPLETE_STRING) come from its own calls, and a program names them through the driver: `flash.E_END_OF_FILE`.
 

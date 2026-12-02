@@ -1,0 +1,1152 @@
+'' =================================================================================================
+''
+''   File....... RT_bad_block_tests.spin2
+''   Purpose.... This object damages one block of a file on the flash while the filesystem is
+''               mounted, one bit of its data, so that its stored CRC no longer matches, and checks
+''               that every call that would load, copy or rewrite that block returns E_BAD_BLOCK and
+''               changes nothing on the flash: open() and open_circular() of the file, read() and
+''               the typed reads, seek(), an "r+" write, rename(), the commit of a "w+" file and the
+''               trim of a circular file.  It checks that a read handle stays open and usable at its
+''               position, that a block move that picks the damaged block leaves it where it is while
+''               the write that asked for a block succeeds, that the free-block count stays balanced,
+''               and that the next mount() removes the damaged file with E_BAD_BLOCKS_REMOVED and
+''               keeps the other files whole
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail.....stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 02 DEC 2026
+''
+'' =================================================================================================
+
+{ Each group starts from a fresh format with three files: a three-block file whose blocks the groups
+  damage, a two-block file and a one-block file.  The damage is made with the driver's TEST_damageBlock()
+  hook while the filesystem is mounted: it clears one bit of the data area of one block and changes
+  nothing else, so the driver's tables still hold the block as part of its file, as a bit error that
+  arises after the mount leaves them.  Every damaged block is read back before it is used: it must
+  have changed, kept its lifecycle, and, when it is active, no longer match its stored CRC.
+
+  "Nothing changed on the flash" is checked with a fingerprint of each block of the damaged file, a
+  CRC over all 4KB, taken just after the damage and compared after the calls, and with stats(): the
+  blocks in use, the files, and the blocks in use and free adding up to every block.  A block
+  allocation can move a random block of any file to wear-level the flash, so the fingerprints of the
+  blocks that were not damaged are compared only in the groups whose calls allocate no block.
+
+  The groups:
+  - a read handle meets a damaged body block: read() stops before it, the typed reads and a seek into
+    it fail, and the handle stays open where it was, so a seek back and a seek past the block work;
+  - a damaged head block: open() "r" and "r+", open_circular() "r" and rename() fail, and every
+    handle is still free afterwards;
+  - a damaged last block: open() "a" and open_circular() "a" fail, while a read of the file stops at
+    the block;
+  - an "r+" handle with an edit in its buffer meets a damaged body block: the seek, the read and the
+    write across it fail, and the edited block is not rewritten until close();
+  - a "w+" file whose inactive head copy is damaged: the seek to it, flush() and close() fail, the file
+    is not committed, and the file it would replace stays as it was until mount() removes the blocks
+    the "w+" file left;
+  - a circular file whose head block is damaged: the close() and the flush() of an append commit the
+    bytes, and the trim, which would copy the damaged head, is not made;
+  - a block allocation is made to pick a damaged body block, with TEST_setTargetBlock(), once for an
+    append to another file and once for a new file: both writes succeed in another block, and the
+    damaged block stays where it was, with its file;
+  - after each group that leaves a damaged file, an unmount() and a mount(): E_BAD_BLOCKS_REMOVED, the
+    damaged file gone, the other files whole, and a second mount() that is clean.
+
+  The hook refusal cases run last: a hook that did not check its address would write the flash
+  below the filesystem.
+}
+
+CON
+
+    _CLKFREQ  = 320_000_000
+
+{
+    ' debug via serial to RPi (using RPi gateway pins)
+    '  USES LED1 (56) and LED2 (57) pins
+    DEBUG_PIN_TX = 57           ' GRY GPIO 10
+    DEBUG_PIN_RX = 56           ' WHT GPIO 8 (gnd is BLK GPIO 6)
+    DEBUG_WINDOWS_OFF = -1      ' no debug windows showing
+    DEBUG_BAUD = 2_000_000      ' comms at 2Mbit
+'}
+
+OBJ
+    flash       : "flash_fs"
+    utils       : "RT_utilities"
+
+CON ' ---- Test Geometry ----
+
+    BODY_TAIL_BYTES      = 1000                                                                     ' bytes of a file that go into its last body block
+    DAMAGED_BYTES        = flash.BYTES_IN_HEAD_BLOCK + flash.BYTES_IN_BODY_BLOCK + BODY_TAIL_BYTES  ' bytes of the file the groups damage: a head and two body blocks
+    OTHER_BYTES          = flash.BYTES_IN_HEAD_BLOCK + BODY_TAIL_BYTES                              ' bytes of the two-block file
+    SMALL_BYTES          = 100                                                                      ' bytes of the one-block file
+    DAMAGED_SEED         = 1                                                                        ' first data byte of the file the groups damage
+    OTHER_SEED           = 2                                                                        ' first data byte of the two-block file
+    SMALL_SEED           = 3                                                                        ' first data byte of the one-block file
+    DAMAGED_BLOCKS       = 3                                                                        ' blocks of the file the groups damage
+    OTHER_BLOCKS         = 2                                                                        ' blocks of the two-block file
+    SMALL_BLOCKS         = 1                                                                        ' blocks of the one-block file
+    SET_FILES            = 3                                                                        ' files each group writes
+    SET_BLOCKS           = DAMAGED_BLOCKS + OTHER_BLOCKS + SMALL_BLOCKS                             ' blocks of those files
+    BODY1_OFFSET         = flash.BYTES_IN_HEAD_BLOCK                                                ' file offset of the first byte of the first body block
+    BODY2_OFFSET         = flash.BYTES_IN_HEAD_BLOCK + flash.BYTES_IN_BODY_BLOCK                    ' file offset of the first byte of the second body block
+    INTO_BLOCK_BYTES     = 5                                                                        ' bytes past the start of a block that a seek into it asks for
+    BACK_BYTES           = 10                                                                       ' bytes a seek back moves, and a short read reads
+    NO_BYTES             = 0                                                                        ' the count a read that reads nothing returns
+    ONE_BYTE             = 1                                                                        ' bytes of a read that reaches past the end of the file
+    STR_BUF_BYTES        = 10                                                                       ' size of the buffer rd_str() is given
+    EDIT_BYTES           = 10                                                                       ' bytes the "r+" handle rewrites at the start of the file
+    EDIT_SEED            = $A5                                                                      ' first byte of that edit
+    WPLUS_BYTES          = flash.BYTES_IN_HEAD_BLOCK + BODY_TAIL_BYTES                              ' bytes the "w+" handle writes: past its head block into a body block
+    WPLUS_SEED           = 4                                                                        ' first data byte of the "w+" file
+    LATE_BYTES           = 10                                                                       ' bytes a handle writes after a call that failed, to show it is still open
+    WPLUS_BLOCKS         = 2                                                                        ' blocks the "w+" handle has on the flash: its inactive head copy and one body block
+    ONE_TEMP_BLOCK       = 1                                                                        ' B_TEMP blocks while the "w+" file is open: its head copy alone
+    CIRC_LIMIT           = flash.BYTES_IN_HEAD_BLOCK + 2000                                         ' size limit of the circular file: a head and part of a body block
+    CIRC_SEED            = 5                                                                        ' first data byte of the circular file
+    CIRC_APPEND_BYTES    = 100                                                                      ' bytes each append to the circular file writes
+    CIRC_BLOCKS          = 2                                                                        ' blocks of the circular file
+    APPEND_BYTES         = flash.BYTES_IN_BODY_BLOCK - BODY_TAIL_BYTES + 500                        ' bytes appended to the two-block file: they fill its body block and start a third
+    APPENDED_BLOCKS      = 3                                                                        ' blocks of the two-block file after the append
+    NEW_BYTES            = flash.BYTES_IN_HEAD_BLOCK + BODY_TAIL_BYTES                              ' bytes of the file written while the damaged block is named
+    NEW_SEED             = 6                                                                        ' first data byte of that file
+    NEW_BLOCKS           = 2                                                                        ' blocks of that file
+    MOVED_KEPT_BLOCKS    = APPENDED_BLOCKS + SMALL_BLOCKS + NEW_BLOCKS                              ' blocks of the files the move group keeps: the appended, the one-block and the new file
+    BYTE_MASK           = $FF                                                                      ' keeps a value to one byte
+    NO_BLOCK             = -1                                                                       ' a block address no block has
+    NO_FILE              = 0                                                                        ' the name address of a remount that removes no named file
+    FIRST_BLOCK_ADDR     = 0                                                                        ' first block address of the filesystem
+    BEFORE_FIRST_BLOCK   = -1                                                                       ' the block address just below the filesystem
+    BAD_BLOCK_CODE       = -24                                                                      ' the value of E_BAD_BLOCK
+
+    ' The blocks of the file the groups damage, as indexes into the lists of their addresses and fingerprints
+    #0, BLK_HEAD, BLK_BODY1, BLK_BODY2
+
+    ' The files that must survive a remount:
+    '  KEEP_SET   - the three files of the group as written
+    '  KEEP_MOVED - the two-block file with its append, the one-block file and the new file
+    #0, KEEP_SET, KEEP_MOVED
+
+CON ' ---- Block Format ----
+
+    CYCLE_TOP           = 7                                         ' top bit of the lifecycle, in the first byte of a block
+    CYCLE_BOTTOM        = 5                                         ' bottom bit of the lifecycle
+    CYCLE_INACTIVE      = %111                                      ' the lifecycle of a block programmed and not activated
+    CRC_BYTES           = 4                                         ' bytes of the CRC long at the end of the block, which covers the bytes before it
+    BLOCK_CRC_POLY      = $AD0424F3 rev 31                          ' polynomial of the block CRC
+
+DAT  ' ---- Files ----
+
+    damagedFile BYTE    "bb_damaged.bin", 0                         ' the three-block file whose blocks the groups damage
+    otherFile   BYTE    "bb_other.bin", 0                           ' a two-block file
+    smallFile   BYTE    "bb_small.bin", 0                           ' a one-block file
+    circFile    BYTE    "bb_circular.bin", 0                        ' a circular file whose head block one group damages
+    newFile     BYTE    "bb_new.bin", 0                             ' a file written while the damaged block is named for the allocations
+    renamedFile BYTE    "bb_renamed.bin", 0                         ' the name the damaged file is not given
+    errorText   BYTE    "E_BAD_BLOCK: A block of the file fails its CRC check", 0  ' the text string_for_error() gives E_BAD_BLOCK
+
+DAT  ' ---- Block Addresses and State ----
+
+    bSetUp          LONG    FALSE                                   ' TRUE when the group's files were written and their blocks found
+    blockAddr       LONG    NO_BLOCK[DAMAGED_BLOCKS]                ' the blocks of the file the groups damage, by BLK_HEAD, BLK_BODY1 and BLK_BODY2
+    blockPrints     LONG    0[DAMAGED_BLOCKS]                       ' the fingerprint of each of those blocks, taken after the damage
+    damagedAddr     LONG    NO_BLOCK                                ' the block the group damaged
+    damagedPrint    LONG    0                                       ' its fingerprint after the damage
+    circHeadAddr    LONG    NO_BLOCK                                ' the head block of the circular file
+    copyAddr        LONG    NO_BLOCK                                ' the inactive head copy of the "w+" file
+    readHndl        LONG    0                                       ' the handle a group reads the damaged file with
+    writeHndl       LONG    0                                       ' the handle a group writes with
+
+DAT  ' ---- Buffers ----
+
+    dataBuf     BYTE    0[DAMAGED_BYTES]                            ' what a file is written from and read into
+
+PUB go() | status, pFailedCall
+'' Run every bad-block test, then show the result.
+''
+
+' Local Variables:
+' @local status - status of the format and mount that start the run
+' @local pFailedCall - address of the name of the call that failed
+
+    pFailedCall := @"format()"
+    status := flash.format()                            ' Comment out this line to not erase all files
+    if status == flash.SUCCESS
+        pFailedCall := @"mount()"
+        status := flash.mount()
+
+    if status == flash.SUCCESS
+        utils.checkDriverInstance(flash.MAX_FILES_OPEN)
+
+        utils.showChipAndDriverVersion()
+        utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
+
+        testReadHandle()
+        testHeadBlock()
+        testLastBlock()
+        testModifyHandle()
+        testNewFileHead()
+        testCircularTrim()
+        testBlockMove()
+        DEBUG("* The next calls give the damage hook addresses outside the filesystem")
+        testHookRefusals()
+    else
+        utils.showError(pFailedCall, status)
+        utils.startTest(@"format() and mount()")        ' a filesystem that did not mount is a failed run
+        utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    DEBUG("* Test Complete")
+    utils.ShowTestResult(@"RT_bad_block_tests")
+
+PRI testReadHandle()
+' A read handle meets the damaged first body block: the reads stop before it, a seek into it fails, and the handle stays open and usable where it was.
+
+    utils.startTestGroup(@"a read handle and a damaged body block")
+    setUpFiles()
+    damageStep(@"damage the first body block of the three-block file", blockAddr[BLK_BODY1], TRUE)
+    readStopsStep()
+    readsAgainStep()
+    seekIntoStep()
+    readUsableStep()
+    readCloseStep()
+
+PRI readStopsStep() | readCount, errCode
+' Open the damaged file for reading and read all of it: the read stops at the end of the head block with E_BAD_BLOCK, the bytes before it whole, as one test.
+
+' Local Variables:
+' @local readCount - what read() returned
+' @local errCode - error() after read()
+
+    utils.startTest(@"open() 'r', then a read() of the whole file stops before the damaged block with E_BAD_BLOCK")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    readHndl := flash.open(@damagedFile, flash.FILEMODE_READ)
+    utils.evaluateSubValue(isUsableHandle(readHndl), @"open() 'r' returns a handle: the head block passes", TRUE)
+    if isUsableHandle(readHndl)
+        bytefill(@dataBuf, 0, DAMAGED_BYTES)
+        readCount := flash.read(readHndl, @dataBuf, DAMAGED_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"bytes read(): the head block's", flash.BYTES_IN_HEAD_BLOCK)
+        utils.evaluateSubStatus(errCode, @"error() after read()", flash.E_BAD_BLOCK)
+        utils.evaluateSubValue(patternMatches(flash.BYTES_IN_HEAD_BLOCK, DAMAGED_SEED), @"the bytes read are the file's", TRUE)
+
+PRI readsAgainStep() | readCount, errCode, value
+' Read again at the damaged block with read() and each typed read: each fails with E_BAD_BLOCK and reads nothing, as one test.
+
+' Local Variables:
+' @local readCount - what read() and rd_str() returned
+' @local errCode - error() after a read
+' @local value - what rd_byte() and rd_word() returned
+
+    utils.startTest(@"read(), rd_byte(), rd_word(), rd_long() and rd_str() at the damaged block give E_BAD_BLOCK")
+    utils.evaluateSubValue(isUsableHandle(readHndl), @"the damaged file is open", TRUE)
+    if isUsableHandle(readHndl)
+        readCount := flash.read(readHndl, @dataBuf, BACK_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"bytes read() reads", NO_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after read()", flash.E_BAD_BLOCK)
+        value := flash.rd_byte(readHndl)
+        checkCall(value, @"rd_byte()", flash.E_BAD_BLOCK)
+        value := flash.rd_word(readHndl)
+        checkCall(value, @"rd_word()", flash.E_BAD_BLOCK)
+        flash.rd_long(readHndl)
+        utils.evaluateSubStatus(flash.error(), @"error() after rd_long()", flash.E_BAD_BLOCK)
+        readCount := flash.rd_str(readHndl, @dataBuf, STR_BUF_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"characters rd_str() reads", NO_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after rd_str()", flash.E_BAD_BLOCK)
+
+PRI seekIntoStep() | position
+' Seek into the damaged block: the seek fails with E_BAD_BLOCK, as one test.
+
+' Local Variables:
+' @local position - what seek() returned
+
+    utils.startTest(@"seek() into the damaged block gives E_BAD_BLOCK")
+    utils.evaluateSubValue(isUsableHandle(readHndl), @"the damaged file is open", TRUE)
+    if isUsableHandle(readHndl)
+        position := flash.seek(readHndl, BODY1_OFFSET + INTO_BLOCK_BYTES, flash.SK_FILE_START)
+        checkCall(position, @"seek() into the damaged block", flash.E_BAD_BLOCK)
+
+PRI readUsableStep() | position, readCount, errCode
+' The handle is still at the end of the head block: a seek back from there and a read work, and a seek past the damaged block and a read reach the end of the file, as one test.
+
+' Local Variables:
+' @local position - what seek() returned
+' @local readCount - what read() returned
+' @local errCode - error() after read()
+
+    utils.startTest(@"the read handle stays open and usable at the position it had")
+    utils.evaluateSubValue(isUsableHandle(readHndl), @"the damaged file is open", TRUE)
+    if isUsableHandle(readHndl)
+        position := flash.seek(readHndl, -BACK_BYTES, flash.SK_CURRENT_POSN)
+        utils.evaluateSubValue(position, @"seek() back from the position the failed calls left", BODY1_OFFSET - BACK_BYTES)
+        readCount := flash.read(readHndl, @dataBuf, BACK_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"bytes read() reads up to the damaged block", BACK_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after that read()", flash.SUCCESS)
+        utils.evaluateSubValue(patternMatches(BACK_BYTES, DAMAGED_SEED + BODY1_OFFSET - BACK_BYTES), @"those bytes are the file's", TRUE)
+
+        position := flash.seek(readHndl, BODY2_OFFSET, flash.SK_FILE_START)
+        utils.evaluateSubValue(position, @"seek() to the last block, past the damaged one", BODY2_OFFSET)
+        readCount := flash.read(readHndl, @dataBuf, BODY_TAIL_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"bytes read() reads in the last block", BODY_TAIL_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after that read()", flash.SUCCESS)
+        utils.evaluateSubValue(patternMatches(BODY_TAIL_BYTES, DAMAGED_SEED + BODY2_OFFSET), @"those bytes are the file's", TRUE)
+        readCount := flash.read(readHndl, @dataBuf, ONE_BYTE)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"bytes read() reads past the end", NO_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after the read past the end", flash.E_END_OF_FILE)
+
+PRI readCloseStep() | status
+' Close the read handle, and check the damaged file's blocks and the block counts are unchanged, as one test.
+
+' Local Variables:
+' @local status - what close() returned
+
+    utils.startTest(@"close() succeeds, and nothing on the flash changed")
+    utils.evaluateSubValue(isUsableHandle(readHndl), @"the damaged file is open", TRUE)
+    if isUsableHandle(readHndl)
+        status := utils.closeHandle(readHndl)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+    checkPrints()
+    checkStats(SET_BLOCKS, SET_FILES)
+
+PRI testHeadBlock()
+' The head block of the file is damaged: the opens that load it and rename() fail, and every handle is still free afterwards.
+
+    utils.startTestGroup(@"a damaged head block")
+    setUpFiles()
+    damageStep(@"damage the head block of the three-block file", blockAddr[BLK_HEAD], TRUE)
+    headOpensStep()
+    headRenameStep()
+    handlesFreeStep()
+    unchangedStep()
+
+PRI headOpensStep() | handle
+' open() "r" and "r+" and open_circular() "r" of the file fail with E_BAD_BLOCK, as one test.
+
+' Local Variables:
+' @local handle - what an open returned
+
+    utils.startTest(@"open() 'r' and 'r+' and open_circular() 'r' give E_BAD_BLOCK")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    handle := flash.open(@damagedFile, flash.FILEMODE_READ)
+    checkCall(handle, @"open() 'r'", flash.E_BAD_BLOCK)
+    handle := flash.open(@damagedFile, flash.FILEMODE_READ_EXTENDED)
+    checkCall(handle, @"open() 'r+'", flash.E_BAD_BLOCK)
+    handle := flash.open_circular(@damagedFile, flash.FILEMODE_READ, DAMAGED_BYTES)
+    checkCall(handle, @"open_circular() 'r'", flash.E_BAD_BLOCK)
+
+PRI headRenameStep() | status
+' rename() of the file fails with E_BAD_BLOCK and the file keeps its name, as one test.
+
+' Local Variables:
+' @local status - what rename() returned
+
+    utils.startTest(@"rename() gives E_BAD_BLOCK and the file keeps its name")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    status := flash.rename(@damagedFile, @renamedFile)
+    checkCall(status, @"rename()", flash.E_BAD_BLOCK)
+    utils.evaluateSubValue(flash.exists(@damagedFile), @"the file has its old name", TRUE)
+    utils.evaluateSubValue(flash.exists(@renamedFile), @"no file has the new name", FALSE)
+
+PRI handlesFreeStep() | firstHndl, secondHndl, status
+' After the opens that failed, the two other files open at once, so no handle was kept, as one test.
+
+' Local Variables:
+' @local firstHndl - the handle of the two-block file
+' @local secondHndl - the handle of the one-block file
+' @local status - what close() returned
+
+    utils.startTest(@"the failed opens kept no handle: two other files open at once")
+    firstHndl := flash.open(@otherFile, flash.FILEMODE_READ)
+    secondHndl := flash.open(@smallFile, flash.FILEMODE_READ)
+    utils.evaluateSubValue(isUsableHandle(firstHndl), @"open() of the two-block file returns a handle", TRUE)
+    utils.evaluateSubValue(isUsableHandle(secondHndl), @"open() of the one-block file returns a handle", TRUE)
+    if isUsableHandle(firstHndl)
+        status := utils.closeHandle(firstHndl)
+        utils.evaluateSubStatus(status, @"close() of the two-block file", flash.SUCCESS)
+    if isUsableHandle(secondHndl)
+        status := utils.closeHandle(secondHndl)
+        utils.evaluateSubStatus(status, @"close() of the one-block file", flash.SUCCESS)
+
+PRI unchangedStep()
+' Check the damaged file's blocks and the block counts are unchanged, as one test.
+
+    utils.startTest(@"nothing on the flash changed")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    checkPrints()
+    checkStats(SET_BLOCKS, SET_FILES)
+
+PRI testLastBlock()
+' The last block of the file is damaged: the appends that load it fail, and a read of the file stops at it.
+
+    utils.startTestGroup(@"a damaged last block")
+    setUpFiles()
+    damageStep(@"damage the last block of the three-block file", blockAddr[BLK_BODY2], TRUE)
+    lastAppendsStep()
+    handlesFreeStep()
+    lastReadStep()
+    unchangedStep()
+
+PRI lastAppendsStep() | handle
+' open() "a" and open_circular() "a" of the file fail with E_BAD_BLOCK, as one test.
+
+' Local Variables:
+' @local handle - what an open returned
+
+    utils.startTest(@"open() 'a' and open_circular() 'a' give E_BAD_BLOCK")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    handle := flash.open(@damagedFile, flash.FILEMODE_APPEND)
+    checkCall(handle, @"open() 'a'", flash.E_BAD_BLOCK)
+    handle := flash.open_circular(@damagedFile, flash.FILEMODE_APPEND, DAMAGED_BYTES)
+    checkCall(handle, @"open_circular() 'a'", flash.E_BAD_BLOCK)
+
+PRI lastReadStep() | readCount, errCode, status
+' Read all of the file: the read stops at the end of the first body block with E_BAD_BLOCK, the bytes before it whole, as one test.
+
+' Local Variables:
+' @local readCount - what read() returned
+' @local errCode - error() after read()
+' @local status - what close() returned
+
+    utils.startTest(@"a read() of the whole file stops before the damaged last block")
+    readHndl := flash.open(@damagedFile, flash.FILEMODE_READ)
+    utils.evaluateSubValue(isUsableHandle(readHndl), @"open() 'r' returns a handle", TRUE)
+    if isUsableHandle(readHndl)
+        bytefill(@dataBuf, 0, DAMAGED_BYTES)
+        readCount := flash.read(readHndl, @dataBuf, DAMAGED_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"bytes read(): the head and first body block's", BODY2_OFFSET)
+        utils.evaluateSubStatus(errCode, @"error() after read()", flash.E_BAD_BLOCK)
+        utils.evaluateSubValue(patternMatches(BODY2_OFFSET, DAMAGED_SEED), @"the bytes read are the file's", TRUE)
+        status := utils.closeHandle(readHndl)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+
+PRI testModifyHandle()
+' An "r+" handle with an edit in its buffer meets the damaged first body block: the seek, the read and the write across it fail, and the edited block is not rewritten until close().
+
+    utils.startTestGroup(@"an 'r+' handle with an edit and a damaged body block")
+    setUpFiles()
+    modifyOpenStep()
+    damageStep(@"damage the first body block of the three-block file", blockAddr[BLK_BODY1], TRUE)
+    modifySeekStep()
+    modifyReadStep()
+    modifyWriteStep()
+    modifyCloseStep()
+
+PRI modifyOpenStep() | writeCount, errCode
+' Open the file with "r+" and rewrite its first bytes, which stay in the buffer, as one test.
+
+' Local Variables:
+' @local writeCount - what write() returned
+' @local errCode - error() after write()
+
+    utils.startTest(@"open() 'r+' and rewrite the first bytes of the head block")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    writeHndl := flash.open(@damagedFile, flash.FILEMODE_READ_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'r+' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        fillPattern(EDIT_BYTES, EDIT_SEED)
+        writeCount := flash.write(writeHndl, @dataBuf, EDIT_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(writeCount, @"bytes write() writes", EDIT_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after write()", flash.SUCCESS)
+
+PRI modifySeekStep() | position
+' A seek into the damaged block fails with E_BAD_BLOCK, the position stays, and the edited head block is not rewritten, as one test.
+
+' Local Variables:
+' @local position - what seek() returned
+
+    utils.startTest(@"'r+': seek() into the damaged block gives E_BAD_BLOCK and rewrites nothing")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the file is open with 'r+'", TRUE)
+    if isUsableHandle(writeHndl)
+        position := flash.seek(writeHndl, BODY1_OFFSET + INTO_BLOCK_BYTES, flash.SK_FILE_START)
+        checkCall(position, @"seek() into the damaged block", flash.E_BAD_BLOCK)
+        position := flash.seek(writeHndl, 0, flash.SK_CURRENT_POSN)
+        utils.evaluateSubValue(position, @"the position is still just after the edit", EDIT_BYTES)
+        checkPrints()
+
+PRI modifyReadStep() | position, readCount, errCode
+' A read across into the damaged block stops before it with E_BAD_BLOCK, and the edited head block is not rewritten, as one test.
+
+' Local Variables:
+' @local position - what seek() returned
+' @local readCount - what read() returned
+' @local errCode - error() after read()
+
+    utils.startTest(@"'r+': a read() across into the damaged block stops before it with E_BAD_BLOCK")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the file is open with 'r+'", TRUE)
+    if isUsableHandle(writeHndl)
+        position := flash.seek(writeHndl, BODY1_OFFSET - BACK_BYTES, flash.SK_FILE_START)
+        utils.evaluateSubValue(position, @"seek() to just before the end of the head block", BODY1_OFFSET - BACK_BYTES)
+        readCount := flash.read(writeHndl, @dataBuf, BACK_BYTES + BACK_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(readCount, @"bytes read(): those before the damaged block", BACK_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after read()", flash.E_BAD_BLOCK)
+        checkPrints()
+
+PRI modifyWriteStep() | writeCount, status, position
+' A write and a wr_byte() at the end of the head block fail with E_BAD_BLOCK, the position stays, and the edited head block is not rewritten, as one test.
+
+' Local Variables:
+' @local writeCount - what write() returned
+' @local status - what wr_byte() returned
+' @local position - what seek() returned
+
+    utils.startTest(@"'r+': write() and wr_byte() into the damaged block give E_BAD_BLOCK")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the file is open with 'r+'", TRUE)
+    if isUsableHandle(writeHndl)
+        writeCount := flash.write(writeHndl, @dataBuf, BACK_BYTES)
+        checkCall(writeCount, @"write() of bytes for the damaged block", flash.E_BAD_BLOCK)
+        status := flash.wr_byte(writeHndl, EDIT_SEED)
+        checkCall(status, @"wr_byte() of a byte for the damaged block", flash.E_BAD_BLOCK)
+        position := flash.seek(writeHndl, -BACK_BYTES, flash.SK_CURRENT_POSN)
+        utils.evaluateSubValue(position, @"seek() back from the position the failed calls left", BODY1_OFFSET - BACK_BYTES)
+        checkPrints()
+        checkStats(SET_BLOCKS, SET_FILES)
+
+PRI modifyCloseStep() | status, readCount, errCode
+' close() rewrites the edited head block, and the edit reads back, as one test.
+
+' Local Variables:
+' @local status - what close() returned
+' @local readCount - what read() returned
+' @local errCode - error() after read()
+
+    utils.startTest(@"'r+': close() rewrites the edited head block, and the edit reads back")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the file is open with 'r+'", TRUE)
+    if isUsableHandle(writeHndl)
+        status := utils.closeHandle(writeHndl)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        readHndl := flash.open(@damagedFile, flash.FILEMODE_READ)
+        utils.evaluateSubValue(isUsableHandle(readHndl), @"open() 'r' returns a handle", TRUE)
+        if isUsableHandle(readHndl)
+            readCount := flash.read(readHndl, @dataBuf, EDIT_BYTES)
+            errCode := flash.error()
+            utils.evaluateSubValue(readCount, @"bytes read() reads", EDIT_BYTES)
+            utils.evaluateSubStatus(errCode, @"error() after read()", flash.SUCCESS)
+            utils.evaluateSubValue(patternMatches(EDIT_BYTES, EDIT_SEED), @"the bytes read are the edit", TRUE)
+            status := utils.closeHandle(readHndl)
+            utils.evaluateSubStatus(status, @"close() of the read handle", flash.SUCCESS)
+        checkStats(SET_BLOCKS, SET_FILES)
+
+PRI testNewFileHead()
+' A "w+" file replacing the one-block file has its inactive head copy damaged: the seek to it, flush() and close() fail, the file is not committed, and mount() removes what it left.
+
+    utils.startTestGroup(@"a 'w+' file whose inactive head copy is damaged")
+    setUpFiles()
+    wplusWriteStep()
+    damageStep(@"damage the inactive head copy of the 'w+' file", copyAddr, FALSE)
+    wplusSeekStep()
+    wplusFlushStep()
+    wplusCloseStep()
+    remountStep(NO_FILE, KEEP_SET)
+    secondMountStep()
+
+PRI wplusWriteStep() | writeCount, errCode, tempCount, pBlock
+' Open the one-block file with "w+" and write past its head block, then find the head copy, the one B_TEMP block, as one test.
+
+' Local Variables:
+' @local writeCount - what write() returned
+' @local errCode - error() after write()
+' @local tempCount - blocks the table holds as B_TEMP
+' @local pBlock - address of the head copy as read
+
+    utils.startTest(@"open() 'w+' on the one-block file, write past the head block and find the inactive head copy")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    copyAddr := NO_BLOCK
+    writeHndl := flash.open(@smallFile, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w+' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        fillPattern(WPLUS_BYTES, WPLUS_SEED)
+        writeCount := flash.write(writeHndl, @dataBuf, WPLUS_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(writeCount, @"bytes write() writes", WPLUS_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after write()", flash.SUCCESS)
+        tempCount, copyAddr := findTempBlocks()
+        utils.evaluateSubValue(tempCount, @"B_TEMP blocks: the head copy alone", ONE_TEMP_BLOCK)
+        if copyAddr <> NO_BLOCK
+            pBlock := flash.TEST_readBlock(copyAddr)
+            utils.evaluateSubValue(pBlock > 0 AND cycleOf(pBlock) == CYCLE_INACTIVE, @"the head copy is inactive on the flash", TRUE)
+        checkStats(SET_BLOCKS + WPLUS_BLOCKS, SET_FILES)
+
+PRI wplusSeekStep() | position, writeCount, errCode
+' A seek to the start of the file, in the damaged head copy, fails with E_BAD_BLOCK, and the handle still writes where it was, as one test.
+
+' Local Variables:
+' @local position - what seek() returned
+' @local writeCount - what write() returned
+' @local errCode - error() after write()
+
+    utils.startTest(@"'w+': seek() into the damaged head copy gives E_BAD_BLOCK, and the handle still writes")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the file is open with 'w+'", TRUE)
+    if isUsableHandle(writeHndl)
+        position := flash.seek(writeHndl, 0, flash.SK_FILE_START)
+        checkCall(position, @"seek() to the start of the file", flash.E_BAD_BLOCK)
+        writeCount := flash.write(writeHndl, @dataBuf, LATE_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(writeCount, @"bytes write() writes after the failed seek", LATE_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after that write()", flash.SUCCESS)
+        checkDamagedPrint()
+        checkStats(SET_BLOCKS + WPLUS_BLOCKS, SET_FILES)
+
+PRI wplusFlushStep() | status
+' flush() fails with E_BAD_BLOCK and commits nothing: the file the "w+" file would replace keeps its size, as one test.
+
+' Local Variables:
+' @local status - what flush() returned
+
+    utils.startTest(@"'w+': flush() gives E_BAD_BLOCK and commits nothing")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the file is open with 'w+'", TRUE)
+    if isUsableHandle(writeHndl)
+        status := flash.flush(writeHndl)
+        checkCall(status, @"flush()", flash.E_BAD_BLOCK)
+        utils.evaluateSubValue(flash.file_size(@smallFile), @"the file it would replace keeps its size", SMALL_BYTES)
+        checkDamagedPrint()
+        checkStats(SET_BLOCKS + WPLUS_BLOCKS, SET_FILES)
+
+PRI wplusCloseStep() | status, errCode
+' close() fails with E_BAD_BLOCK and commits nothing: the replaced file reads back whole, and the head copy stays on the flash as it was, as one test.
+
+' Local Variables:
+' @local status - what close() returned
+' @local errCode - error() after close()
+
+    utils.startTest(@"'w+': close() gives E_BAD_BLOCK, and the file it would replace stays whole")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the file is open with 'w+'", TRUE)
+    if isUsableHandle(writeHndl)
+        status := utils.closeHandle(writeHndl)
+        errCode := flash.error()
+        utils.evaluateSubStatus(status, @"close()", flash.E_BAD_BLOCK)
+        utils.evaluateSubStatus(errCode, @"error() after close()", flash.E_BAD_BLOCK)
+        utils.evaluateSubValue(fileMatches(@smallFile, SMALL_BYTES, SMALL_SEED), @"the file it would replace reads back whole", TRUE)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(copyAddr), @"the head copy is still B_TEMP", flash.B_TEMP)
+        checkDamagedPrint()
+        checkStats(SET_BLOCKS + WPLUS_BLOCKS, SET_FILES)
+
+PRI testCircularTrim()
+' A circular file has its head block damaged: an append commits its bytes, and the trim, which would copy the head, is not made, at close() and at flush().
+
+    utils.startTestGroup(@"a circular file whose head block is damaged")
+    setUpFiles()
+    circWriteStep()
+    damageStep(@"damage the head block of the circular file", circHeadAddr, TRUE)
+    circCloseStep()
+    circFlushStep()
+    remountStep(@circFile, KEEP_SET)
+    secondMountStep()
+
+PRI circWriteStep() | handle, writeCount, status, pBuff, pBuff2
+' Write a circular file to its limit, and find its head block, as one test.
+
+' Local Variables:
+' @local handle - the handle of the circular file
+' @local writeCount - what write() returned
+' @local status - what close() returned
+' @local pBuff - head block buffer the block hook returned
+' @local pBuff2 - body block buffer the block hook returned
+
+    utils.startTest(@"write a circular file to its limit and find its head block")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    circHeadAddr := NO_BLOCK
+    handle := flash.open_circular(@circFile, flash.FILEMODE_APPEND, CIRC_LIMIT)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open_circular() 'a' returns a handle", TRUE)
+    if isUsableHandle(handle)
+        fillPattern(CIRC_LIMIT, CIRC_SEED)
+        writeCount := flash.write(handle, @dataBuf, CIRC_LIMIT)
+        utils.evaluateSubValue(writeCount, @"bytes write() writes", CIRC_LIMIT)
+        status := utils.closeHandle(handle)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        pBuff, pBuff2, circHeadAddr, _ := flash.TEST_get4kBlockAndNextAtOffset(@circFile, 0)
+        utils.evaluateSubValue(pBuff <> 0 AND pBuff2 <> 0, @"the circular file has a head and a body block", TRUE)
+        utils.evaluateSubValue(flash.file_size(@circFile), @"the circular file's size", CIRC_LIMIT)
+        checkStats(SET_BLOCKS + CIRC_BLOCKS, SET_FILES + 1)
+
+PRI circCloseStep() | handle, writeCount, status, errCode
+' Append to the circular file and close it: the bytes are committed, the trim gives E_BAD_BLOCK, and the damaged head stays, as one test.
+
+' Local Variables:
+' @local handle - the handle of the circular file
+' @local writeCount - what write() returned
+' @local status - what close() returned
+' @local errCode - error() after close()
+
+    utils.startTest(@"circular: close() commits the append and gives E_BAD_BLOCK for the trim")
+    handle := flash.open_circular(@circFile, flash.FILEMODE_APPEND, CIRC_LIMIT)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open_circular() 'a' returns a handle: the last block passes", TRUE)
+    if isUsableHandle(handle)
+        writeCount := flash.write(handle, @dataBuf, CIRC_APPEND_BYTES)
+        utils.evaluateSubValue(writeCount, @"bytes write() writes", CIRC_APPEND_BYTES)
+        status := utils.closeHandle(handle)
+        errCode := flash.error()
+        utils.evaluateSubStatus(status, @"close()", flash.E_BAD_BLOCK)
+        utils.evaluateSubStatus(errCode, @"error() after close()", flash.E_BAD_BLOCK)
+        utils.evaluateSubValue(flash.file_size(@circFile), @"the file holds the append, untrimmed", CIRC_LIMIT + CIRC_APPEND_BYTES)
+        checkDamagedPrint()
+        checkStats(SET_BLOCKS + CIRC_BLOCKS, SET_FILES + 1)
+
+PRI circFlushStep() | handle, writeCount, status, errCode
+' Append to the circular file and flush it: the bytes are committed, the trim gives E_BAD_BLOCK, the handle stays open, and its close() gives E_BAD_BLOCK again, as one test.
+
+' Local Variables:
+' @local handle - the handle of the circular file
+' @local writeCount - what write() returned
+' @local status - what flush() and close() returned
+' @local errCode - error() after close()
+
+    utils.startTest(@"circular: flush() commits the append, gives E_BAD_BLOCK for the trim, and keeps the handle")
+    handle := flash.open_circular(@circFile, flash.FILEMODE_APPEND, CIRC_LIMIT)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open_circular() 'a' returns a handle", TRUE)
+    if isUsableHandle(handle)
+        writeCount := flash.write(handle, @dataBuf, CIRC_APPEND_BYTES)
+        utils.evaluateSubValue(writeCount, @"bytes write() writes", CIRC_APPEND_BYTES)
+        status := flash.flush(handle)
+        checkCall(status, @"flush()", flash.E_BAD_BLOCK)
+        utils.evaluateSubValue(flash.file_size(@circFile), @"the file holds both appends, untrimmed", CIRC_LIMIT + CIRC_APPEND_BYTES + CIRC_APPEND_BYTES)
+        writeCount := flash.write(handle, @dataBuf, LATE_BYTES)
+        utils.evaluateSubValue(writeCount, @"bytes write() writes after the flush", LATE_BYTES)
+        status := utils.closeHandle(handle)
+        errCode := flash.error()
+        utils.evaluateSubStatus(status, @"close()", flash.E_BAD_BLOCK)
+        utils.evaluateSubStatus(errCode, @"error() after close()", flash.E_BAD_BLOCK)
+        utils.evaluateSubValue(flash.file_size(@circFile), @"the file holds every byte written, untrimmed", CIRC_LIMIT + CIRC_APPEND_BYTES + CIRC_APPEND_BYTES + LATE_BYTES)
+        checkDamagedPrint()
+        checkStats(SET_BLOCKS + CIRC_BLOCKS, SET_FILES + 1)
+
+PRI testBlockMove()
+' The damaged first body block is named for the block allocations: an append to another file and a new file each take another block, the damaged block stays with its file, and mount() removes that file.
+
+    utils.startTestGroup(@"a block move that picks a damaged block")
+    setUpFiles()
+    damageStep(@"damage the first body block of the three-block file", blockAddr[BLK_BODY1], TRUE)
+    moveAppendStep()
+    moveNewFileStep()
+    remountStep(@damagedFile, KEEP_MOVED)
+    secondMountStep()
+
+PRI moveAppendStep() | handle, writeCount, errCode, status
+' Name the damaged block and append to the two-block file past its body block: the append succeeds and the damaged block stays where it is, as one test.
+
+' Local Variables:
+' @local handle - the handle of the two-block file
+' @local writeCount - what write() returned
+' @local errCode - error() after write()
+' @local status - what close() and the hook returned
+
+    utils.startTest(@"an append to another file, whose allocation picks the damaged block, succeeds in another block")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    status := flash.TEST_setTargetBlock(damagedAddr)
+    utils.evaluateSubStatus(status, @"TEST_setTargetBlock() names the damaged block", flash.SUCCESS)
+    handle := flash.open(@otherFile, flash.FILEMODE_APPEND)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open() 'a' of the two-block file returns a handle", TRUE)
+    if isUsableHandle(handle)
+        fillPattern(APPEND_BYTES, OTHER_SEED + OTHER_BYTES)
+        writeCount := flash.write(handle, @dataBuf, APPEND_BYTES)
+        errCode := flash.error()
+        utils.evaluateSubValue(writeCount, @"bytes write() writes", APPEND_BYTES)
+        utils.evaluateSubStatus(errCode, @"error() after write()", flash.SUCCESS)
+        status := utils.closeHandle(handle)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+    status := flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+    utils.evaluateSubStatus(status, @"TEST_setTargetBlock() clears the name", flash.SUCCESS)
+    checkDamagedPrint()
+    utils.evaluateSubValue(flash.TEST_blockStateOf(damagedAddr), @"the damaged block is still a body block of its file", flash.B_BODY)
+    utils.evaluateSubValue(fileMatches(@otherFile, OTHER_BYTES + APPEND_BYTES, OTHER_SEED), @"the two-block file reads back whole with its append", TRUE)
+    checkStats(SET_BLOCKS - OTHER_BLOCKS + APPENDED_BLOCKS, SET_FILES)
+
+PRI moveNewFileStep() | status, bWritten
+' Name the damaged block and write a new two-block file: the write succeeds and the damaged block stays where it is, as one test.
+
+' Local Variables:
+' @local status - what the hook returned
+' @local bWritten - TRUE when the new file was written and closed
+
+    utils.startTest(@"a new file, whose allocation picks the damaged block, is written in another block")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    status := flash.TEST_setTargetBlock(damagedAddr)
+    utils.evaluateSubStatus(status, @"TEST_setTargetBlock() names the damaged block", flash.SUCCESS)
+    bWritten := writeFile(@newFile, NEW_BYTES, NEW_SEED)
+    utils.evaluateSubValue(bWritten, @"the new file is written and closed", TRUE)
+    status := flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+    utils.evaluateSubStatus(status, @"TEST_setTargetBlock() clears the name", flash.SUCCESS)
+    checkDamagedPrint()
+    utils.evaluateSubValue(flash.TEST_blockStateOf(damagedAddr), @"the damaged block is still a body block of its file", flash.B_BODY)
+    utils.evaluateSubValue(fileMatches(@newFile, NEW_BYTES, NEW_SEED), @"the new file reads back whole", TRUE)
+    checkStats(SET_BLOCKS - OTHER_BLOCKS + APPENDED_BLOCKS + NEW_BLOCKS, SET_FILES + 1)
+
+PRI testHookRefusals()
+' TEST_damageBlock() refuses an address outside the filesystem and an unmounted filesystem, and string_for_error() names E_BAD_BLOCK.
+
+    utils.startTestGroup(@"TEST_damageBlock() refusals and the E_BAD_BLOCK text")
+    refuseOutsideStep()
+    refuseUnmountedStep()
+    errorTextStep()
+
+PRI refuseOutsideStep() | status
+' TEST_damageBlock() refuses -1 and BLOCKS, as one test.
+
+' Local Variables:
+' @local status - what the hook returned
+
+    utils.startTest(@"TEST_damageBlock() refuses block addresses -1 and BLOCKS")
+    status := flash.TEST_damageBlock(BEFORE_FIRST_BLOCK)
+    checkCall(status, @"TEST_damageBlock(-1)", flash.E_TEST_BAD_BLOCK_ARG)
+    status := flash.TEST_damageBlock(flash.BLOCKS)
+    checkCall(status, @"TEST_damageBlock(BLOCKS)", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubValue(flash.MOUNTED(), @"the filesystem is still mounted", TRUE)
+
+PRI refuseUnmountedStep() | status
+' TEST_damageBlock() refuses to run while the filesystem is not mounted, as one test.
+
+' Local Variables:
+' @local status - what unmount(), the hook and mount() returned
+
+    utils.startTest(@"TEST_damageBlock() gives E_NOT_MOUNTED while the filesystem is not mounted")
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    status := flash.TEST_damageBlock(FIRST_BLOCK_ADDR)
+    checkCall(status, @"TEST_damageBlock(0)", flash.E_NOT_MOUNTED)
+    mountAndCheck(flash.SUCCESS)
+
+PRI errorTextStep()
+' E_BAD_BLOCK has its value and string_for_error() its text, as one test.
+
+    utils.startTest(@"E_BAD_BLOCK is -24 and string_for_error() names it")
+    utils.evaluateSubValue(flash.E_BAD_BLOCK, @"E_BAD_BLOCK", BAD_BLOCK_CODE)
+    utils.evaluateSubValue(strcomp(flash.string_for_error(flash.E_BAD_BLOCK), @errorText), @"string_for_error(E_BAD_BLOCK)", TRUE)
+
+PRI setUpFiles() | status, pBuff, pBuff2, headAddr, body1Addr, body2Addr, bDamaged, bOther, bSmall
+' Format, write the three files and find the three blocks of the file the group damages, as one test; bSetUp tells the later steps whether it worked.
+
+' Local Variables:
+' @local status - what format() returned
+' @local pBuff - first block buffer the block hook returned
+' @local pBuff2 - next block buffer the block hook returned
+' @local headAddr - the head block of the three-block file
+' @local body1Addr - its first body block
+' @local body2Addr - its second body block
+' @local bDamaged - TRUE when the three-block file was written and its three blocks found
+' @local bOther - TRUE when the two-block file was written
+' @local bSmall - TRUE when the one-block file was written
+
+    utils.startTest(@"set up: format, write three files and find the blocks of the file to damage")
+    bSetUp := FALSE
+    status := flash.format()
+    utils.evaluateSubStatus(status, @"format()", flash.SUCCESS)
+
+    bDamaged := writeFile(@damagedFile, DAMAGED_BYTES, DAMAGED_SEED)
+    pBuff, pBuff2, headAddr, body1Addr := flash.TEST_get4kBlockAndNextAtOffset(@damagedFile, 0)
+    bDamaged := bDamaged AND pBuff <> 0 AND pBuff2 <> 0
+    pBuff, pBuff2, _, body2Addr := flash.TEST_get4kBlockAndNextAtOffset(@damagedFile, BODY1_OFFSET)
+    bDamaged := bDamaged AND pBuff <> 0 AND pBuff2 <> 0
+    blockAddr[BLK_HEAD] := headAddr
+    blockAddr[BLK_BODY1] := body1Addr
+    blockAddr[BLK_BODY2] := body2Addr
+    utils.evaluateSubValue(bDamaged, @"the three-block file is written with a head and two body blocks", TRUE)
+
+    bOther := writeFile(@otherFile, OTHER_BYTES, OTHER_SEED)
+    utils.evaluateSubValue(bOther, @"the two-block file is written", TRUE)
+    bSmall := writeFile(@smallFile, SMALL_BYTES, SMALL_SEED)
+    utils.evaluateSubValue(bSmall, @"the one-block file is written", TRUE)
+    checkStats(SET_BLOCKS, SET_FILES)
+    bSetUp := status == flash.SUCCESS AND bDamaged AND bOther AND bSmall
+
+PRI damageStep(pTitle, blockAddress, bActive) | pBlock, cycleBefore, printBefore, status, errCode
+' Damage one block with the driver's hook while the filesystem is mounted, read it back, and fingerprint the blocks of the three-block file, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param blockAddress - the block to damage
+' @param bActive - TRUE for a block of a committed file, whose stored CRC is checked here; FALSE for an inactive head copy
+
+' Local Variables:
+' @local pBlock - address of the block as read
+' @local cycleBefore - the lifecycle of the block before the damage
+' @local printBefore - the fingerprint of the block before the damage
+' @local status - what the hook returned
+' @local errCode - error() after the hook
+
+    utils.startTest(pTitle)
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    utils.evaluateSubValue(blockAddress <> NO_BLOCK, @"the block to damage was found", TRUE)
+    damagedAddr := blockAddress
+    damagedPrint := 0
+    if bSetUp AND blockAddress <> NO_BLOCK
+        pBlock := flash.TEST_readBlock(blockAddress)
+        cycleBefore := pBlock > 0 ? cycleOf(pBlock) : NO_BLOCK
+        printBefore := blockPrint(blockAddress)
+        status := flash.TEST_damageBlock(blockAddress)
+        errCode := flash.error()
+        utils.evaluateSubStatus(status, @"TEST_damageBlock()", flash.SUCCESS)
+        utils.evaluateSubStatus(errCode, @"error() after TEST_damageBlock()", flash.SUCCESS)
+        damagedPrint := blockPrint(blockAddress)
+        utils.evaluateSubValue(damagedPrint <> printBefore, @"the block changed on the flash", TRUE)
+        pBlock := flash.TEST_readBlock(blockAddress)
+        utils.evaluateSubValue(pBlock > 0 AND cycleOf(pBlock) == cycleBefore, @"the block kept its lifecycle", TRUE)
+        if bActive
+            utils.evaluateSubValue(pBlock > 0 AND isCrcGood(pBlock), @"the block's stored CRC no longer matches", FALSE)
+        recordPrints()
+
+PRI remountStep(pGoneFile, keepSet) | status
+' Unmount and mount: mount() removes the damaged blocks with E_BAD_BLOCKS_REMOVED, the damaged file is gone, and the files that must survive read back whole, as one test.
+
+' @param pGoneFile - address of zstring with the name of the file mount() removes, or NO_FILE
+' @param keepSet - the files that must survive: KEEP_SET or KEEP_MOVED
+
+' Local Variables:
+' @local status - what unmount() returned
+
+    utils.startTest(@"unmount() and mount(): E_BAD_BLOCKS_REMOVED, the damaged file gone, the others whole")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    if bSetUp
+        status := flash.unmount()
+        utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+        mountAndCheck(flash.E_BAD_BLOCKS_REMOVED)
+        if pGoneFile <> NO_FILE
+            utils.evaluateSubValue(flash.exists(pGoneFile), @"the damaged file is gone", FALSE)
+        utils.evaluateSubValue(fileMatches(@smallFile, SMALL_BYTES, SMALL_SEED), @"the one-block file reads back whole", TRUE)
+        if keepSet == KEEP_SET
+            utils.evaluateSubValue(fileMatches(@damagedFile, DAMAGED_BYTES, DAMAGED_SEED), @"the three-block file reads back whole", TRUE)
+            utils.evaluateSubValue(fileMatches(@otherFile, OTHER_BYTES, OTHER_SEED), @"the two-block file reads back whole", TRUE)
+            checkStats(SET_BLOCKS, SET_FILES)
+        else
+            utils.evaluateSubValue(fileMatches(@otherFile, OTHER_BYTES + APPEND_BYTES, OTHER_SEED), @"the two-block file reads back whole with its append", TRUE)
+            utils.evaluateSubValue(fileMatches(@newFile, NEW_BYTES, NEW_SEED), @"the new file reads back whole", TRUE)
+            checkStats(MOVED_KEPT_BLOCKS, SET_FILES)
+
+PRI secondMountStep() | status
+' Unmount, then check can_mount() is TRUE and mount() returns SUCCESS, as one test.
+
+' Local Variables:
+' @local status - what unmount() returned
+
+    utils.startTest(@"a second mount is clean: can_mount() TRUE, then mount() SUCCESS")
+    utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    if bSetUp
+        status := flash.unmount()
+        utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.CAN_MOUNT(), @"can_mount()", TRUE)
+        mountAndCheck(flash.SUCCESS)
+
+PRI mountAndCheck(expectedStatus) | status, errCode
+' Call mount() and check its status and the error() it leaves.
+
+' @param expectedStatus - the status mount() must return and leave in error()
+
+' Local Variables:
+' @local status - what mount() returned
+' @local errCode - error() after mount()
+
+    status := flash.mount()
+    errCode := flash.error()
+    utils.evaluateSubStatus(status, @"mount()", expectedStatus)
+    utils.evaluateSubStatus(errCode, @"error() after mount()", expectedStatus)
+
+PRI checkCall(returned, pCall, expectedCode) | errCode
+' Check the code a call returned and the error() it left are both a code.
+
+' @param returned - what the call returned
+' @param pCall - address of zstring naming the call
+' @param expectedCode - the code the call must return and leave in error()
+
+' Local Variables:
+' @local errCode - error() as the call left it
+
+    errCode := flash.error()
+    utils.evaluateSubStatus(returned, pCall, expectedCode)
+    utils.evaluateSubStatus(errCode, @"error() after the call", expectedCode)
+
+PRI checkStats(expectedUsed, expectedFiles) | usedBlocks, freeBlocks, fileCount
+' Check the blocks in use and the files stats() reports, and that the blocks in use and free add up to every block.
+
+' @param expectedUsed - the blocks that must be in use
+' @param expectedFiles - the files there must be
+
+' Local Variables:
+' @local usedBlocks - blocks in use
+' @local freeBlocks - free blocks
+' @local fileCount - files
+
+    usedBlocks, freeBlocks, fileCount := flash.stats()
+    utils.evaluateSubValue(usedBlocks, @"blocks in use", expectedUsed)
+    utils.evaluateSubValue(usedBlocks + freeBlocks, @"blocks in use and free add up to every block", flash.BLOCKS)
+    utils.evaluateSubValue(fileCount, @"files in the filesystem", expectedFiles)
+
+PRI checkPrints() | blkIdx
+' Check each block of the three-block file reads as it did just after the damage.
+
+' Local Variables:
+' @local blkIdx - the block being compared: BLK_HEAD, BLK_BODY1 or BLK_BODY2
+
+    repeat DAMAGED_BLOCKS with blkIdx
+        utils.evaluateSubValue(blockPrint(blockAddr[blkIdx]), @"a block of the three-block file is unchanged on the flash", blockPrints[blkIdx])
+
+PRI checkDamagedPrint()
+' Check the damaged block reads as it did just after the damage: it was not copied, moved, cancelled or rewritten.
+
+    utils.evaluateSubValue(blockPrint(damagedAddr), @"the damaged block is unchanged on the flash", damagedPrint)
+
+PRI recordPrints() | blkIdx
+' Fingerprint each block of the three-block file.
+
+' Local Variables:
+' @local blkIdx - the block being fingerprinted: BLK_HEAD, BLK_BODY1 or BLK_BODY2
+
+    repeat DAMAGED_BLOCKS with blkIdx
+        blockPrints[blkIdx] := blockPrint(blockAddr[blkIdx])
+
+PRI blockPrint(blockAddress) : blockCrc | pBlock
+' Fingerprint a whole block: a CRC over all its bytes.
+
+' @param blockAddress - the block to fingerprint
+' @returns blockCrc - CRC of the 4KB block, or the error code when it could not be read
+
+' Local Variables:
+' @local pBlock - address of the block read
+
+    pBlock := flash.TEST_readBlock(blockAddress)
+    if pBlock > 0
+        blockCrc := getcrc(pBlock, BLOCK_CRC_POLY, flash.BLOCK_SIZE)
+    else
+        blockCrc := pBlock
+
+PRI findTempBlocks() : tempCount, tempAddr | scanAddr
+' Count the blocks the mounted filesystem's table holds as B_TEMP, and give the lowest of them.
+
+' @returns tempCount - the blocks the table holds as B_TEMP
+' @returns tempAddr - the lowest of them, or NO_BLOCK when there is none
+
+' Local Variables:
+' @local scanAddr - the block being looked at
+
+    tempCount := 0
+    tempAddr := NO_BLOCK
+    repeat flash.BLOCKS with scanAddr
+        if flash.TEST_blockStateOf(scanAddr) == flash.B_TEMP
+            if tempCount == 0
+                tempAddr := scanAddr
+            tempCount++
+
+PRI cycleOf(pBlock) : cycle
+' Give the lifecycle of a block image.
+
+' @param pBlock - address of a block image
+' @returns cycle - the lifecycle bits
+
+    cycle := BYTE[pBlock].[CYCLE_TOP..CYCLE_BOTTOM]
+
+PRI isCrcGood(pBlock) : bGood
+' Tell whether the CRC stored at the end of an active block image matches the bytes before it.
+
+' @param pBlock - address of a block image
+' @returns bGood - TRUE when the stored CRC matches
+
+    bGood := LONG[pBlock + flash.BLOCK_SIZE - CRC_BYTES] == getcrc(pBlock, BLOCK_CRC_POLY, flash.BLOCK_SIZE - CRC_BYTES)
+
+PRI writeFile(pName, byteCount, seed) : bWritten | handle, writeCount, status
+' Write a file of a pattern: each byte is the seed plus its offset, kept to one byte.
+
+' @param pName - address of zstring with the file name
+' @param byteCount - bytes to write
+' @param seed - value of the first byte
+' @returns bWritten - TRUE when every byte was written and the close succeeded
+
+' Local Variables:
+' @local handle - handle of the file
+' @local writeCount - what write() returned
+' @local status - what close() returned
+
+    bWritten := FALSE
+    fillPattern(byteCount, seed)
+    handle := flash.open(pName, flash.FILEMODE_WRITE)
+    if isUsableHandle(handle)
+        writeCount := flash.write(handle, @dataBuf, byteCount)
+        status := utils.closeHandle(handle)
+        bWritten := writeCount == byteCount AND status == flash.SUCCESS
+
+PRI fileMatches(pName, byteCount, seed) : bMatches | handle, readCount
+' Read a whole file and tell whether it holds the pattern writeFile() writes, and nothing more.
+
+' @param pName - address of zstring with the file name
+' @param byteCount - bytes the file must hold
+' @param seed - value of its first byte
+' @returns bMatches - TRUE when the size and every byte match
+
+' Local Variables:
+' @local handle - handle of the file
+' @local readCount - what read() returned
+
+    bMatches := FALSE
+    if flash.file_size(pName) == byteCount
+        bytefill(@dataBuf, 0, byteCount)
+        handle := flash.open(pName, flash.FILEMODE_READ)
+        if isUsableHandle(handle)
+            readCount := flash.read(handle, @dataBuf, byteCount)
+            utils.closeHandle(handle)
+            bMatches := readCount == byteCount AND patternMatches(byteCount, seed)
+
+PRI patternMatches(byteCount, seed) : bMatches | byteIdx
+' Tell whether the first bytes of the data buffer hold the pattern: each byte is the seed plus its offset, kept to one byte.
+
+' @param byteCount - bytes to compare
+' @param seed - value the first byte must hold
+' @returns bMatches - TRUE when every byte matches
+
+' Local Variables:
+' @local byteIdx - offset of the byte being compared
+
+    bMatches := TRUE
+    repeat byteCount with byteIdx
+        if dataBuf[byteIdx] <> (seed + byteIdx) & BYTE_MASK
+            bMatches := FALSE
+            quit
+
+PRI fillPattern(byteCount, seed) | byteIdx
+' Fill the data buffer with the pattern: each byte is the seed plus its offset, kept to one byte.
+
+' @param byteCount - bytes to fill
+' @param seed - value of the first byte
+
+' Local Variables:
+' @local byteIdx - offset of the byte being filled
+
+    repeat byteCount with byteIdx
+        dataBuf[byteIdx] := (seed + byteIdx) & BYTE_MASK
+
+PRI isUsableHandle(handle) : bUsable
+' Tell whether a value is one of the handles open() hands out.
+
+' @param handle - value open() returned
+' @returns bUsable - TRUE when the value is inside the range of handles
+
+    bUsable := handle >= utils.FIRST_HANDLE AND handle < utils.FIRST_HANDLE + flash.MAX_FILES_OPEN
+
+CON { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

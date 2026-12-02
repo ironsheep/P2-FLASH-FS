@@ -86,6 +86,7 @@ Each byte requires the cog to **reset and restart the smart pin clock** (`fltl`/
 
 | System Clock | SPI Clock | Calculation |
 |---|---|---|
+| 80 MHz | 10.0 MHz | 80 / 8 (the lowest clock the driver is documented for) |
 | 200 MHz | 25.0 MHz | 200 / 8 |
 | 300 MHz | 37.5 MHz | 300 / 8 |
 | 320 MHz | 40.0 MHz | 320 / 8 (the clock the driver is tested at) |
