@@ -9,7 +9,7 @@
    E-mail..... stephen@ironsheep.biz
    Version.... 2.2.0
    Started.... AUG 2023
-   Updated.... 28 NOV 2026
+   Updated.... 02 DEC 2026
  ================================================================================================
  Reporting errors
  ----------------
@@ -40,6 +40,12 @@
  mount(), format() and can_mount() check the configuration first, before they take the lock or
  touch the flash: E_NO_HANDLE when MAX_FILES_OPEN is below 1, E_BAD_HANDLE when HANDLE_BASE
  is not 0 or 1.
+ A call that loads a whole block of a file from the flash checks the block's CRC before it uses
+ the block. A block that fails gives E_BAD_BLOCK, and the call changes nothing on the flash: the
+ file stays as it is, and the next mount() removes it and reports E_BAD_BLOCKS_REMOVED. A read
+ handle that meets such a block stays open at the position it had. A close() or flush() that
+ commits a file before its circular trim meets such a block keeps the commit, as it does when
+ the trim finds no free block.
  E_FILE_WRITING (-5), E_FILE_READING (-6) and E_SHORT_TRANSER (-16) are reserved: the driver never
  returns them. Their values are kept so the numbering of the other codes does not change.
  Names and folders
@@ -80,11 +86,13 @@
     most 8 cogs at once.
  Known limits
  ------------
- -- A bit error in stored data can be carried silently into a new copy when the driver moves data
-    to wear-level the flash.
- -- Every call that reaches the flash takes over pins 58 to 61, the flash chip's pins, and does
-    not check whether another user of those pins (such as an SD card) holds them.
- -- The driver is tested at a 320 MHz system clock. Its SPI timing holds up to 350 MHz.
+ -- A bit error in stored data is found when a call loads its block, or at the next mount(). No
+    block is copied or rewritten without its CRC checked: the call returns E_BAD_BLOCK and changes
+    nothing, a block move to wear-level the flash leaves the block where it is and takes another,
+    and the next mount() removes the file that holds it.
+ -- The driver works at any system clock from 80 MHz to 320 MHz: its SPI timing is counted in
+    system clocks and every wait is set from clkfreq. It is tested at 320 MHz; its SPI timing
+    holds up to 350 MHz.
  Version history:
  v1.2.0 - initial release of flash_fs with full API
  v1.2.1 - revised seek() method parameters - can now seek relative to current position in file
@@ -96,9 +104,9 @@
  v2.0.0 - Add read/modify/write, non-destructive mount check can_mount(), and create_file()
  v2.1.0 - Every call reports its error, open modes behave as documented, faster read() and write(),
           HANDLE_BASE, E_BAD_FILENAME and E_FLASH_TIMEOUT
- v2.2.0 - Add sync(), which commits every file open for writing, and the file-or-folder rule of
-  names
-          (E_NOT_A_DIR and E_NOT_A_FILE)
+ v2.2.0 - Add sync(), which commits every file open for writing, abandon(), which closes one
+          without committing it, the file-or-folder rule of names (E_NOT_A_DIR and E_NOT_A_FILE),
+          and E_BAD_BLOCK: no block is rewritten without its CRC checked
  -------------------------------------------------------------------------------------------------
 
 Object "flash_fs" Interface:
@@ -119,6 +127,7 @@ PUB open_circular(p_filename, mode, max_file_length) : handle
 PUB flush(handle) : status
 PUB sync() : status
 PUB close(handle) : status
+PUB abandon(handle) : status
 PUB rename(p_cur_filename, p_new_filename) : status
 PUB delete(p_filename) : status
 PUB create_file(p_filename, fill_value, byte_count) : status
@@ -245,6 +254,7 @@ PUB unmount() : status
  @returns status - return style status: 0 (SUCCESS) if successful,
  .. E_NOT_MOUNTED if filesystem had not been mounted,
  .. E_DRIVE_FULL if a file could not be committed, trimmed or rewritten for lack of a free block,
+ .. E_BAD_BLOCK if a block of a file fails its CRC check, as close() describes,
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the commits stop at that
     file, every handle is freed, the data of every file not yet committed is lost, and the next
     mount() recovers the flash as it would after a power loss
@@ -291,7 +301,9 @@ PUB open(p_filename, mode) : handle
  .. E_FILE_OPEN if file is already open,
  .. E_FILE_NOT_FOUND if file does not exist (read mode, "r" or "r+"),
  .. E_NOT_A_DIR if a new name has a folder that is a file ("a/b" when the file "a" exists),
- .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists)
+ .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists),
+ .. E_BAD_BLOCK if the block of the file the open loads fails its CRC check (the head block for
+    "r" and "r+", the last block for "a"): no handle is taken and nothing is changed
 
 _____________________________________________________________
 PUB open_circular(p_filename, mode, max_file_length) : handle
@@ -319,7 +331,9 @@ PUB open_circular(p_filename, mode, max_file_length) : handle
  .. E_DRIVE_FULL if flash filesystem is full (write/append mode),
  .. E_FILE_OPEN if file is already open,
  .. E_NOT_A_DIR if a new name has a folder that is a file ("a/b" when the file "a" exists),
- .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists)
+ .. E_NOT_A_FILE if a new name is a folder: files lie under it ("a" when the file "a/b" exists),
+ .. E_BAD_BLOCK if the block of the file the open loads fails its CRC check (the block a read
+    starts in for "r", the last block for "a"): no handle is taken and nothing is changed
 
 __________________________
 PUB flush(handle) : status
@@ -341,6 +355,11 @@ PUB flush(handle) : status
  .. E_BAD_HANDLE if the handle is not an open handle,
  .. E_DRIVE_FULL if the file could not be committed, trimmed or rewritten for lack of a free block
     (it stays open),
+ .. E_BAD_BLOCK if a block of the file fails its CRC check: a "w+" file whose head block fails is
+    not committed and stays open as it was; a "w+" file committed whose block at the position
+    fails stays open at the start of the file; a circular file whose trim meets the block is
+    committed whole, as for E_DRIVE_FULL; a "w" or "a" file whose last block, read back after
+    its commit, fails is committed and its handle is freed,
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the filesystem is unmounted
     and every handle freed, and the next mount() recovers the flash as it would after a power
     loss
@@ -374,9 +393,46 @@ PUB close(handle) : status
  .. E_NOT_MOUNTED if filesystem has not been mounted,
  .. E_BAD_HANDLE if the handle is not an open handle,
  .. E_DRIVE_FULL if the flash has no free block for the commit, the trim or the rewrite,
+ .. E_BAD_BLOCK if a block of the file fails its CRC check: a "w+" file whose head block fails is
+    not committed, any file it would replace stays, and the blocks it wrote are left on the flash
+    for the next mount() to remove; a circular file whose trim meets the block is committed whole,
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the filesystem is unmounted
     and every handle freed, and the next mount() recovers the flash as it would after a power
     loss
+
+____________________________
+PUB abandon(handle) : status
+
+ Close a file open for writing without committing it: what was written since the open, or since
+ the last flush(), is discarded, and the handle is freed
+ -- the file is left exactly as it was at its last commit: a new file that was never committed
+    does not exist, an existing file that "w" or "w+" would replace stays whole, and a file
+    opened with "a" keeps the length it had
+ -- every block the handle wrote since then is cancelled and freed, so the flash has the free
+    blocks it had at the open, or at the last flush(), and the next mount() finds nothing to remove
+    (unless a block fails its check, below)
+ -- a trim owed after a flush() is not done: a circular file that a flush() committed over its
+    limit, because the trim found no free block, stays over its limit (close() would trim it)
+ -- each block is checked before its link is followed: its CRC must match and it must be a block
+    the handle wrote. At a block that fails, nothing further is cancelled: that block and the blocks
+    after it stay on the flash for the next mount() to remove (E_BAD_BLOCKS_REMOVED), the file is
+    still as it was at its last commit, the handle is freed, and the status is E_BAD_BLOCK. The
+    inactive head copy of a "w+" file that fails is handled as close() handles it
+ -- a handle open with "r" is closed as close() closes it
+ -- a handle open with "r+" is refused with E_FILE_MODE and stays open, and so is a handle open
+    with "w+" once a flush() has committed its file: from then on it edits the file in place, as
+    "r+" does, so its edits reach the file as the handle moves and cannot be backed out
+ @param handle - a handle to an open file
+ @returns status - return style status: 0 (SUCCESS) if successful,
+ .. E_NOT_MOUNTED if filesystem has not been mounted,
+ .. E_BAD_HANDLE if the handle is not an open handle,
+ .. E_FILE_MODE if the handle is open with "r+", or with "w+" once a flush() has committed its
+    file: nothing is changed and the handle stays open,
+ .. E_BAD_BLOCK if a block the handle wrote fails its check: the handle is freed, and that block
+    and the blocks after it are left for the next mount() to remove,
+ .. E_FLASH_TIMEOUT if the flash chip did not finish a cancel in time: the filesystem is
+    unmounted and every handle freed, and the next mount() recovers the flash as it would after a
+    power loss
 
 ___________________________________________________
 PUB rename(p_cur_filename, p_new_filename) : status
@@ -386,9 +442,9 @@ PUB rename(p_cur_filename, p_new_filename) : status
  name and the flash is unchanged.
  When more than one reason applies, the one reported is the first of these checks, in this order:
  E_NOT_MOUNTED, E_BAD_FILENAME, E_FILE_OPEN, E_DRIVE_FULL, E_FILE_EXISTS, E_FILE_NOT_FOUND,
- E_NOT_A_DIR, E_NOT_A_FILE. So when the new name is in use and the old file does not exist the
- result is E_FILE_EXISTS, and a full flash hides both. The old file's own name counts in the last
- two: renaming "a" to "a/b" is E_NOT_A_DIR, as "a" is a file.
+ E_NOT_A_DIR, E_NOT_A_FILE, E_BAD_BLOCK. So when the new name is in use and the old file does not
+ exist the result is E_FILE_EXISTS, and a full flash hides both. The old file's own name counts in
+ E_NOT_A_DIR and E_NOT_A_FILE: renaming "a" to "a/b" is E_NOT_A_DIR, as "a" is a file.
  @param p_cur_filename - address of a zstring containing the existing filename
  @param p_new_filename - address of a zstring containing the new filename
  @returns status - return style status: 0 (SUCCESS) if successful,
@@ -400,6 +456,8 @@ PUB rename(p_cur_filename, p_new_filename) : status
  .. E_FILE_NOT_FOUND if old file doesn't exist,
  .. E_NOT_A_DIR if the new name has a folder that is a file ("a/b" when the file "a" exists),
  .. E_NOT_A_FILE if the new name is a folder: files lie under it ("a" when the file "a/b" exists),
+ .. E_BAD_BLOCK if the file's head block fails its CRC check (the file keeps its old name and the
+    flash is unchanged),
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time: the filesystem is unmounted,
     and the next mount() finds the file under its old name or its new one, as after a power loss
 
@@ -515,6 +573,8 @@ PUB seek(handle, position, whence) : end_position
  .. E_FILE_MODE if the file is not open in a mode supporting seeks (only "r", "r+" and "w+" do),
  .. E_FILE_SEEK if attempted seek past either end of file (and didn't use POSX for tail),
  .. E_DRIVE_FULL if a modified block could not be rewritten,
+ .. E_BAD_BLOCK if the block holding the position fails its CRC check: the position does not
+    change, a modified block is not rewritten, and the handle stays open,
  .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified block in time (the
     filesystem is unmounted)
 
@@ -541,6 +601,9 @@ PUB write(handle, p_buffer, count) : bytes_written
  .. E_BAD_FILE_LENGTH if count is negative (nothing is written),
  .. E_DRIVE_FULL if the flash has no room for the block the next byte needs (returned when no
     byte was written; otherwise the count written, with E_DRIVE_FULL in error()),
+ .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check: the write stops
+    before it, the block in the buffer is not rewritten, and the handle stays open (returned when
+    no byte was written; otherwise the count written, with E_BAD_BLOCK in error()),
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted;
     returned when no byte was written, otherwise the count written, with E_FLASH_TIMEOUT in
     error())
@@ -556,6 +619,8 @@ PUB wr_byte(handle, byte_value) : status
  .. E_BAD_HANDLE if the handle is not an open handle,
  .. E_FILE_MODE if the file is not open for writing,
  .. E_DRIVE_FULL if the flash has no room for the block the byte needs (the byte is not written),
+ .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (the byte is not
+    written),
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
 ________________________________________
@@ -573,6 +638,8 @@ PUB wr_word(handle, word_value) : status
  .. E_FILE_MODE if the file is not open for writing,
  .. E_DRIVE_FULL if the flash has no room for the block a byte needs (fewer than 2 bytes may be
     written),
+ .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (fewer than 2 bytes
+    may be written),
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
 ________________________________________
@@ -590,6 +657,8 @@ PUB wr_long(handle, long_value) : status
  .. E_FILE_MODE if the file is not open for writing,
  .. E_DRIVE_FULL if the flash has no room for the block a byte needs (fewer than 4 bytes may be
     written),
+ .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (fewer than 4 bytes
+    may be written),
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
 __________________________________
@@ -607,6 +676,8 @@ PUB wr_str(handle, p_str) : status
  .. E_FILE_MODE if the file is not open for writing,
  .. E_DRIVE_FULL if the flash has no room for the block a byte needs (fewer bytes than the string
     may be written),
+ .. E_BAD_BLOCK if the next block of an "r+"/"w+" file fails its CRC check (fewer bytes than the
+    string may be written),
  .. E_FLASH_TIMEOUT if the flash chip did not finish a write in time (the filesystem is unmounted)
 
 ______________________________________________
@@ -631,6 +702,9 @@ PUB read(handle, p_buffer, count) : bytes_read
  .. E_END_OF_FILE if attempted read beyond written data,
  .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block
     (the read stops there, and the block stays modified in the handle),
+ .. E_BAD_BLOCK if the next block of the file fails its CRC check: the read stops before it, the
+    bytes read before it are counted, and the handle stays open at the position after them, with
+    a modified "r+"/"w+" block not rewritten,
  .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
     time (the filesystem is unmounted)
 
@@ -646,6 +720,8 @@ PUB rd_byte(handle) : byte_value
  .. E_FILE_MODE if the file is not open for reading,
  .. E_END_OF_FILE if no more data,
  .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+ .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+    position after the bytes read before it),
  .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
     time (the filesystem is unmounted)
 
@@ -662,6 +738,8 @@ PUB rd_word(handle) : word_value
  .. E_FILE_MODE if the file is not open for reading,
  .. E_END_OF_FILE if attempted read beyond written data (fewer than 2 bytes were left),
  .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+ .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+    position after the bytes read before it),
  .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
     time (the filesystem is unmounted)
 
@@ -680,6 +758,8 @@ PUB rd_long(handle) : long_value
  .. E_FILE_MODE if the file is not open for reading,
  .. E_END_OF_FILE if attempted read beyond written data (fewer than 4 bytes were left),
  .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+ .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+    position after the bytes read before it),
  .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
     time (the filesystem is unmounted)
 
@@ -711,6 +791,8 @@ PUB rd_str(handle, p_str, buf_size) : bytes_read
  .. E_TRUNCATED_STRING if the buffer filled before the string's terminator was read,
  .. E_INCOMPLETE_STRING if the file ended before the string's terminator,
  .. E_DRIVE_FULL if a modified "r+"/"w+" block could not be rewritten for lack of a free block,
+ .. E_BAD_BLOCK if the next block of the file fails its CRC check (the handle stays open at the
+    position after the bytes read before it),
  .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite of a modified "r+"/"w+" block in
     time (the filesystem is unmounted)
 
