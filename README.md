@@ -10,7 +10,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 ```text
 v2.2.0 (2026-12-02)
 - New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
-- New: sync() in the driver
+- New: sync() and abandon() in the driver
 - Changed: a name is a file or a folder, never both
 - Fixed: a damaged block is never copied or rewritten; the call returns E_BAD_BLOCK
 - Upgrading from v2.1? See MIGRATING.md
@@ -116,7 +116,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - Bulk transfers: `read()`, `write()`, `rd_str()` and `wr_str()` move runs of bytes, not one byte per call, see [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md)
 - Handle numbers count from 0 (the default) or from 1 (`HANDLE_BASE`), see [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver)
 - `error()` is kept per cog and holds the reason for the last failed call
-- `sync()` commits every file open for writing
+- `sync()` commits every file open for writing, and `abandon()` backs out a handle's uncommitted writes
 - A name is a file or a folder, never both: a call that would make it both returns E_NOT_A_DIR or E_NOT_A_FILE, see [A name is a file or a folder](FOLDERS.md#a-name-is-a-file-or-a-folder)
 - **Folders:** `/`-separated paths with a current folder for each cog, and directory listings, with the folder calls of the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver. They come from the optional **flash_fs_folders.spin2** object, which sits beside the driver: see [Folders](FOLDERS.md)
 

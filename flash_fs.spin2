@@ -114,9 +114,9 @@
 '' v2.0.0 - Add read/modify/write, non-destructive mount check can_mount(), and create_file()
 '' v2.1.0 - Every call reports its error, open modes behave as documented, faster read() and write(),
 ''          HANDLE_BASE, E_BAD_FILENAME and E_FLASH_TIMEOUT
-'' v2.2.0 - Add sync(), which commits every file open for writing, the file-or-folder rule of names
-''          (E_NOT_A_DIR and E_NOT_A_FILE), and E_BAD_BLOCK: no block is rewritten without its CRC
-''          checked
+'' v2.2.0 - Add sync(), which commits every file open for writing, abandon(), which closes one
+''          without committing it, the file-or-folder rule of names (E_NOT_A_DIR and E_NOT_A_FILE),
+''          and E_BAD_BLOCK: no block is rewritten without its CRC checked
 '' -------------------------------------------------------------------------------------------------
 
 CON { version }
@@ -1131,6 +1131,65 @@ PUB close(handle) : status
     ' debug("close(", sdec_(handle), ") EXIT freed sem #", udec_(fsLock))
 
     LONG[@errorCode][COGID()] := status                 ' every path leaves its status in error() for this cog
+
+PUB abandon(handle) : status
+'' Close a file open for writing without committing it: what was written since the open, or since
+'' the last flush(), is discarded, and the handle is freed
+'' -- the file is left exactly as it was at its last commit: a new file that was never committed
+''    does not exist, an existing file that "w" or "w+" would replace stays whole, and a file
+''    opened with "a" keeps the length it had
+'' -- every block the handle wrote since then is cancelled and freed, so the flash has the free
+''    blocks it had at the open, or at the last flush(), and the next mount() finds nothing to remove
+''    (unless a block fails its check, below)
+'' -- a trim owed after a flush() is not done: a circular file that a flush() committed over its
+''    limit, because the trim found no free block, stays over its limit (close() would trim it)
+'' -- each block is checked before its link is followed: its CRC must match and it must be a block
+''    the handle wrote. At a block that fails, nothing further is cancelled: that block and the blocks
+''    after it stay on the flash for the next mount() to remove (E_BAD_BLOCKS_REMOVED), the file is
+''    still as it was at its last commit, the handle is freed, and the status is E_BAD_BLOCK. The
+''    inactive head copy of a "w+" file that fails is handled as close() handles it
+'' -- a handle open with "r" is closed as close() closes it
+'' -- a handle open with "r+" is refused with E_FILE_MODE and stays open, and so is a handle open
+''    with "w+" once a flush() has committed its file: from then on it edits the file in place, as
+''    "r+" does, so its edits reach the file as the handle moves and cannot be backed out
+''
+'' @param handle - a handle to an open file
+'' @returns status - return style status: 0 (SUCCESS) if successful,
+'' .. E_NOT_MOUNTED if filesystem has not been mounted,
+'' .. E_BAD_HANDLE if the handle is not an open handle,
+'' .. E_FILE_MODE if the handle is open with "r+", or with "w+" once a flush() has committed its
+''    file: nothing is changed and the handle stays open,
+'' .. E_BAD_BLOCK if a block the handle wrote fails its check: the handle is freed, and that block
+''    and the blocks after it are left for the next mount() to remove,
+'' .. E_FLASH_TIMEOUT if the flash chip did not finish a cancel in time: the filesystem is
+''    unmounted and every handle freed, and the next mount() recovers the flash as it would after a
+''    power loss
+
+    handle := handle_index(handle)                                              ' from here on handle is the index in the handle tables
+    ifnot fsMounted
+        status := E_NOT_MOUNTED
+    elseif handle < 0 OR handle > MAX_FILES_OPEN - 1
+        status := E_BAD_HANDLE
+    else
+        repeat while LOCKTRY(fsLock) == 0                                       ' lock for exlusive use
+
+        status := SUCCESS                                                       ' new operation
+
+        ifnot fsMounted                                                         ' unmount() may have run while this cog waited for the lock
+            status := E_NOT_MOUNTED
+        elseifnot hStatus[handle]                                               ' a handle that is not open frees nothing
+            status := E_BAD_HANDLE
+        elseif hStatus[handle] == H_READWRITE AND NOT hHeadPending[handle]      ' "r+", or "w+" with its file committed: the edits are on the flash
+            status := E_FILE_MODE
+        else
+            if hStatus[handle] <> H_READ                                        ' "w", "a", or "w+" not yet committed: give back every block written since
+                status := cancel_uncommitted(handle)                            ' ..the open or the last commit, stopping at a block that fails its check
+            hCacheBlockID[handle] := NO_CACHED_BLOCK                            ' the handle keeps nothing of the file
+            free_handle(handle)                                                 ' free the handle as close() does: the file a "w" or "w+" would replace stays
+
+        status := release_lock(status)                                          ' release the lock: after a cancel that failed, the fault exit unmounts
+
+    LONG[@errorCode][COGID()] := status                                         ' every path leaves its status in error() for this cog
 
 PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_address, cur_block_address, clashStatus
 '' Rename a file named {p_cur_filename} to {p_new_filename}
@@ -3166,7 +3225,7 @@ PRI handle_file_length(handle) : byteCount
         _, _, byteCount := seek_locate(handle, POSX)
         byteCount -= hWindowStart[handle]
 
-PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address, head_block_id, chain_block_id, chainState, bKeepHandle, buffered_id, signature
+PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address, head_block_id, chain_block_id, chainState, bKeepHandle
 ' Close an open file, completes the file write, rewrite, or read-modify-write then frees handle
 ' . (do all the close operations, caller has locked and will release)
 '
@@ -3189,6 +3248,10 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
 ' mount() removes. A circular file whose trim meets a block that fails stays committed and whole, and the status is
 ' E_BAD_BLOCK, as for E_DRIVE_FULL.
 '
+' Both give-backs below run only after a commit that failed, so the status is that failure (E_DRIVE_FULL or
+' E_BAD_BLOCK) whatever the give-back finds. A give-back that meets a block failing its check (cancel_uncommitted())
+' stops there: that block and the blocks after it stay on the flash for the next mount() to remove.
+'
 ' When the handle is being freed, a new file that is not created gives back the head block ID its open took: a new
 ' "w"/"a" file closed with nothing written, and a new "w"/"a" or "w+" file whose commit finds no free block. No
 ' committed block uses that ID. An ID that a committed block uses (the head of an existing file being replaced or
@@ -3197,7 +3260,8 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
 ' A "w"/"a" file whose close() finds no free block for its last block also gives back every block it wrote since
 ' its open or its last commit: the inactive copy of the first of them and the body blocks after it are cancelled
 ' and freed, and their IDs and the ID of the block in the buffer are released. The flash and the tables are then
-' as they were before the open, or at the last commit, and the next mount() finds nothing to remove. Another
+' as they were before the open, or at the last commit, and the next mount() finds nothing to remove, unless the walk
+' met a block that fails its check. Another
 ' handle's commit or a create_file() can take the free block a write keeps for its file's next block, so this is
 ' reachable with more than one file open for writing.
 '
@@ -3221,8 +3285,6 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
 ' @local chain_block_id - the block id of the first block the handle wrote
 ' @local chainState - the block state the first block the handle wrote takes once active
 ' @local bKeepHandle - TRUE when a flush() commits nothing and the handle keeps its state
-' @local buffered_id - the block ID of the block in the buffer, never written, of a close() that finds no free block
-' @local signature - the first long of the inactive copy of the first block written since the open or last commit
 
     status := LONG[@errorCode][COGID()] := SUCCESS                                           ' new operation clear any prior error code
     bKeepHandle := FALSE
@@ -3238,11 +3300,7 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
         else
             status := commit_new_chain(handle)                                               ' ..that holds data: commit it
             if status < 0 AND bFreeHandle                                                    ' ..not committed: no committed block uses the IDs it took
-                if fsDeviceFault == FALSE AND status <> E_BAD_BLOCK                          ' ....no room (a head copy that failed its CRC check is not followed),
-                    if field[IDToBlock][head_block_id] < BLOCKS                              ' ....and its inactive head copy is on the flash:
-                        delete_chain_from_id(head_block_id, 0, 0, FALSE)                     ' ......cancel and free the copy and the body blocks it links to
-                field[IDValid][head_block_id]~                                               ' ....release the head block ID its open took
-                field[IDToBlock][head_block_id] := 0
+                cancel_uncommitted(handle)                                                   ' ....release them and give back the blocks (status keeps the reason the commit failed)
 
     elseif hModified[handle] OR hTrimPending[handle]                                         ' if modified, or committed and still owing its trim
         case open_mode
@@ -3270,17 +3328,7 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
                         bKeepHandle := TRUE                                                  ' ..and its unwritten bytes, for a later commit
 
                     elseif fsDeviceFault == FALSE                                            ' close() with no free block: the file is not committed (after a flash failure nothing is undone)
-                        buffered_id := LONG[buffer_pointer(handle)].[19..8]                  ' ..the block in the buffer, which was never written
-                        if buffered_id <> hChainBlockID[handle]                              ' ..blocks were written since the open or the last commit:
-                            chain_block_address := hChainBlockAddr[handle]                   ' ....the inactive copy of the first of them links to the rest
-                            flash_read_block_addr(chain_block_address, @signature, $000, $003)
-                            field[BlockState][chain_block_address] := B_FREE                 ' ....cancel and free that copy, which no file uses
-                            flash_cancel_block(chain_block_address)
-                            if fsDeviceFault == FALSE AND signature.[31..20] <> buffered_id  ' ....cancel and free the body blocks after it, up to the block in the buffer
-                                delete_chain_from_id(signature.[31..20], buffered_id, 2, FALSE)
-                            field[IDValid][buffered_id]~                                     ' ....release the ID the block in the buffer took, which has no block
-                        if open_mode == H_WRITE                                              ' ..a new file: no committed block uses the head ID its open took
-                            field[IDValid][head_block_id]~                                   ' ....release it
+                        cancel_uncommitted(handle)                                           ' ..give back every block written since the open or the last commit, and their IDs (status stays E_DRIVE_FULL)
 
                 if status == SUCCESS AND hCircularLength[handle]                             ' a committed file with a size limit: committed now, or by a flush whose trim found no free block..
                     status := froncate_file(head_block_id, hCircularLength[handle])          ' ..froncate file to size limit
@@ -3310,6 +3358,110 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
         hModified[handle]~                                                                   ' clear modified flag
         hHeadPending[handle] := FALSE                                                        ' the handle has no new head and replaces no file
         hReplacedID[handle] := NOT_VALID
+
+PRI cancel_uncommitted(handle) : status | head_block_id, buffered_id
+' Give back every block a handle open for writing has written since its open or its last commit: each is cancelled
+' and freed, and the IDs no committed block uses are released. Nothing is activated, so the file is as it was at
+' that point, and the next mount() finds nothing to remove. The handle's own fields are left to the caller.
+'
+' A "w+" file not yet committed: its inactive head copy, when one is on the flash, and the body blocks it links to.
+' The chain on the flash reaches every body block: a new last block is linked at once by a rewrite of the block
+' before it (the head included), or cancelled when that rewrite finds no free block, and a later rewrite of a body
+' block keeps its link. The walk goes by block ID, so it finds a body block a block move has relocated. The head
+' block ID the open took is released.
+'
+' A "w" or "a" file: when blocks were written, the block in the buffer, never written, has an ID other than the first
+' block of the commit chain. The inactive copy of that first block (B_TEMP, so no block move takes it), the body
+' blocks it links to up to the block in the buffer, and the ID the block in the buffer took. The first block's own ID
+' is a committed block's (the head of the file a "w" replaces, the last block of the file an "a" appends to), and
+' is kept, except for a new file (H_WRITE), whose head ID its open took is released.
+'
+' The walk (cancel_written_chain()) checks each block before it follows that block's link, and stops at a block that
+' fails: that block and every block after it stay on the flash, and keep their IDs, for the next mount() to remove,
+' and the status is E_BAD_BLOCK. The IDs released above are released all the same: no block left on the flash uses
+' them as an active block.
+'
+' A cancel that fails raises fsDeviceFault and stops there, as a power loss there would leave it: the caller's
+' release of the lock unmounts the filesystem. After a flash failure that came before the call, no block is walked
+' and only the IDs are released.
+'
+' @param handle - index in the handle tables of a handle open in "w" or "a", or in "w+" with its file not yet committed
+' @returns status - 0 (SUCCESS) if every block written was cancelled,
+' .. E_BAD_BLOCK if the walk stopped at a block that fails its check, leaving it and the blocks after it for mount(),
+' .. E_FLASH_TIMEOUT if the flash chip did not finish a cancel in time
+
+' Local Variables:
+' @local head_block_id - the head block ID of the file
+' @local buffered_id - the block ID of the block in the buffer, never written, of a "w" or "a" file
+
+    status := SUCCESS
+    head_block_id := hHeadBlockID[handle]
+    if hHeadPending[handle]                                                     ' a "w+" file not yet committed..
+        if fsDeviceFault == FALSE AND field[IDToBlock][head_block_id] < BLOCKS  ' ..whose inactive head copy is on the flash: cancel and free it and the body blocks it links to
+            status := cancel_written_chain(head_block_id, field[IDToBlock][head_block_id], %011, NOT_VALID)
+        field[IDValid][head_block_id]~                                          ' ..release the head block ID its open took
+        field[IDToBlock][head_block_id] := 0                                    ' ..which no longer marks a head with no copy
+    else                                                                        ' a "w" or "a" file..
+        buffered_id := LONG[buffer_pointer(handle)].[19..8]                     ' ..the block in the buffer, which was never written
+        if buffered_id <> hChainBlockID[handle]                                 ' ..blocks were written since the open or the last commit:
+            if fsDeviceFault == FALSE                                           ' ....cancel and free the inactive copy of the first of them and the body blocks after it, up to the block in the buffer
+                status := cancel_written_chain(hChainBlockID[handle], hChainBlockAddr[handle], hChainLifeCycle[handle], buffered_id)
+            field[IDValid][buffered_id]~                                        ' ....release the ID the block in the buffer took, which has no block
+        if hStatus[handle] == H_WRITE                                           ' ..a new file: no committed block uses the head ID its open took
+            field[IDValid][head_block_id]~                                      ' ....release it
+
+PRI cancel_written_chain(block_id, block_address, cycle_bits, end_id) : status | signature, bFirst
+' Cancel and free the blocks a handle wrote since its open or its last commit, from the inactive first block through
+' the body blocks it links to, without following a link out of a block that fails its check
+' -- each block is read whole into tmpBlockBuffer and checked before it is cancelled. It must be the block the walk
+'    expects: its address a block of the file system, B_TEMP for the first block and B_BODY for every later one, its
+'    ThisID the ID the walk followed to it, its fields in range (block_fields_in_range(), so a NextID is a block ID),
+'    and its CRC the one it was programmed with. The first block is inactive: its CRC is compared with cycle_bits, the
+'    lifecycle it was programmed with, in place of the inactive lifecycle, since block_crc_ok() takes an inactive
+'    block for a "w+" head copy (%011) and the first block of a "w" or "a" chain takes the handle's chain lifecycle
+' -- a block that fails stops the walk before anything is done to it: it and every block after it stay on the flash,
+'    with their states and IDs, for the next mount() to remove, and the status is E_BAD_BLOCK. So does a chain that
+'    has not ended after BLOCKS blocks
+' -- the first block's ID is left to the caller; the ID of every later block cancelled is released
+' -- the walk ends after a last block, or after the block whose NextID is end_id (NOT_VALID to walk to the last block)
+' -- a cancel that fails raises fsDeviceFault and ends the walk there, and the status is E_FLASH_TIMEOUT
+'
+' @param block_id - the ID of the first block
+' @param block_address - the block offset within the file system of the inactive copy of the first block
+' @param cycle_bits - the lifecycle the first block was programmed with
+' @param end_id - the ID of the block the walk stops before, never written, or NOT_VALID
+' @returns status - 0 (SUCCESS) if every block was cancelled, E_BAD_BLOCK if the walk stopped at a block that fails
+' .. its check, E_FLASH_TIMEOUT if the flash chip did not finish a cancel in time
+
+' Local Variables:
+' @local signature - the first long of the block being walked: {NextID or EndPtr, ThisID, lifecycle, type bits}
+' @local bFirst - TRUE while the walk is at the first block
+
+    status := E_BAD_BLOCK                                                       ' until the walk reaches the end of the chain
+    bFirst := TRUE
+    repeat BLOCKS                                                               ' a chain has at most BLOCKS blocks
+        if block_address < 0 OR block_address > BLOCKS - 1                      ' not a block of the file system: stop
+            quit
+        if field[BlockState][block_address] <> (bFirst ? B_TEMP : B_BODY)       ' not a block this handle wrote: stop
+            quit
+        flash_read_block_addr(block_address, @tmpBlockBuffer, $000, $FFF)      ' read whole
+        signature := LONG[@tmpBlockBuffer]
+        if bFirst                                                               ' compare an inactive first block as it was programmed
+            BYTE[@tmpBlockBuffer].[7..5] := cycle_bits
+        if signature.[19..8] <> block_id OR NOT block_fields_in_range(@tmpBlockBuffer) OR NOT block_crc_ok(@tmpBlockBuffer)
+            quit                                                                ' a block that fails its check: no link is followed out of it
+        field[BlockState][block_address] := B_FREE                              ' cancel and free it
+        flash_cancel_block(block_address)
+        if fsDeviceFault                                                        ' the flash failed: the walk ends here
+            status := E_FLASH_TIMEOUT
+            quit
+        ifnot bFirst~                                                           ' release the ID of every block after the first
+            field[IDValid][block_id]~
+        if signature.[0] == 0 OR signature.[31..20] == end_id                   ' the end of the chain
+            status := SUCCESS
+            quit
+        block_id := signature.[31..20]                                          ' follow the link
+        block_address := field[IDToBlock][block_id]
 
 PRI write_block(handle, NextID_EndPtr, bHasNext) : status | pBuff, block_id, block_address
 ' Write current block in buffer to next avail. block address
@@ -3562,8 +3714,9 @@ PRI load_file_block(handle, block_id) : status | pBuff
         status := E_BAD_BLOCK
 
 PRI free_handle(handle)
-' Free a handle whose open, or whose reopen after a commit, met a block that fails its CRC check, as close() frees one
-' -- nothing is committed: the handle holds nothing that is not on the flash
+' Free a handle as close() frees one, with nothing committed: a handle whose open, or whose reopen after a commit, met
+' a block that fails its CRC check, and a handle abandon() closes
+' -- the handle holds nothing that is not on the flash
 '
 ' @param handle - index in the handle tables of the handle
 
@@ -3572,6 +3725,13 @@ PRI free_handle(handle)
     hHeadBlockID[handle] := NOT_VALID                                           ' no association with a file
     hEndPtr[handle] := 0                                                        ' no valid end pointer
     hSeekPtr[handle] := NOT_ENABLED                                             ' seek mode disabled
+    hSeekFileOffset[handle] := 0                                                ' no position within a file
+    hChainBlockID[handle] := 0                                                  ' no commit chain
+    hChainBlockAddr[handle] := 0
+    hChainLifeCycle[handle] := 0
+    hModified[handle]~                                                          ' nothing modified
+    hHeadPending[handle] := FALSE                                               ' no new head, and no file replaced
+    hReplacedID[handle] := NOT_VALID
     fsFreeHndlCt++                                                              ' the handle is available again
 
 CON ' >>>  parameter type (block_id)  <<<
@@ -4438,6 +4598,8 @@ PRI block_crc_ok(p_block_buffer) : bOk | cycleBits
 ' -- the CRC was computed with the block's active lifecycle in its first byte. An inactive block (lifecycle %111) is
 '    the head copy of a "w+" file not yet committed, which is programmed with the first active lifecycle (%011): that
 '    lifecycle is put in place for the compare, and the image is then left as it was read
+' -- the inactive first block of a "w" or "a" commit chain is programmed with the handle's chain lifecycle, which
+'    need not be %011: a caller that checks one puts that lifecycle in the image first (cancel_written_chain())
 '
 ' @param p_block_buffer - the address of the whole block, as read from the flash
 ' @returns bOk - TRUE when the stored CRC matches the block

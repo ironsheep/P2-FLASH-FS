@@ -1,0 +1,970 @@
+'' =================================================================================================
+''
+''   File....... RT_abandon_tests.spin2
+''   Purpose.... This object checks abandon(), which closes a file open for writing without
+''               committing it: in "w", "a" and "w+" the file is left as it was at its last commit
+''               (a new name leaves no file, a file "w" or "w+" would replace stays byte for byte,
+''               a file opened with "a" keeps its length, and after a flush() only the bytes since
+''               it are dropped), every block the handle wrote is given back, so the free blocks
+''               and free block IDs are those before the open and mount() finds nothing to remove,
+''               and the handle is free for the next open().  A block the handle wrote that is
+''               damaged (a "w+" file's inactive head copy, a "w" file's middle body block) gives
+''               E_BAD_BLOCK: no link is followed out of it, and mount() removes what the
+''               abandon() left.  In "r" it closes as close() does; in "r+", and in "w+" once
+''               a flush() committed the file, it gives E_FILE_MODE and the handle stays open.  A
+''               bad handle gives E_BAD_HANDLE and an unmounted filesystem E_NOT_MOUNTED
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail.....stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 02 DEC 2026
+''
+'' =================================================================================================
+
+{ Each group starts from a fresh format with one existing file of three blocks.  Every handle that is
+  abandoned has written enough to put blocks on the flash first: the write of three blocks' worth
+  leaves the first block of the commit chain inactive (B_TEMP) and the blocks after it active, with
+  the last block still in the handle's buffer, and a "w+" write leaves its inactive head copy and
+  every body block on the flash.  Before each abandon() the program checks those blocks are there,
+  by the free-block count and the count of B_TEMP blocks, so an abandon() that cancels nothing
+  cannot pass.
+
+  "As before the open" is checked with stats() (blocks in use, free blocks and files), the driver's
+  count of free block IDs, and no block left B_TEMP, each taken just before the open, or just after
+  the flush() of a handle that flushed.  A block allocation can move a block of any file to
+  wear-level the flash, which changes none of these counts.
+
+  The groups:
+  - "w": a new name, the existing file, nothing written, and a second writer beside the abandoned
+    one; the abandoned handle is free, and its name can then become a folder;
+  - "a" and flush(): an append to the existing file, an append after a flush(), a new "w" file
+    after a flush(), and an append to a circular file from open_circular();
+  - "w+": a new name and the existing file, each with an edit at the start, and a "w+" file a flush()
+    committed;
+  - a "w+" file over the existing file whose inactive head copy is damaged with TEST_damageBlock():
+    E_BAD_BLOCK, the handle freed, the existing file whole, and the copy and body blocks left; the
+    next mount() passes over the copy, which was never activated, cancels the body blocks no head
+    reaches and reports E_BAD_BLOCKS_REMOVED, and a second mount() is clean;
+  - a "w" file over the existing file, with a second file beside it, whose middle body block of the
+    three on the flash is damaged: E_BAD_BLOCK, the handle freed, both files whole, the inactive first
+    block cancelled, and the damaged block and the one after it left; the next mount() cancels both
+    and reports E_BAD_BLOCKS_REMOVED, the counts are those before the open, and a second mount() is
+    clean;
+  - "r" and "r+";
+  - a bad handle and an unmounted filesystem.
+  Each writer group but the damaged ones ends with an unmount() and a mount() that finds nothing to
+  remove.
+}
+
+CON
+
+    _CLKFREQ  = 320_000_000
+
+{
+    ' debug via serial to RPi (using RPi gateway pins)
+    '  USES LED1 (56) and LED2 (57) pins
+    DEBUG_PIN_TX = 57           ' GRY GPIO 10
+    DEBUG_PIN_RX = 56           ' WHT GPIO 8 (gnd is BLK GPIO 6)
+    DEBUG_WINDOWS_OFF = -1      ' no debug windows showing
+    DEBUG_BAUD = 2_000_000      ' comms at 2Mbit
+'}
+
+OBJ
+    flash       : "flash_fs"
+    utils       : "RT_utilities"
+
+CON ' ---- Test Geometry ----
+
+    TAIL_BYTES           = 1000                                                                     ' bytes of a file that go into its last block
+    MORE_BYTES           = 500                                                                      ' bytes an append puts in the block it leaves in the buffer
+    OLD_BYTES            = flash.BYTES_IN_HEAD_BLOCK + flash.BYTES_IN_BODY_BLOCK + TAIL_BYTES       ' the existing file: a head and two body blocks
+    OLD_BLOCKS           = 3                                                                        ' blocks of the existing file
+    OLD_SEED             = 1                                                                        ' first data byte of the existing file
+    NEW_BYTES            = flash.BYTES_IN_HEAD_BLOCK + flash.BYTES_IN_BODY_BLOCK + TAIL_BYTES       ' bytes a "w" or "w+" handle writes: past a head and a body block into a third
+    NEW_BLOCKS           = 3                                                                        ' blocks a file of NEW_BYTES takes once committed
+    NEW_SEED             = 2                                                                        ' first data byte of what a "w" or "w+" handle writes
+    APPEND_BYTES         = (flash.BYTES_IN_BODY_BLOCK - TAIL_BYTES) + flash.BYTES_IN_BODY_BLOCK + MORE_BYTES  ' an append that fills the last block, a new block, and starts another
+    APPEND_SEED          = 3                                                                        ' first data byte of an append that is abandoned
+    FLUSH_BYTES          = flash.BYTES_IN_BODY_BLOCK                                                ' an append that is flushed: it fills the last block and puts TAIL_BYTES in a new one
+    FIRST_BYTES          = flash.BYTES_IN_HEAD_BLOCK + TAIL_BYTES                                   ' a new file that is flushed: a head block and TAIL_BYTES in a body block
+    EDIT_BYTES           = 10                                                                       ' bytes an edit writes at the start of a file
+    EDIT_SEED            = $A5                                                                      ' first byte of that edit
+    READ_BYTES           = 10                                                                       ' bytes a read handle reads before it is abandoned
+    MAX_FILE_BYTES       = OLD_BYTES + FLUSH_BYTES                                                  ' the longest file the program reads back
+    WRITE_FLASH_BLOCKS   = 2                                                                        ' blocks a "w" or "a" handle has on the flash after its three-block write: the inactive first block and one body block
+    WPLUS_FLASH_BLOCKS   = 3                                                                        ' blocks a "w+" handle has on the flash after its three-block write: the inactive head copy and two body blocks
+    WPLUS_BODY_BLOCKS    = 2                                                                        ' of those, the body blocks, whose IDs stay in use until mount() removes them
+    CHAIN_BYTES          = flash.BYTES_IN_HEAD_BLOCK + 2 * flash.BYTES_IN_BODY_BLOCK + TAIL_BYTES   ' bytes a "w" handle writes to put three blocks on the flash, the fourth in its buffer
+    CHAIN_FLASH_BLOCKS   = 3                                                                        ' blocks a "w" handle has on the flash after that write: the inactive first block and two body blocks
+    CHAIN_LEFT_BLOCKS    = 2                                                                        ' of those, the damaged middle block and the one after it, whose IDs stay in use until mount() removes them
+    CIRC_LIMIT           = MAX_FILE_BYTES                                                           ' size limit of the circular file: more than it ever holds, so no close trims it
+    NO_BLOCK             = -1                                                                       ' a block address no block has
+    ONE_TEMP_BLOCK       = 1                                                                        ' B_TEMP blocks while a writer holds blocks it has not committed
+    NO_TEMP_BLOCKS       = 0                                                                        ' B_TEMP blocks once nothing is pending
+    NO_BYTES             = 0                                                                        ' the position at the start of a file
+    BYTE_MASK            = $FF                                                                      ' keeps a value to one byte
+
+DAT  ' ---- Files ----
+
+    oldFile     BYTE    "ab_old.bin", 0                             ' the existing three-block file
+    newFile     BYTE    "ab_new", 0                                 ' a new name the writers open
+    underNew    BYTE    "ab_new/f.bin", 0                           ' a file whose folder is that name
+    otherFile   BYTE    "ab_other.bin", 0                           ' the file of a second writer
+    circFile    BYTE    "ab_circ.bin", 0                            ' a circular file
+
+DAT  ' ---- Counts and State ----
+
+    bSetUp          LONG    FALSE                                   ' TRUE when the group's existing file was written
+    baseUsed        LONG    0                                       ' blocks in use when the counts were taken
+    baseFree        LONG    0                                       ' free blocks when the counts were taken
+    baseFiles       LONG    0                                       ' files when the counts were taken
+    baseIds         LONG    0                                       ' free block IDs when the counts were taken
+    writeHndl       LONG    0                                       ' the handle a step writes with
+    otherHndl       LONG    0                                       ' the handle of a second file
+    copyAddr        LONG    NO_BLOCK                                ' the inactive head copy of a "w+" file
+
+DAT  ' ---- Buffers ----
+
+    dataBuf     BYTE    0[MAX_FILE_BYTES]                           ' what a file is written from and read into
+
+PUB go() | status, pFailedCall
+'' Run every abandon() test, then show the result.
+''
+
+' Local Variables:
+' @local status - status of the format and mount that start the run
+' @local pFailedCall - address of the name of the call that failed
+
+    pFailedCall := @"format()"
+    status := flash.format()                            ' Comment out this line to not erase all files
+    if status == flash.SUCCESS
+        pFailedCall := @"mount()"
+        status := flash.mount()
+
+    if status == flash.SUCCESS
+        utils.checkDriverInstance(flash.MAX_FILES_OPEN)
+
+        utils.showChipAndDriverVersion()
+        utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
+
+        testWriteMode()
+        testAppendMode()
+        testExtendedWriteMode()
+        testDamagedHeadCopy()
+        testDamagedBodyBlock()
+        testReadModes()
+        testHandleAndMount()
+    else
+        utils.showError(pFailedCall, status)
+        utils.startTest(@"format() and mount()")        ' a filesystem that did not mount is a failed run
+        utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    DEBUG("* Test Complete")
+    utils.ShowTestResult(@"RT_abandon_tests")
+
+PRI testWriteMode()
+' abandon() of "w" handles: a new name, the existing file, nothing written, and beside a second writer.
+
+    utils.startTestGroup(@"abandon() in 'w'")
+    setUpFiles()
+    writeNewStep()
+    writeReuseStep()
+    writeOverStep()
+    writeEmptyStep()
+    writeBesideStep()
+    remountStep()
+
+PRI writeNewStep() | status
+' Open a new name with "w", write three blocks' worth and abandon it: no file, and the counts as before the open, as one test.
+
+' Local Variables:
+' @local status - what abandon() returned
+
+    utils.startTest(@"'w' of a new name: abandon() after a three-block write leaves no file and the counts as before the open")
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    takeCounts()
+    writeHndl := flash.open(@newFile, flash.FILEMODE_WRITE)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, NEW_BYTES, NEW_SEED)
+        checkWritten(WRITE_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.exists(@newFile), @"no file has the new name", FALSE)
+        checkAsBefore()
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the existing file reads back whole", TRUE)
+
+PRI writeReuseStep() | status, handle
+' The abandoned handle is free: abandon() and close() of it fail, the next open() returns it, and the abandoned name can be a folder, as one test.
+
+' Local Variables:
+' @local status - what abandon(), close() and delete() returned
+' @local handle - what open() returned
+
+    utils.startTest(@"the abandoned handle is free, the next open() returns it, and its name can be a folder")
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"the step before had a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon() of the abandoned handle", flash.E_BAD_HANDLE)
+        status := flash.close(writeHndl)
+        checkCall(status, @"close() of the abandoned handle", flash.E_BAD_HANDLE)
+        handle := flash.open(@underNew, flash.FILEMODE_WRITE)
+        utils.evaluateSubValue(handle, @"open() 'w' of a file in the abandoned name returns the same handle", writeHndl)
+        if isUsableHandle(handle)
+            writeData(handle, EDIT_BYTES, EDIT_SEED)
+            status := utils.closeHandle(handle)
+            utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+            utils.evaluateSubValue(fileMatches(@underNew, EDIT_BYTES, EDIT_SEED), @"the file in the folder reads back", TRUE)
+            status := flash.delete(@underNew)
+            utils.evaluateSubStatus(status, @"delete() of that file", flash.SUCCESS)
+
+PRI writeOverStep() | status
+' Open the existing file with "w", write three blocks' worth and abandon it: the old file reads back byte for byte, as one test.
+
+' Local Variables:
+' @local status - what abandon() returned
+
+    utils.startTest(@"'w' over the existing file: abandon() leaves the old file byte for byte and the counts as before the open")
+    takeCounts()
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_WRITE)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, NEW_BYTES, NEW_SEED)
+        checkWritten(WRITE_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        utils.evaluateSubValue(flash.file_size(@oldFile), @"the old file keeps its size while the handle is open", OLD_BYTES)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the old file reads back byte for byte", TRUE)
+        checkAsBefore()
+
+PRI writeEmptyStep() | status
+' Open the existing file with "w" and with "w+", and a new name with "w+", write nothing and abandon each: the old file stays, where close() would delete it, as one test.
+
+' Local Variables:
+' @local status - what abandon() returned
+
+    utils.startTest(@"'w' and 'w+' with nothing written: abandon() keeps the existing file and leaves no new one")
+    takeCounts()
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_WRITE)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w' of the existing file returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon() of the 'w' handle", flash.SUCCESS)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the existing file is still there, whole", TRUE)
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w+' of the existing file returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon() of the 'w+' handle", flash.SUCCESS)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the existing file is still there, whole", TRUE)
+    writeHndl := flash.open(@newFile, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w+' of a new name returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon() of the new 'w+' handle", flash.SUCCESS)
+        utils.evaluateSubValue(flash.exists(@newFile), @"no file has the new name", FALSE)
+    checkAsBefore()
+
+PRI writeBesideStep() | status
+' Two writers are open; one is abandoned and the other closed: the closed one is committed whole and the abandoned one leaves nothing, as one test.
+
+' Local Variables:
+' @local status - what abandon(), close() and delete() returned
+
+    utils.startTest(@"a second writer open beside the abandoned one is committed as usual")
+    takeCounts()
+    writeHndl := flash.open(@newFile, flash.FILEMODE_WRITE)
+    otherHndl := flash.open(@otherFile, flash.FILEMODE_WRITE)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w' of the new name returns a handle", TRUE)
+    utils.evaluateSubValue(isUsableHandle(otherHndl), @"open() 'w' of the other file returns a handle", TRUE)
+    if isUsableHandle(writeHndl) AND isUsableHandle(otherHndl)
+        writeData(writeHndl, NEW_BYTES, NEW_SEED)
+        writeData(otherHndl, NEW_BYTES, APPEND_SEED)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon() of the first writer", flash.SUCCESS)
+        status := utils.closeHandle(otherHndl)
+        utils.evaluateSubStatus(status, @"close() of the second writer", flash.SUCCESS)
+        utils.evaluateSubValue(flash.exists(@newFile), @"no file has the abandoned name", FALSE)
+        utils.evaluateSubValue(fileMatches(@otherFile, NEW_BYTES, APPEND_SEED), @"the second writer's file reads back whole", TRUE)
+        checkCounts(baseUsed + NEW_BLOCKS, baseFiles + 1, baseIds - NEW_BLOCKS)
+        status := flash.delete(@otherFile)
+        utils.evaluateSubStatus(status, @"delete() of the second writer's file", flash.SUCCESS)
+        checkAsBefore()
+
+PRI testAppendMode()
+' abandon() of "a" handles, and of handles that flushed: only the bytes since the last commit are dropped.
+
+    utils.startTestGroup(@"abandon() in 'a', and after flush()")
+    setUpFiles()
+    appendStep()
+    appendFlushStep()
+    writeFlushStep()
+    circularStep()
+    remountStep()
+
+PRI appendStep() | status
+' Append three blocks' worth to the existing file and abandon it: the file keeps its committed length and bytes, as one test.
+
+' Local Variables:
+' @local status - what abandon() returned
+
+    utils.startTest(@"'a': abandon() after appending three blocks' worth keeps the committed length")
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    takeCounts()
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_APPEND)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'a' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, APPEND_BYTES, APPEND_SEED)
+        checkWritten(WRITE_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.file_size(@oldFile), @"file_size(): the committed length", OLD_BYTES)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the file reads back byte for byte", TRUE)
+        checkAsBefore()
+
+PRI appendFlushStep() | status
+' Append to the existing file and flush, append three blocks' worth more and abandon: the flushed bytes stay and the rest are gone, as one test.
+
+' Local Variables:
+' @local status - what flush() and abandon() returned
+
+    utils.startTest(@"'a' after a flush(): abandon() keeps the flushed bytes and drops the rest")
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_APPEND)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'a' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, FLUSH_BYTES, OLD_SEED + OLD_BYTES)
+        status := flash.flush(writeHndl)
+        checkCall(status, @"flush()", flash.SUCCESS)
+        takeCounts()
+        writeData(writeHndl, APPEND_BYTES, APPEND_SEED)
+        checkWritten(WRITE_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.file_size(@oldFile), @"file_size(): the length the flush() committed", OLD_BYTES + FLUSH_BYTES)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES + FLUSH_BYTES, OLD_SEED), @"the file reads back with the flushed bytes", TRUE)
+        checkAsBefore()
+
+PRI writeFlushStep() | status
+' Write a new file and flush, write three blocks' worth more and abandon: the flushed file stays, its head block ID kept, as one test.
+
+' Local Variables:
+' @local status - what flush() and abandon() returned
+
+    utils.startTest(@"'w' of a new name after a flush(): abandon() keeps the flushed file")
+    writeHndl := flash.open(@newFile, flash.FILEMODE_WRITE)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, FIRST_BYTES, NEW_SEED)
+        status := flash.flush(writeHndl)
+        checkCall(status, @"flush()", flash.SUCCESS)
+        takeCounts()
+        writeData(writeHndl, APPEND_BYTES, APPEND_SEED)
+        checkWritten(WRITE_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        utils.evaluateSubValue(fileMatches(@newFile, FIRST_BYTES, NEW_SEED), @"the flushed file reads back whole", TRUE)
+        checkAsBefore()
+
+PRI circularStep() | handle, status
+' Write a circular file and close it, append three blocks' worth with open_circular() "a" and abandon: the file keeps its committed length and bytes, as one test.
+
+' Local Variables:
+' @local handle - the handle that writes the circular file
+' @local status - what close() and abandon() returned
+
+    utils.startTest(@"open_circular() 'a': abandon() after appending three blocks' worth keeps the committed length")
+    handle := flash.open_circular(@circFile, flash.FILEMODE_APPEND, CIRC_LIMIT)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open_circular() 'a' of a new name returns a handle", TRUE)
+    if isUsableHandle(handle)
+        writeData(handle, FIRST_BYTES, NEW_SEED)
+        status := utils.closeHandle(handle)
+        utils.evaluateSubStatus(status, @"close() commits the circular file", flash.SUCCESS)
+    takeCounts()
+    writeHndl := flash.open_circular(@circFile, flash.FILEMODE_APPEND, CIRC_LIMIT)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open_circular() 'a' of the circular file returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, APPEND_BYTES, APPEND_SEED)
+        checkWritten(WRITE_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.file_size(@circFile), @"file_size(): the committed length", FIRST_BYTES)
+        utils.evaluateSubValue(fileMatches(@circFile, FIRST_BYTES, NEW_SEED), @"the circular file reads back byte for byte", TRUE)
+        checkAsBefore()
+
+PRI testDamagedHeadCopy()
+' abandon() of a "w+" file whose inactive head copy is damaged: no link is followed out of the copy, the blocks are left for mount(), and mount() removes them.
+
+    utils.startTestGroup(@"abandon() of a 'w+' file whose inactive head copy is damaged")
+    setUpFiles()
+    damagedCopyStep()
+    damagedRemountStep(@"unmount() and mount(): E_BAD_BLOCKS_REMOVED for the body blocks left, and the counts as before the 'w+' open")
+    secondMountStep()
+
+PRI damagedCopyStep() | status, handle
+' Open the existing file with "w+", write three blocks' worth, damage the inactive head copy and abandon: E_BAD_BLOCK, the handle freed, the existing file whole, and the blocks the "w+" file wrote still on the flash, as one test.
+
+' Local Variables:
+' @local status - what the hook, abandon() and close() returned
+' @local handle - what the next open() returned
+
+    utils.startTest(@"'w+' with a damaged head copy: abandon() gives E_BAD_BLOCK, frees the handle and follows no link out of the copy")
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    takeCounts()
+    copyAddr := NO_BLOCK
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w+' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, NEW_BYTES, NEW_SEED)
+        checkWritten(WPLUS_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        copyAddr := firstTempBlock()
+        utils.evaluateSubValue(copyAddr <> NO_BLOCK, @"the head copy, the one B_TEMP block, is found", TRUE)
+        if copyAddr <> NO_BLOCK
+            status := flash.TEST_damageBlock(copyAddr)
+            utils.evaluateSubStatus(status, @"TEST_damageBlock() of the head copy", flash.SUCCESS)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.E_BAD_BLOCK)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon() of the freed handle", flash.E_BAD_HANDLE)
+        status := flash.close(writeHndl)
+        checkCall(status, @"close() of the freed handle", flash.E_BAD_HANDLE)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the file it would replace reads back byte for byte", TRUE)
+        handle := flash.open(@oldFile, flash.FILEMODE_READ)
+        utils.evaluateSubValue(handle, @"the next open() returns the same handle", writeHndl)
+        if isUsableHandle(handle)
+            status := utils.closeHandle(handle)
+            utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(copyAddr), @"the head copy is still B_TEMP, left for mount()", flash.B_TEMP)
+        checkLeftForMount(WPLUS_FLASH_BLOCKS, WPLUS_BODY_BLOCKS, ONE_TEMP_BLOCK)
+
+PRI damagedRemountStep(pTitle) | status, errCode
+' Unmount and mount: mount() cancels the body blocks the abandoned file left, damaged or reached by no head, and reports E_BAD_BLOCKS_REMOVED; an inactive block, never activated, is passed over; the counts are those before the open, as one test.
+
+' @param pTitle - address of zstring naming the test
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local errCode - error() after mount()
+
+    utils.startTest(pTitle)
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    if bSetUp
+        status := flash.unmount()
+        utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+        status := flash.mount()
+        errCode := flash.error()
+        utils.evaluateSubStatus(status, @"mount()", flash.E_BAD_BLOCKS_REMOVED)
+        utils.evaluateSubStatus(errCode, @"error() after mount()", flash.E_BAD_BLOCKS_REMOVED)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the existing file reads back byte for byte", TRUE)
+        checkAsBefore()
+
+PRI secondMountStep() | status, errCode
+' Unmount, then check can_mount() is TRUE and mount() returns SUCCESS, as one test.
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local errCode - error() after mount()
+
+    utils.startTest(@"a second mount is clean: can_mount() TRUE, then mount() SUCCESS")
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    if bSetUp
+        status := flash.unmount()
+        utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.can_mount(), @"can_mount()", TRUE)
+        status := flash.mount()
+        errCode := flash.error()
+        utils.evaluateSubStatus(status, @"mount()", flash.SUCCESS)
+        utils.evaluateSubStatus(errCode, @"error() after mount()", flash.SUCCESS)
+
+PRI testDamagedBodyBlock()
+' abandon() of a "w" file whose middle body block is damaged: the walk stops at that block, it and the block after it are left for mount(), and mount() removes them.
+
+    utils.startTestGroup(@"abandon() of a 'w' file whose middle body block is damaged")
+    setUpFiles()
+    damagedBodyStep()
+    damagedRemountStep(@"unmount() and mount(): E_BAD_BLOCKS_REMOVED for the damaged block and the one after it, and the counts as before the 'w' open")
+    secondMountStep()
+
+PRI damagedBodyStep() | status, chainAddr, pBlock, bodyAddr
+' Write a second file, open the existing file with "w", put three blocks on the flash, damage the middle one and abandon: E_BAD_BLOCK, the handle freed, both files whole, the first block cancelled, and the damaged block and the one after it left for mount(), as one test.
+
+' Local Variables:
+' @local status - what the hook, abandon() and close() returned
+' @local chainAddr - the inactive first block of the commit chain
+' @local pBlock - that block as the hook read it, or the hook's error code
+' @local bodyAddr - the body block it links to: the middle of the three
+
+    utils.startTest(@"'w' with a damaged middle body block: abandon() gives E_BAD_BLOCK, frees the handle and follows no link out of the block")
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    utils.evaluateSubValue(writeFile(@otherFile, OLD_BYTES, APPEND_SEED), @"a second file is written", TRUE)
+    takeCounts()
+    chainAddr := bodyAddr := NO_BLOCK
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_WRITE)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, CHAIN_BYTES, NEW_SEED)
+        checkWritten(CHAIN_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        chainAddr := firstTempBlock()
+        utils.evaluateSubValue(chainAddr <> NO_BLOCK, @"the inactive first block, the one B_TEMP block, is found", TRUE)
+        if chainAddr <> NO_BLOCK
+            pBlock := flash.TEST_readBlock(chainAddr)
+            if pBlock > flash.SUCCESS                                       ' a buffer address, not an error code
+                bodyAddr := flash.TEST_getBlockAddressForId(LONG[pBlock].[31..20], writeHndl)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(bodyAddr), @"the block the first block links to is a body block", flash.B_BODY)
+        if bodyAddr <> NO_BLOCK
+            status := flash.TEST_damageBlock(bodyAddr)
+            utils.evaluateSubStatus(status, @"TEST_damageBlock() of the middle body block", flash.SUCCESS)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.E_BAD_BLOCK)
+        status := flash.close(writeHndl)
+        checkCall(status, @"close() of the freed handle", flash.E_BAD_HANDLE)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the file it would replace reads back byte for byte", TRUE)
+        utils.evaluateSubValue(fileMatches(@otherFile, OLD_BYTES, APPEND_SEED), @"the second file reads back byte for byte", TRUE)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(chainAddr), @"the inactive first block, checked before the damaged one, is cancelled and free", flash.B_FREE)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(bodyAddr), @"the damaged block is still B_BODY, left for mount()", flash.B_BODY)
+        checkLeftForMount(CHAIN_LEFT_BLOCKS, CHAIN_LEFT_BLOCKS, NO_TEMP_BLOCKS)
+
+PRI testExtendedWriteMode()
+' abandon() of "w+" handles: a new name and the existing file, each edited at its start, and a "w+" file a flush() committed.
+
+    utils.startTestGroup(@"abandon() in 'w+'")
+    setUpFiles()
+    extendedStep(@newFile, @"'w+' of a new name: abandon() after a three-block write and an edit leaves no file")
+    extendedStep(@oldFile, @"'w+' over the existing file: abandon() after a three-block write and an edit leaves the old file byte for byte")
+    extendedFlushStep()
+    remountStep()
+
+PRI extendedStep(pName, pTitle) | status, position
+' Open a file with "w+", write three blocks' worth, seek to the start and edit it, then abandon it: the file is as before the open, as one test.
+
+' @param pName - address of zstring with the file name: the new name or the existing file
+' @param pTitle - address of zstring naming the test
+
+' Local Variables:
+' @local status - what abandon() returned
+' @local position - what seek() returned
+
+    utils.startTest(pTitle)
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    takeCounts()
+    writeHndl := flash.open(pName, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w+' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, NEW_BYTES, NEW_SEED)
+        position := flash.seek(writeHndl, NO_BYTES, flash.SK_FILE_START)
+        utils.evaluateSubValue(position, @"seek() to the start of the file", NO_BYTES)
+        writeData(writeHndl, EDIT_BYTES, EDIT_SEED)
+        checkWritten(WPLUS_FLASH_BLOCKS, ONE_TEMP_BLOCK)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        if pName == @oldFile
+            utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the old file reads back byte for byte", TRUE)
+        else
+            utils.evaluateSubValue(flash.exists(pName), @"no file has the new name", FALSE)
+        checkAsBefore()
+
+PRI extendedFlushStep() | status, position
+' A "w+" file a flush() committed is refused with E_FILE_MODE and stays open where it was, and its close() succeeds, as one test.
+
+' Local Variables:
+' @local status - what flush(), abandon(), close() and delete() returned
+' @local position - what seek() returned
+
+    utils.startTest(@"'w+' once a flush() committed the file: abandon() gives E_FILE_MODE and the handle stays open")
+    writeHndl := flash.open(@newFile, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'w+' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, FIRST_BYTES, NEW_SEED)
+        status := flash.flush(writeHndl)
+        checkCall(status, @"flush()", flash.SUCCESS)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.E_FILE_MODE)
+        position := flash.seek(writeHndl, NO_BYTES, flash.SK_CURRENT_POSN)
+        utils.evaluateSubValue(position, @"the handle is still open at the end of what it wrote", FIRST_BYTES)
+        status := utils.closeHandle(writeHndl)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        utils.evaluateSubValue(fileMatches(@newFile, FIRST_BYTES, NEW_SEED), @"the committed file reads back whole", TRUE)
+        status := flash.delete(@newFile)
+        utils.evaluateSubStatus(status, @"delete() of that file", flash.SUCCESS)
+
+PRI testReadModes()
+' abandon() of an "r" handle closes it as close() does; of an "r+" handle it is refused and the handle stays open.
+
+    utils.startTestGroup(@"abandon() in 'r' and 'r+'")
+    setUpFiles()
+    readStep()
+    modifyStep()
+
+PRI readStep() | status, readCount, handle
+' Open the existing file with "r", read a little and abandon it: the handle is closed and free, and nothing changed, as one test.
+
+' Local Variables:
+' @local status - what abandon() and close() returned
+' @local readCount - what read() returned
+' @local handle - what the next open() returned
+
+    utils.startTest(@"'r': abandon() closes the handle as close() does")
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    takeCounts()
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_READ)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'r' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        readCount := flash.read(writeHndl, @dataBuf, READ_BYTES)
+        utils.evaluateSubValue(readCount, @"bytes read()", READ_BYTES)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.SUCCESS)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon() of the closed handle", flash.E_BAD_HANDLE)
+        handle := flash.open(@oldFile, flash.FILEMODE_READ)
+        utils.evaluateSubValue(handle, @"the next open() returns the same handle", writeHndl)
+        if isUsableHandle(handle)
+            status := utils.closeHandle(handle)
+            utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        utils.evaluateSubValue(fileMatches(@oldFile, OLD_BYTES, OLD_SEED), @"the file reads back whole", TRUE)
+        checkAsBefore()
+
+PRI modifyStep() | status, position, readCount
+' Open the existing file with "r+" and edit its start: abandon() gives E_FILE_MODE, the handle stays open with the edit, and close() keeps it, as one test.
+
+' Local Variables:
+' @local status - what abandon() and close() returned
+' @local position - what seek() returned
+' @local readCount - what read() returned
+
+    utils.startTest(@"'r+': abandon() gives E_FILE_MODE, the handle stays open, and close() keeps the edit")
+    utils.evaluateSubValue(bSetUp, @"the existing file was set up", TRUE)
+    takeCounts()
+    writeHndl := flash.open(@oldFile, flash.FILEMODE_READ_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(writeHndl), @"open() 'r+' returns a handle", TRUE)
+    if isUsableHandle(writeHndl)
+        writeData(writeHndl, EDIT_BYTES, EDIT_SEED)
+        status := flash.abandon(writeHndl)
+        checkCall(status, @"abandon()", flash.E_FILE_MODE)
+        position := flash.seek(writeHndl, NO_BYTES, flash.SK_FILE_START)
+        utils.evaluateSubValue(position, @"seek() on the handle to the start of the file", NO_BYTES)
+        bytefill(@dataBuf, 0, EDIT_BYTES)
+        readCount := flash.read(writeHndl, @dataBuf, EDIT_BYTES)
+        utils.evaluateSubValue(readCount, @"bytes read() on the handle", EDIT_BYTES)
+        utils.evaluateSubValue(patternMatches(EDIT_BYTES, EDIT_SEED), @"the bytes read are the edit", TRUE)
+        status := utils.closeHandle(writeHndl)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        utils.evaluateSubValue(flash.file_size(@oldFile), @"file_size() is unchanged", OLD_BYTES)
+        bytefill(@dataBuf, 0, EDIT_BYTES)
+        utils.evaluateSubValue(readStart(@oldFile, EDIT_BYTES), @"the file's first bytes read back", EDIT_BYTES)
+        utils.evaluateSubValue(patternMatches(EDIT_BYTES, EDIT_SEED), @"they are the edit", TRUE)
+        checkAsBefore()
+
+PRI testHandleAndMount()
+' abandon() of a bad handle gives E_BAD_HANDLE, and of any handle while the filesystem is not mounted E_NOT_MOUNTED.
+
+    utils.startTestGroup(@"abandon() with a bad handle and while not mounted")
+    badHandleStep()
+    notMountedStep()
+
+PRI badHandleStep() | status
+' abandon() of the handles just outside the range and of a handle in the range that is not open each give E_BAD_HANDLE, as one test.
+
+' Local Variables:
+' @local status - what abandon() returned
+
+    utils.startTest(@"abandon() of a handle out of range, or in range and not open, gives E_BAD_HANDLE")
+    status := flash.abandon(utils.FIRST_HANDLE - 1)
+    checkCall(status, @"abandon() of the handle below the first", flash.E_BAD_HANDLE)
+    status := flash.abandon(utils.FIRST_HANDLE + flash.MAX_FILES_OPEN)
+    checkCall(status, @"abandon() of the handle past the last", flash.E_BAD_HANDLE)
+    status := flash.abandon(utils.FIRST_HANDLE)
+    checkCall(status, @"abandon() of the first handle, not open", flash.E_BAD_HANDLE)
+
+PRI notMountedStep() | status, errCode
+' abandon() while the filesystem is not mounted gives E_NOT_MOUNTED, and the filesystem mounts again, as one test.
+
+' Local Variables:
+' @local status - what unmount(), abandon() and mount() returned
+' @local errCode - error() after mount()
+
+    utils.startTest(@"abandon() while the filesystem is not mounted gives E_NOT_MOUNTED")
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    status := flash.abandon(utils.FIRST_HANDLE)
+    checkCall(status, @"abandon()", flash.E_NOT_MOUNTED)
+    status := flash.mount()
+    errCode := flash.error()
+    utils.evaluateSubStatus(status, @"mount()", flash.SUCCESS)
+    utils.evaluateSubStatus(errCode, @"error() after mount()", flash.SUCCESS)
+
+PRI setUpFiles() | status
+' Format and write the existing three-block file, as one test; bSetUp tells the later steps whether it worked.
+
+' Local Variables:
+' @local status - what format() returned
+
+    utils.startTest(@"set up: format and write the existing three-block file")
+    bSetUp := FALSE
+    status := flash.format()
+    utils.evaluateSubStatus(status, @"format()", flash.SUCCESS)
+    bSetUp := writeFile(@oldFile, OLD_BYTES, OLD_SEED)
+    utils.evaluateSubValue(bSetUp, @"the existing file is written", TRUE)
+    bSetUp := bSetUp AND status == flash.SUCCESS
+    takeCounts()
+    utils.evaluateSubValue(baseUsed, @"blocks in use: the existing file's", OLD_BLOCKS)
+    utils.evaluateSubValue(baseFiles, @"files in the filesystem", 1)
+
+PRI remountStep() | status, errCode
+' Unmount and mount: mount() finds nothing to remove, and the counts are as they were before the unmount, as one test.
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local errCode - error() after mount()
+
+    utils.startTest(@"unmount() and mount(): mount() finds nothing to remove, and the counts are unchanged")
+    takeCounts()
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    status := flash.mount()
+    errCode := flash.error()
+    utils.evaluateSubStatus(status, @"mount(): no block left for it to remove", flash.SUCCESS)
+    utils.evaluateSubStatus(errCode, @"error() after mount()", flash.SUCCESS)
+    checkAsBefore()
+
+PRI takeCounts()
+' Record the blocks in use, the free blocks, the files and the free block IDs, for the checks after an abandon().
+
+    baseUsed, baseFree, baseFiles := flash.stats()
+    baseIds := flash.TEST_freeBlockIdCount()
+
+PRI checkAsBefore()
+' Check the counts are those takeCounts() recorded, and no block is B_TEMP.
+
+    checkCounts(baseUsed, baseFiles, baseIds)
+
+PRI checkCounts(expectedUsed, expectedFiles, expectedIds) | usedBlocks, freeBlocks, fileCount
+' Check the blocks in use, the free blocks, the files and the free block IDs, and that no block is B_TEMP.
+
+' @param expectedUsed - the blocks that must be in use
+' @param expectedFiles - the files there must be
+' @param expectedIds - the free block IDs there must be
+
+' Local Variables:
+' @local usedBlocks - blocks in use
+' @local freeBlocks - free blocks
+' @local fileCount - files
+
+    usedBlocks, freeBlocks, fileCount := flash.stats()
+    utils.evaluateSubValue(usedBlocks, @"blocks in use", expectedUsed)
+    utils.evaluateSubValue(freeBlocks, @"free blocks", baseFree + baseUsed - expectedUsed)
+    utils.evaluateSubValue(fileCount, @"files in the filesystem", expectedFiles)
+    utils.evaluateSubValue(flash.TEST_freeBlockIdCount(), @"free block IDs", expectedIds)
+    utils.evaluateSubValue(tempBlockCount(), @"blocks left B_TEMP", NO_TEMP_BLOCKS)
+
+PRI checkWritten(flashBlocks, tempBlocks) | usedBlocks, freeBlocks, fileCount
+' Check a writer has put its blocks on the flash before it is abandoned: the free blocks are fewer by flashBlocks than takeCounts() recorded, and tempBlocks are B_TEMP.
+
+' @param flashBlocks - the blocks the writer has on the flash, not yet committed
+' @param tempBlocks - how many of them are B_TEMP
+
+' Local Variables:
+' @local usedBlocks - blocks in use
+' @local freeBlocks - free blocks
+' @local fileCount - files
+
+    usedBlocks, freeBlocks, fileCount := flash.stats()
+    utils.evaluateSubValue(freeBlocks, @"free blocks before abandon(): the writer's blocks are on the flash", baseFree - flashBlocks)
+    utils.evaluateSubValue(usedBlocks, @"blocks in use before abandon()", baseUsed + flashBlocks)
+    utils.evaluateSubValue(fileCount, @"files before abandon(): the writer's are not committed", baseFiles)
+    utils.evaluateSubValue(tempBlockCount(), @"B_TEMP blocks before abandon()", tempBlocks)
+
+PRI checkCall(returned, pCall, expectedCode) | errCode
+' Check the code a call returned and the error() it left are both a code.
+
+' @param returned - what the call returned
+' @param pCall - address of zstring naming the call
+' @param expectedCode - the code the call must return and leave in error()
+
+' Local Variables:
+' @local errCode - error() as the call left it
+
+    errCode := flash.error()
+    utils.evaluateSubStatus(returned, pCall, expectedCode)
+    utils.evaluateSubStatus(errCode, @"error() after the call", expectedCode)
+
+PRI tempBlockCount() : tempCount | scanAddr
+' Count the blocks the mounted filesystem's table holds as B_TEMP.
+
+' @returns tempCount - the blocks the table holds as B_TEMP
+
+' Local Variables:
+' @local scanAddr - the block being looked at
+
+    tempCount := 0
+    repeat flash.BLOCKS with scanAddr
+        if flash.TEST_blockStateOf(scanAddr) == flash.B_TEMP
+            tempCount++
+
+PRI firstTempBlock() : tempAddr | scanAddr
+' Give the lowest block the mounted filesystem's table holds as B_TEMP.
+
+' @returns tempAddr - the lowest B_TEMP block, or NO_BLOCK when there is none
+
+' Local Variables:
+' @local scanAddr - the block being looked at
+
+    tempAddr := NO_BLOCK
+    repeat flash.BLOCKS with scanAddr
+        if flash.TEST_blockStateOf(scanAddr) == flash.B_TEMP
+            tempAddr := scanAddr
+            quit
+
+PRI checkLeftForMount(leftBlocks, leftIds, tempBlocks) | usedBlocks, freeBlocks, fileCount
+' Check the blocks an abandon() that met a damaged block left for mount(): those blocks still in use, the IDs of the body blocks among them still in use, and the inactive copy among them, if any, B_TEMP.
+
+' @param leftBlocks - the blocks left on the flash
+' @param leftIds - the block IDs that stay in use: those of the body blocks left
+' @param tempBlocks - how many of the blocks left are B_TEMP
+
+' Local Variables:
+' @local usedBlocks - blocks in use
+' @local freeBlocks - free blocks
+' @local fileCount - files
+
+    usedBlocks, freeBlocks, fileCount := flash.stats()
+    utils.evaluateSubValue(usedBlocks, @"blocks in use: the blocks left for mount()", baseUsed + leftBlocks)
+    utils.evaluateSubValue(freeBlocks, @"free blocks", baseFree - leftBlocks)
+    utils.evaluateSubValue(fileCount, @"files in the filesystem", baseFiles)
+    utils.evaluateSubValue(flash.TEST_freeBlockIdCount(), @"free block IDs: those of the body blocks left stay in use", baseIds - leftIds)
+    utils.evaluateSubValue(tempBlockCount(), @"B_TEMP blocks", tempBlocks)
+
+PRI writeData(handle, byteCount, seed) | writeCount, errCode
+' Write a pattern to an open file and check every byte was written: each byte is the seed plus its offset, kept to one byte.
+
+' @param handle - handle of the file
+' @param byteCount - bytes to write
+' @param seed - value of the first byte
+
+' Local Variables:
+' @local writeCount - what write() returned
+' @local errCode - error() after write()
+
+    fillPattern(byteCount, seed)
+    writeCount := flash.write(handle, @dataBuf, byteCount)
+    errCode := flash.error()
+    utils.evaluateSubValue(writeCount, @"bytes write() writes", byteCount)
+    utils.evaluateSubStatus(errCode, @"error() after write()", flash.SUCCESS)
+
+PRI writeFile(pName, byteCount, seed) : bWritten | handle, writeCount, status
+' Write a file of a pattern: each byte is the seed plus its offset, kept to one byte.
+
+' @param pName - address of zstring with the file name
+' @param byteCount - bytes to write
+' @param seed - value of the first byte
+' @returns bWritten - TRUE when every byte was written and the close succeeded
+
+' Local Variables:
+' @local handle - handle of the file
+' @local writeCount - what write() returned
+' @local status - what close() returned
+
+    bWritten := FALSE
+    fillPattern(byteCount, seed)
+    handle := flash.open(pName, flash.FILEMODE_WRITE)
+    if isUsableHandle(handle)
+        writeCount := flash.write(handle, @dataBuf, byteCount)
+        status := utils.closeHandle(handle)
+        bWritten := writeCount == byteCount AND status == flash.SUCCESS
+
+PRI fileMatches(pName, byteCount, seed) : bMatches | readCount
+' Read a whole file and tell whether it holds the pattern writeFile() writes, and nothing more.
+
+' @param pName - address of zstring with the file name
+' @param byteCount - bytes the file must hold
+' @param seed - value of its first byte
+' @returns bMatches - TRUE when the size and every byte match
+
+' Local Variables:
+' @local readCount - the bytes read
+
+    bMatches := FALSE
+    if flash.file_size(pName) == byteCount
+        bytefill(@dataBuf, 0, byteCount)
+        readCount := readStart(pName, byteCount)
+        bMatches := readCount == byteCount AND patternMatches(byteCount, seed)
+
+PRI readStart(pName, byteCount) : readCount | handle
+' Read the first bytes of a file into the data buffer.
+
+' @param pName - address of zstring with the file name
+' @param byteCount - bytes to read
+' @returns readCount - the bytes read, or the code of the open that failed
+
+' Local Variables:
+' @local handle - handle of the file
+
+    handle := flash.open(pName, flash.FILEMODE_READ)
+    if isUsableHandle(handle)
+        readCount := flash.read(handle, @dataBuf, byteCount)
+        utils.closeHandle(handle)
+    else
+        readCount := handle
+
+PRI patternMatches(byteCount, seed) : bMatches | byteIdx
+' Tell whether the first bytes of the data buffer hold the pattern: each byte is the seed plus its offset, kept to one byte.
+
+' @param byteCount - bytes to compare
+' @param seed - value the first byte must hold
+' @returns bMatches - TRUE when every byte matches
+
+' Local Variables:
+' @local byteIdx - offset of the byte being compared
+
+    bMatches := TRUE
+    repeat byteCount with byteIdx
+        if dataBuf[byteIdx] <> (seed + byteIdx) & BYTE_MASK
+            bMatches := FALSE
+            quit
+
+PRI fillPattern(byteCount, seed) | byteIdx
+' Fill the data buffer with the pattern: each byte is the seed plus its offset, kept to one byte.
+
+' @param byteCount - bytes to fill
+' @param seed - value of the first byte
+
+' Local Variables:
+' @local byteIdx - offset of the byte being filled
+
+    repeat byteCount with byteIdx
+        dataBuf[byteIdx] := (seed + byteIdx) & BYTE_MASK
+
+PRI isUsableHandle(handle) : bUsable
+' Tell whether a value is one of the handles open() hands out.
+
+' @param handle - value open() returned
+' @returns bUsable - TRUE when the value is inside the range of handles
+
+    bUsable := handle >= utils.FIRST_HANDLE AND handle < utils.FIRST_HANDLE + flash.MAX_FILES_OPEN
+
+CON { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

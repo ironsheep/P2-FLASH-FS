@@ -31,7 +31,7 @@ Most of the differences come from three facts about the flash:
 
 - A file exists when its head block is on the flash, and a head block is a 4 KB erase and program. Nothing reaches the flash until a handle has been written, so there is **no empty file**: a file with no contents has no directory entry and no name.
 - A block can only be erased and rewritten whole. A file being replaced is kept until the new one is committed, so a power cut leaves the old file or the new one and never a half-written file.
-- The writes of a `"w"`, `"a"` or `"w+"` handle are held as a commit chain that is activated as one unit when you `flush()` or `close()`.
+- The writes of a `"w"`, `"a"` or `"w+"` handle are held as a commit chain that is activated as one unit when you `flush()` or `close()`. `abandon()` cancels the chain instead: the file stays as it was at its last commit, and the handle is freed.
 
 ### What each open mode does
 
@@ -50,11 +50,12 @@ For every open mode this table says what happens at open, at a write, at `flush(
 | `"w+"` | does not exist | handle to a new, empty file; you can read and seek only over bytes you have written (a read before any write returns 0 bytes with `error()` E_END_OF_FILE) | the file appears and holds what was written; after `flush()` the handle stays open at the same position and later writes extend the file | **no file is created** |
 | `"w+"` | exists | handle to a new, empty file; the old file is untouched and `exists()` and `file_size()` still report it | the old file is replaced by the new file in one step; after `flush()` the handle stays open at the same position and later writes extend the file | **the old file is deleted** |
 
-Five consequences:
+Six consequences:
 
 - To keep an existing file, do not open it with `"w"` or `"w+"`. Use `exists()` first. To add to it, use `"a"`; to change it in place, use `"r+"`.
 - A `"w"` or `"w+"` file you close without writing is gone. `close()` does not warn you, because it did what you asked. Check with `exists()` when you need to know.
 - A commit that finds no free block changes nothing on the flash, and returns E_DRIVE_FULL. A `close()` discards the new data and frees its blocks, so an existing file stays as it was before the open. A `flush()` keeps the data in the handle for a later `flush()` or `close()`.
+- To back out of a write, call `abandon()` in place of `close()`. In `"w"`, `"a"` and a `"w+"` file not yet flushed, it drops everything written since the open or the last `flush()`: a new name is not created, and a file being replaced or appended to stays as it was. An `"r"` handle is closed. An `"r+"` handle, and a `"w+"` handle after a `flush()`, edit the file in place, so `abandon()` returns E_FILE_MODE and the handle stays open.
 - `file_size()` and `exists()` see the file as it is on the flash. `file_size_for_handle()` also counts the bytes the handle holds and has not yet committed.
 - The modes are `"r"`, `"w"`, `"a"`, `"r+"` and `"w+"`, in upper or lower case. Anything else, including `"a+"`, returns E_FILE_MODE. `open_circular()` takes `"r"` and `"a"` only.
 

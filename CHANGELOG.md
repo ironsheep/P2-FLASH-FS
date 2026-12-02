@@ -10,6 +10,7 @@ Folders over the flash, `sync()`, the rule that a name is a file or a folder, ne
 - The folder object's `open()` and `open_circular()` return driver handles. Declare both objects from one shared open-file constant, and the compiler builds one driver
 - `MAX_OPEN_DIRS` (default 3) sets how many folder listings can be open at once. A listing takes no driver handle
 - `sync()` commits every file open for writing and leaves each open. It returns the first failure
+- `abandon()` backs out a "w", "a" or "w+" handle's writes since its last commit and frees the handle. The folder object's `copyFile()` uses it when a copy fails
 - New error codes: `E_NOT_A_DIR` (-22), `E_NOT_A_FILE` (-23) and `E_BAD_BLOCK` (-24)
 - `flash_fs_folders_demo.spin2`: an interactive terminal demo of folders, with Jon McPhalen's demo commands made folder-aware, plus `cd`, `pwd` and `tree`
 - `examples/flash_fs_folders_example.spin2`: a short program that builds a folder tree, lists it, and moves, copies and renames files
