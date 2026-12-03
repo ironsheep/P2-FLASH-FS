@@ -2,26 +2,36 @@
 #
 # run_tests.sh - hook-enabled test build and regression runner.
 #
-# Writes a hook-enabled copy of the driver to RegresssionTests/build/flash_fs.spin2
-# (the one line containing REMOVE BEFORE FLIGHT gets its leading `{` changed to `'{`),
-# compiles regression programs against it, and, on the macOS host, downloads and runs
-# each program and reports it from the summary in its captured log.
-# The shipped flash_fs.spin2 is only ever read. Every pnut-ts / pnut-term-ts command is
-# echoed (prefixed `+ `) before it runs.
+# Compiles the regression programs against the shipped flash_fs.spin2, defining
+# FLASH_FS_INCLUDE_TEST (pnut-ts -D FLASH_FS_INCLUDE_TEST) so the driver's test region
+# (the raw block methods and the regression controls) is built in. A plain build generates
+# no driver copy. On the macOS host the runner also downloads and runs each program and
+# reports it from the summary in its captured log. The shipped flash_fs.spin2 is only ever
+# read. Every pnut-ts / pnut-term-ts command is echoed (prefixed `+ `) before it runs.
 #
 # Usage: tools/run_tests.sh [options] [PROGRAM ...]
 #   PROGRAM            a regression program: RT_read_seek_tests, RT_read_seek_tests.spin2,
 #                      or a path below RegresssionTests/build/ (e.g. build/mutants/M1.spin2).
 #                      Default: every RegresssionTests/RT_*.spin2 (run mode skips the test
-#                      harnesses RT_utilities.spin2 and RT_*_utilities.spin2, which have no tests).
-#   --compile-only     generate and compile, do not run (the default off the macOS host)
-#   --run              download, run and capture (the default on the macOS host)
-#   --set NAME=VALUE   replace the default value of CON constant NAME in the generated copy
-#                      (repeatable; e.g. --set MAX_FILES_OPEN=1)
+#                      harnesses RT_utilities.spin2 and RT_*_utilities.spin2, which have no tests;
+#                      --prebuilt takes every program of the manifest).
+#   --compile-only     compile, do not run (the default off the macOS host); writes
+#                      RegresssionTests/build/bin/MANIFEST.md5, one line per image
+#   --run              compile, download, run and capture (the default on the macOS host)
+#   --prebuilt         compile nothing: check the md5 and size of every image the manifest lists,
+#                      then download and run the programs asked for from those images. It refuses,
+#                      before any download, on a missing manifest, a missing image, a changed image,
+#                      or a program the manifest does not list. The driver, --set and --define
+#                      options of the build that wrote the manifest apply; do not give them again.
+#   --set NAME=VALUE   replace the default value of CON constant NAME in a copy of the driver
+#                      written to build/set/ (repeatable; e.g. --set MAX_FILES_OPEN=1)
 #   --define SYMBOL    define preprocessor SYMBOL for every program compiled (pnut-ts -D;
 #                      repeatable; e.g. --define FULL_FLASH_GUARD_ONLY)
 #   --timeout SECONDS  per-program run timeout passed to pnut-term-ts (default 600)
-#   --driver FILE      driver to copy instead of the repository's flash_fs.spin2
+#   --driver FILE      driver to compile against instead of the repository's flash_fs.spin2; a copy
+#                      (with any --set overrides) is written to build/driver/. A driver without the
+#                      FLASH_FS_INCLUDE_TEST region but with a REMOVE BEFORE FLIGHT line gets
+#                      that line's leading `{` changed to `'{` in the copy.
 #   --judge LOGFILE    judge an existing log with the run-mode rules; generates and
 #                      compiles nothing
 #   -h, --help         show this text
@@ -37,10 +47,26 @@
 # Log verdict: BAD TEST COUNTS anywhere is FAIL; else the last RESULT: PASS|FAIL line; else
 # the last `Tests - Pass: P, Fail: F` line (Sub-Test lines excluded); else UNKNOWN.
 #
-# Include path: each program is compiled in RegresssionTests/ with -I build -I . -I .., in
-# that order. build/ comes first, so flash_fs resolves to the hook-enabled copy and never to
-# the shipped driver. "." finds RT_utilities from a program below build/, and ".." finds the
-# objects at the repository root that have no copy in build/, such as flash_fs_folders.spin2.
+# Include path: each program is compiled in RegresssionTests/ with -I . -I .., or, when the build
+# generated a driver copy, with that copy's folder first (-I build/set or -I build/driver; only
+# for that build). "." finds RT_utilities from a program below build/, and ".." finds the shipped
+# flash_fs.spin2 and the objects at the repository root, such as flash_fs_folders.spin2. The
+# compiler takes the first match, and a program's own folder before every -I folder.
+# Stale copies: before every build the runner deletes build/flash_fs.spin2 and the copies in
+# build/set/, build/driver/ and build/v14/, and writes only the one it needs. It refuses a build
+# (exit 4) when a copy cannot be deleted or when a flash_fs.spin2 it did not place sits in the
+# program's folder, in RegresssionTests/ or in a generated folder ahead of the shipped driver.
+#
+# The v1.4 fixture: RT_read_circular_compat_tests reads files that the v1.4.0 driver wrote. Before
+# it the runner writes build/v14/flash_fs.spin2 from `git show v1.4.0:flash_fs.spin2`, compiles
+# fixtures/populate_v14.spin2 with -I build/v14 first, and, in run mode, runs it (its log is
+# build/v14/populate_v14.log). The populator formats the flash, so nothing runs between it and the
+# compat program. fixtures/ is outside the RT_*.spin2 glob. The manifest carries the populator's
+# md5 and size on the compat program's line (fixture=<md5>:<size>).
+#
+# Manifest: build/bin/MANIFEST.md5 holds one tab-separated line per image: md5, size in bytes,
+# program, options (drivertag=, settag=, defines=, and fixture= where it applies). --compile-only
+# and --run delete it first; a compile-only run with no failure writes it.
 #
 # Files: compiled images go to RegresssionTests/build/bin/ (nothing is written beside the
 # sources). Run mode writes the log to RegresssionTests/<prog>.log, overwriting it; a build/
@@ -52,7 +78,10 @@
 # output is used when it wrote none (the run says which).
 #
 # Exit: 0 every program passed or compiled, 1 any FAIL or UNKNOWN,
-#       2 usage error or tool missing, 3 driver marker or --set match count is not 1.
+#       2 usage error, tool missing, or a --prebuilt refusal,
+#       3 driver marker or --set match count is not 1,
+#       4 a stale driver copy could not be deleted, or a flash_fs.spin2 the runner did not place
+#         is ahead of the shipped driver.
 
 set -uo pipefail
 
@@ -62,7 +91,18 @@ TESTDIR="$ROOT/RegresssionTests"
 BUILDDIR="$TESTDIR/build"
 BINDIR="$BUILDDIR/bin"
 DRIVER="$ROOT/flash_fs.spin2"
+# the line of a driver older than the FLASH_FS_INCLUDE_TEST region, whose leading `{` the
+# generated copy changes to `'{` to compile the test methods in; the shipped driver has none
 MARKER="REMOVE BEFORE FLIGHT"
+# the generated driver copies: each build deletes all of them and writes at most one
+GENPATHS=("$BUILDDIR/flash_fs.spin2" "$BUILDDIR/set/flash_fs.spin2" "$BUILDDIR/driver/flash_fs.spin2" "$BUILDDIR/v14/flash_fs.spin2")
+V14DIR="$BUILDDIR/v14"
+V14TAG="v1.4.0"
+FIXTURE_SRC="fixtures/populate_v14.spin2"
+FIXTURE_BIN="$BINDIR/fixtures/populate_v14.bin"
+FIXTURE_LOG="$V14DIR/populate_v14.log"
+COMPAT="RT_read_circular_compat_tests.spin2"
+MANIFEST="$BINDIR/MANIFEST.md5"
 
 MODE=""
 TIMEOUT=600
@@ -71,8 +111,27 @@ DRIVERTAG=""
 SETS=()
 DEFINES=()
 PROGS=()
+TMPGEN=""
+TMPOUT=""
+trap 'rm -f "$TMPGEN" "$TMPOUT"' EXIT
 
 die() { echo "run_tests: $2" >&2; exit "$1"; }
+
+# md5_of FILE - the md5 of a file, on Linux or macOS.
+md5_of() {
+    if command -v md5sum >/dev/null 2>&1; then
+        md5sum "$1" | cut -d' ' -f1
+    else
+        md5 -q "$1"
+    fi
+}
+
+# size_of FILE - the size of a file in bytes.
+size_of() {
+    local n
+    n=$(wc -c < "$1")
+    echo $((n))
+}
 
 # judge_log FILE - sets VERDICT (PASS|FAIL|UNKNOWN) and DETAIL from a run log.
 judge_log() {
@@ -106,6 +165,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --compile-only) MODE=compile; shift ;;
         --run)          MODE=run; shift ;;
+        --prebuilt)     MODE=prebuilt; shift ;;
         --set)
             [[ $# -ge 2 ]] || die 2 "--set needs NAME=VALUE"
             SETS+=("$2"); shift 2 ;;
@@ -144,20 +204,70 @@ if [[ -n "$JUDGE" ]]; then
     exit $?
 fi
 
-[[ -f "$DRIVER" ]] || die 2 "driver not found: $DRIVER"
-command -v pnut-ts >/dev/null 2>&1 || die 2 "pnut-ts not found on PATH"
+if [[ "$MODE" == prebuilt ]]; then
+    [[ ${#SETS[@]} -eq 0 && ${#DEFINES[@]} -eq 0 && -z "$DRIVERTAG" ]] \
+        || die 2 "--prebuilt compiles nothing: --set, --define and --driver belong to the build that wrote the manifest"
+else
+    [[ -f "$DRIVER" ]] || die 2 "driver not found: $DRIVER"
+    command -v pnut-ts >/dev/null 2>&1 || die 2 "pnut-ts not found on PATH"
+fi
 
 if [[ -z "$MODE" ]]; then
     if [[ "$(uname -s)" == "Darwin" ]]; then MODE=run; else MODE=compile; fi
 fi
-if [[ "$MODE" == run ]]; then
-    command -v pnut-term-ts >/dev/null 2>&1 || die 2 "run mode needs pnut-term-ts on PATH (use --compile-only)"
-else
+if [[ "$MODE" == compile ]]; then
     echo "compile-only mode: nothing is downloaded or run"
+else
+    command -v pnut-term-ts >/dev/null 2>&1 || die 2 "$MODE mode needs pnut-term-ts on PATH (use --compile-only)"
+    [[ "$MODE" == prebuilt ]] && echo "prebuilt mode: nothing is compiled"
+fi
+
+# ---- prebuilt: read the manifest and check every image before anything else ---------
+MP_MD5=(); MP_SIZE=(); MP_PROG=(); MP_OPT=()
+SETTAG=""
+if [[ "$MODE" == prebuilt ]]; then
+    [[ -f "$MANIFEST" ]] || die 2 "no manifest: $MANIFEST (a --compile-only run writes it)"
+    while IFS=$'\t' read -r a b c d || [[ -n "$a" ]]; do
+        [[ "$a" =~ ^[0-9a-f]{32}$ && "$b" =~ ^[0-9]+$ && -n "$c" && -n "$d" ]] \
+            || die 2 "malformed manifest line: $a $b $c $d"
+        MP_MD5+=("$a"); MP_SIZE+=("$b"); MP_PROG+=("$c"); MP_OPT+=("$d")
+    done < "$MANIFEST"
+    [[ ${#MP_PROG[@]} -gt 0 ]] || die 2 "manifest lists no image: $MANIFEST"
+
+    # check_image FILE MD5 SIZE LABEL - refuse unless the file is there and is the one listed.
+    check_image() {
+        local got
+        [[ -f "$1" ]] || die 2 "image missing: $1 ($4)"
+        got="$(md5_of "$1")"
+        [[ "$got" == "$2" ]] || die 2 "md5 mismatch for $4: manifest $2, image $got"
+        [[ "$(size_of "$1")" == "$3" ]] || die 2 "size mismatch for $4: manifest $3, image $(size_of "$1")"
+    }
+    tags_seen=""
+    for i in "${!MP_PROG[@]}"; do
+        pr="${MP_PROG[$i]}"
+        check_image "$BINDIR/${pr%.spin2}.bin" "${MP_MD5[$i]}" "${MP_SIZE[$i]}" "$pr"
+        dt="-"; st="-"
+        for tok in ${MP_OPT[$i]}; do
+            case "$tok" in
+                drivertag=*) dt="${tok#drivertag=}" ;;
+                settag=*)    st="${tok#settag=}" ;;
+                fixture=*)
+                    fx="${tok#fixture=}"
+                    check_image "$FIXTURE_BIN" "${fx%%:*}" "${fx##*:}" "fixture populate_v14" ;;
+            esac
+        done
+        if [[ -z "$tags_seen" ]]; then
+            tags_seen="$dt $st"
+            [[ "$dt" == "-" ]] && DRIVERTAG="" || DRIVERTAG="$dt"
+            [[ "$st" == "-" ]] && SETTAG="" || SETTAG="$st"
+        elif [[ "$tags_seen" != "$dt $st" ]]; then
+            die 2 "manifest lines come from different builds (drivertag/settag differ at $pr)"
+        fi
+    done
 fi
 
 # ---- validate the --set overrides ---------------------------------------------------
-SETNAMES=(); SETVALS=(); SETTAG=""
+SETNAMES=(); SETVALS=()
 for s in ${SETS[@]+"${SETS[@]}"}; do
     if [[ ! "$s" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*([A-Za-z0-9_\$%.+-]+)[[:space:]]*$ ]]; then
         die 2 "--set needs NAME=VALUE with a single-token value: $s"
@@ -168,60 +278,120 @@ for s in ${SETS[@]+"${SETS[@]}"}; do
 done
 # Each --define becomes a pnut-ts -D option, and joins the log tag so such a run never
 # replaces a tracked log.
-DEFARGS=()
+DEFARGS=(); DEFLIST=""
 for d in ${DEFINES[@]+"${DEFINES[@]}"}; do
     DEFARGS+=(-D "$d")
     SETTAG="${SETTAG:+$SETTAG.}$d"
+    DEFLIST="${DEFLIST:+$DEFLIST,}$d"
 done
 # The regression controls and raw block methods compile only with FLASH_FS_INCLUDE_TEST;
 # every program here needs them, so every compile defines it (not part of the log tag).
 DEFARGS+=(-D FLASH_FS_INCLUDE_TEST)
+DEFLIST="${DEFLIST:+$DEFLIST,}FLASH_FS_INCLUDE_TEST"
 
-# ---- generate the hook-enabled copy -------------------------------------------------
-n=$(grep -c "$MARKER" "$DRIVER")
-if [[ "$n" -ne 1 ]]; then
-    echo "run_tests: expected exactly 1 line containing '$MARKER' in $DRIVER, found $n" >&2
-    exit 3
+# ---- delete every generated driver copy, then place the one this build needs ----------
+GENDIR=""; GENREL=""; PLACED=""
+if [[ "$MODE" != prebuilt ]]; then
+    mkdir -p "$BUILDDIR" "$BINDIR"
+    for g in "${GENPATHS[@]}"; do
+        [[ "$DRIVER" -ef "$g" ]] && die 2 "--driver names a copy the runner generates and deletes: $g"
+    done
+    for g in "${GENPATHS[@]}"; do
+        rm -f "$g" 2>/dev/null
+        if [[ -e "$g" || -L "$g" ]]; then
+            echo "run_tests: cannot delete the stale driver copy $g; refusing to build" >&2
+            exit 4
+        fi
+    done
+    # a stale manifest would describe images this run replaces
+    rm -f "$MANIFEST"
+
+    # A driver with the FLASH_FS_INCLUDE_TEST region is built with -D; an older one with the
+    # marker line gets the toggle in its copy.
+    TOGGLE=0
+    if ! grep -q -E '^[[:space:]]*#ifdef[[:space:]]+FLASH_FS_INCLUDE_TEST([[:space:]]|$)' "$DRIVER"; then
+        TOGGLE=1
+        n=$(grep -c "$MARKER" "$DRIVER")
+        if [[ "$n" -ne 1 ]]; then
+            echo "run_tests: $DRIVER has no FLASH_FS_INCLUDE_TEST region and has $n lines containing '$MARKER' (expected exactly 1)" >&2
+            exit 3
+        fi
+        grep "$MARKER" "$DRIVER" | grep -q '^{' \
+            || { echo "run_tests: the '$MARKER' line does not start with '{'" >&2; exit 3; }
+    fi
+
+    # Each override must match exactly one single-token CON default line.
+    for i in ${SETNAMES[@]+"${!SETNAMES[@]}"}; do
+        name="${SETNAMES[$i]}"
+        n=$(grep -c -E "^[[:space:]]*$name[[:space:]]*=([^=]|\$)" "$DRIVER")
+        if [[ "$n" -ne 1 ]]; then
+            echo "run_tests: expected exactly 1 CON line declaring '$name' in $DRIVER, found $n" >&2
+            exit 3
+        fi
+        n=$(grep -c -E "^[[:space:]]*$name[[:space:]]*=[[:space:]]*[^[:space:]']+[[:space:]]*('.*)?\$" "$DRIVER")
+        if [[ "$n" -ne 1 ]]; then
+            echo "run_tests: the '$name' default is not a single token, found $n single-token lines" >&2
+            exit 3
+        fi
+    done
+
+    if [[ ${#SETNAMES[@]} -gt 0 || -n "$DRIVERTAG" || $TOGGLE -eq 1 ]]; then
+        if [[ -n "$DRIVERTAG" ]]; then GENREL="build/driver"; else GENREL="build/set"; fi
+        GENDIR="$TESTDIR/$GENREL"
+        mkdir -p "$GENDIR" || die 2 "cannot create $GENDIR"
+        TMPGEN="$(mktemp "$GENDIR/.flash_fs.XXXXXX")" || die 2 "cannot create a temp file in $GENDIR"
+        # One sed pass: the marker toggle (older drivers only), then one expression per --set override.
+        SEDARGS=()
+        [[ $TOGGLE -eq 1 ]] && SEDARGS+=(-e "/$MARKER/s/^\\{/'{/")
+        for i in ${SETNAMES[@]+"${!SETNAMES[@]}"}; do
+            SEDARGS+=(-e "s/^([[:space:]]*${SETNAMES[$i]}[[:space:]]*=[[:space:]]*)[^[:space:]']+/\\1${SETVALS[$i]}/")
+        done
+        if [[ ${#SEDARGS[@]} -gt 0 ]]; then
+            sed -E "${SEDARGS[@]}" "$DRIVER" > "$TMPGEN" || die 2 "generation failed"
+        else
+            cp "$DRIVER" "$TMPGEN" || die 2 "generation failed"
+        fi
+        mv "$TMPGEN" "$GENDIR/flash_fs.spin2" || die 2 "cannot place $GENDIR/flash_fs.spin2"
+        TMPGEN=""
+        PLACED="$GENDIR/flash_fs.spin2"
+        echo "generated $PLACED from $DRIVER${SETTAG:+ with $SETTAG}"
+    else
+        echo "no generated driver: compiling against $DRIVER with -D FLASH_FS_INCLUDE_TEST"
+    fi
 fi
-grep "$MARKER" "$DRIVER" | grep -q '^{' \
-    || { echo "run_tests: the '$MARKER' line does not start with '{'" >&2; exit 3; }
 
-# Each override must match exactly one single-token CON default line.
-for i in ${SETNAMES[@]+"${!SETNAMES[@]}"}; do
-    name="${SETNAMES[$i]}"
-    n=$(grep -c -E "^[[:space:]]*$name[[:space:]]*=([^=]|\$)" "$DRIVER")
-    if [[ "$n" -ne 1 ]]; then
-        echo "run_tests: expected exactly 1 CON line declaring '$name' in $DRIVER, found $n" >&2
-        exit 3
-    fi
-    n=$(grep -c -E "^[[:space:]]*$name[[:space:]]*=[[:space:]]*[^[:space:]']+[[:space:]]*('.*)?\$" "$DRIVER")
-    if [[ "$n" -ne 1 ]]; then
-        echo "run_tests: the '$name' default is not a single token, found $n single-token lines" >&2
-        exit 3
-    fi
-done
-
-mkdir -p "$BUILDDIR" "$BINDIR"
-TMPGEN="$(mktemp "$BUILDDIR/.flash_fs.XXXXXX")" || die 2 "cannot create a temp file in $BUILDDIR"
-TMPOUT=""
-trap 'rm -f "$TMPGEN" "$TMPOUT"' EXIT
-# One sed pass: the marker toggle, then one expression per --set override.
-SEDARGS=(-e "/$MARKER/s/^\\{/'{/")
-for i in ${SETNAMES[@]+"${!SETNAMES[@]}"}; do
-    SEDARGS+=(-e "s/^([[:space:]]*${SETNAMES[$i]}[[:space:]]*=[[:space:]]*)[^[:space:]']+/\\1${SETVALS[$i]}/")
-done
-sed -E "${SEDARGS[@]}" "$DRIVER" > "$TMPGEN" || die 2 "generation failed"
-mv "$TMPGEN" "$BUILDDIR/flash_fs.spin2"
-echo "generated $BUILDDIR/flash_fs.spin2 from $DRIVER${SETTAG:+ with $SETTAG}"
+# check_shadow SOURCEDIR PLACEDFILE INCLUDEDIR... - refuse (exit 4) when a flash_fs.spin2 other than
+# the one this run placed sits ahead of the root on the compiler's search path: the source folder
+# comes first, then each -I folder before "..".
+check_shadow() {
+    local srcdir="$1" placed="$2" d f
+    shift 2
+    for d in "$srcdir" "$@" "$TESTDIR"; do
+        f="$d/flash_fs.spin2"
+        [[ -e "$f" || -L "$f" ]] || continue
+        [[ -n "$placed" && "$f" == "$placed" ]] && continue
+        echo "run_tests: $f is ahead of the shipped driver on the include path and this run did not place it; refusing to build" >&2
+        exit 4
+    done
+}
 
 # ---- resolve the program list -------------------------------------------------------
+is_harness() { [[ "$1" == RT_utilities.spin2 || "$1" == RT_*_utilities.spin2 ]]; }
+
 if [[ ${#PROGS[@]} -eq 0 ]]; then
-    for f in "$TESTDIR"/RT_*.spin2; do
-        b="$(basename "$f")"
-        # the harnesses have no tests to run: RT_utilities.spin2, and every RT_*_utilities.spin2
-        [[ "$MODE" == run && ( "$b" == RT_utilities.spin2 || "$b" == RT_*_utilities.spin2 ) ]] && continue
-        PROGS+=("$(basename "$f")")
-    done
+    if [[ "$MODE" == prebuilt ]]; then
+        for pr in "${MP_PROG[@]}"; do
+            is_harness "$(basename "$pr")" && continue
+            PROGS+=("$pr")
+        done
+    else
+        for f in "$TESTDIR"/RT_*.spin2; do
+            b="$(basename "$f")"
+            # the harnesses have no tests to run
+            [[ "$MODE" == run ]] && is_harness "$b" && continue
+            PROGS+=("$b")
+        done
+    fi
 fi
 
 RESOLVED=()
@@ -233,55 +403,54 @@ for p in "${PROGS[@]}"; do
         *) die 2 "program must be RT_*.spin2 or a path below build/: $p" ;;
     esac
     [[ "$p" != *..* ]] || die 2 "program path may not contain '..': $p"
-    [[ -f "$TESTDIR/$p" ]] || die 2 "program not found: RegresssionTests/$p"
+    if [[ "$MODE" == prebuilt ]]; then
+        found=0
+        for pr in "${MP_PROG[@]}"; do [[ "$pr" == "$p" ]] && found=1; done
+        [[ $found -eq 1 ]] || die 2 "program not in the manifest: $p"
+    else
+        [[ -f "$TESTDIR/$p" ]] || die 2 "program not found: RegresssionTests/$p"
+    fi
     RESOLVED+=("$p")
 done
 
-# ---- compile, then run ----------------------------------------------------------------
+# ---- compile and run helpers ------------------------------------------------------------
 NPASS=0; NFAIL=0; NUNK=0; NCOMP=0
 TMPOUT="$(mktemp)" || die 2 "cannot create a temp file"
 # Output lines a clean compile prints; anything else (errors, warnings) fails the program.
 CLEAN_RE='^pnut-ts: (\* .*|Compiling with DEBUG|Wrote .* \([0-9,]+ bytes\)|Done)[[:space:]]*$'
+CARGS=()
+BYTES=""
 
-for p in "${RESOLVED[@]}"; do
-    base="${p%.spin2}"
-    bin="$BINDIR/$base.bin"
-    mkdir -p "$(dirname "$bin")"
-    rm -f "$bin"
-    # build/ holds the generated driver and comes first; "." lets a program below build/ find
-    # RT_utilities; ".." finds the repository-root objects, such as flash_fs_folders.spin2.
-    echo "+ (in RegresssionTests/) pnut-ts -d${DEFARGS[*]:+ ${DEFARGS[*]}} -I build -I . -I .. -o $bin $p"
-    (cd "$TESTDIR" && pnut-ts -d ${DEFARGS[@]+"${DEFARGS[@]}"} -I build -I . -I .. -o "$bin" "$p") > "$TMPOUT" 2>&1
+# compile_one LABEL BIN SRC - compile SRC in RegresssionTests/ with the pnut-ts arguments in CARGS.
+# Sets BYTES; on any failure prints the FAIL line and returns 1.
+compile_one() {
+    local label="$1" out="$2" src="$3" rc odd
+    mkdir -p "$(dirname "$out")"
+    rm -f "$out"
+    echo "+ (in RegresssionTests/) pnut-ts ${CARGS[*]} -o $out $src"
+    (cd "$TESTDIR" && pnut-ts "${CARGS[@]}" -o "$out" "$src") > "$TMPOUT" 2>&1
     rc=$?
     cat "$TMPOUT"
     odd=$(grep -v -E "$CLEAN_RE" "$TMPOUT" | grep -v '^$' | head -n 1)
     if [[ $rc -ne 0 ]]; then
-        echo "FAIL $p compile failed (pnut-ts exit $rc)${odd:+: $odd}"
-        NFAIL=$((NFAIL + 1)); continue
+        echo "FAIL $label compile failed (pnut-ts exit $rc)${odd:+: $odd}"
+        return 1
     fi
     if [[ -n "$odd" ]]; then
-        echo "FAIL $p unexpected compiler output (warning?): $odd"
-        NFAIL=$((NFAIL + 1)); continue
+        echo "FAIL $label unexpected compiler output (warning?): $odd"
+        return 1
     fi
-    bytes=$(sed -n 's/.*Wrote .*(\([0-9][0-9,]*\) bytes).*/\1/p' "$TMPOUT" | tail -n 1)
-    if [[ -z "$bytes" || ! -f "$bin" ]]; then
-        echo "FAIL $p compile reported no output image"
-        NFAIL=$((NFAIL + 1)); continue
+    BYTES=$(sed -n 's/.*Wrote .*(\([0-9][0-9,]*\) bytes).*/\1/p' "$TMPOUT" | tail -n 1)
+    if [[ -z "$BYTES" || ! -f "$out" ]]; then
+        echo "FAIL $label compile reported no output image"
+        return 1
     fi
+    return 0
+}
 
-    if [[ "$p" == build/* ]]; then
-        log="$TESTDIR/$base${SETTAG:+.$SETTAG}.log"
-    elif [[ -n "$DRIVERTAG$SETTAG" ]]; then
-        log="$BUILDDIR/$base.${DRIVERTAG}${DRIVERTAG:+${SETTAG:+.}}${SETTAG}.log"
-    else
-        log="$TESTDIR/$base.log"
-    fi
-
-    if [[ "$MODE" == compile ]]; then
-        echo "COMPILED $p $bytes bytes (compile-only, nothing run; a run would log to $log)"
-        NCOMP=$((NCOMP + 1)); continue
-    fi
-
+# run_image BIN LOG - download and run an image; sets VERDICT and DETAIL from the captured log.
+run_image() {
+    local bin="$1" log="$2" rc newest stamp
     # pnut-term-ts writes its session log to logs/ under its working directory, so it runs
     # inside the gitignored build tree; the newest log written during this run becomes the
     # program's log, and its standard output is the fallback when it wrote none.
@@ -307,6 +476,83 @@ for p in "${RESOLVED[@]}"; do
         125) VERDICT=UNKNOWN; DETAIL="shutdown drain timed out, log may be truncated (exit 125)" ;;
         *)   VERDICT=FAIL; DETAIL="pnut-term-ts exit $rc (1 port, 2 bad command line, 3 download failed)" ;;
     esac
+}
+
+# build_fixture - write the v1.4.0 driver to build/v14/ and compile the populator against it.
+# Sets FX_MD5 and FX_SIZE; returns 1 (after the FAIL line) on any failure.
+build_fixture() {
+    local lbl="fixture populate_v14"
+    mkdir -p "$V14DIR"
+    if ! git -C "$ROOT" show "$V14TAG:flash_fs.spin2" > "$V14DIR/flash_fs.spin2" 2> "$TMPOUT"; then
+        rm -f "$V14DIR/flash_fs.spin2"
+        echo "FAIL $lbl cannot read $V14TAG:flash_fs.spin2: $(head -n 1 "$TMPOUT")"
+        return 1
+    fi
+    echo "generated $V14DIR/flash_fs.spin2 from git $V14TAG:flash_fs.spin2"
+    check_shadow "$TESTDIR/$(dirname "$FIXTURE_SRC")" "$V14DIR/flash_fs.spin2" "$V14DIR"
+    CARGS=(-d -I build/v14 -I . -I ..)
+    compile_one "$lbl" "$FIXTURE_BIN" "$FIXTURE_SRC" || return 1
+    FX_MD5="$(md5_of "$FIXTURE_BIN")"; FX_SIZE="$(size_of "$FIXTURE_BIN")"
+    return 0
+}
+
+# ---- compile, then run ----------------------------------------------------------------
+MLINES=()
+FX_MD5=""; FX_SIZE=""
+
+for p in "${RESOLVED[@]}"; do
+    base="${p%.spin2}"
+    bin="$BINDIR/$base.bin"
+    fxopt=""
+
+    if [[ "$p" == "$COMPAT" ]]; then
+        if [[ "$MODE" != prebuilt ]]; then
+            if ! build_fixture; then NFAIL=$((NFAIL + 1)); continue; fi
+            fxopt=" fixture=$FX_MD5:$FX_SIZE"
+            if [[ "$MODE" == compile ]]; then
+                echo "COMPILED fixture populate_v14 $FX_SIZE bytes (compile-only, nothing run; a run would log to $FIXTURE_LOG)"
+            fi
+        fi
+        if [[ "$MODE" != compile ]]; then
+            run_image "$FIXTURE_BIN" "$FIXTURE_LOG"
+            echo "$VERDICT fixture populate_v14 $DETAIL"
+            if [[ "$VERDICT" != PASS ]]; then
+                echo "FAIL $p the v1.4 populator did not pass, so the flash holds no v1.4 files"
+                NFAIL=$((NFAIL + 1)); continue
+            fi
+        fi
+    fi
+
+    if [[ "$MODE" == prebuilt ]]; then
+        for i in "${!MP_PROG[@]}"; do
+            [[ "${MP_PROG[$i]}" == "$p" ]] && BYTES="${MP_SIZE[$i]}"
+        done
+    else
+        # the generated copy, when this build has one, comes first; "." lets a program below
+        # build/ find RT_utilities; ".." finds the shipped driver and the other repository-root
+        # objects, such as flash_fs_folders.spin2.
+        check_shadow "$(dirname "$TESTDIR/$p")" "$PLACED" ${GENDIR:+"$GENDIR"}
+        CARGS=(-d ${DEFARGS[@]+"${DEFARGS[@]}"} ${GENREL:+-I "$GENREL"} -I . -I ..)
+        if ! compile_one "$p" "$bin" "$p"; then
+            NFAIL=$((NFAIL + 1)); continue
+        fi
+    fi
+
+    if [[ "$p" == build/* ]]; then
+        log="$TESTDIR/$base${SETTAG:+.$SETTAG}.log"
+    elif [[ -n "$DRIVERTAG$SETTAG" ]]; then
+        log="$BUILDDIR/$base.${DRIVERTAG}${DRIVERTAG:+${SETTAG:+.}}${SETTAG}.log"
+    else
+        log="$TESTDIR/$base.log"
+    fi
+
+    if [[ "$MODE" == compile ]]; then
+        MLINES+=("$(printf '%s\t%s\t%s\t%s' "$(md5_of "$bin")" "$(size_of "$bin")" "$p" "drivertag=${DRIVERTAG:--} settag=${SETTAG:--} defines=$DEFLIST$fxopt")")
+        echo "COMPILED $p $BYTES bytes (compile-only, nothing run; a run would log to $log)"
+        NCOMP=$((NCOMP + 1)); continue
+    fi
+
+    run_image "$bin" "$log"
     echo "$VERDICT $p $DETAIL"
     case $VERDICT in
         PASS) NPASS=$((NPASS + 1)) ;;
@@ -314,6 +560,15 @@ for p in "${RESOLVED[@]}"; do
         *)    NUNK=$((NUNK + 1)) ;;
     esac
 done
+
+if [[ "$MODE" == compile ]]; then
+    if [[ $NFAIL -eq 0 && ${#MLINES[@]} -gt 0 ]]; then
+        printf '%s\n' "${MLINES[@]}" > "$MANIFEST"
+        echo "manifest: $MANIFEST (${#MLINES[@]} images)"
+    else
+        echo "no manifest written: a program failed to compile"
+    fi
+fi
 
 echo "TOTAL ${#RESOLVED[@]} programs: $NPASS pass, $NFAIL fail, $NUNK unknown, $NCOMP compiled"
 [[ $NFAIL -eq 0 && $NUNK -eq 0 ]]
