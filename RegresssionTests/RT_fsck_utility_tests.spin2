@@ -81,6 +81,14 @@
     check_full() part written; snapshot(), diff() and block_differs() around a planted block, the
     snapshot kept in the audit harness's buffer, so the program holds one; and
     can_mount() and mount() on two heads that share a body block, whose result is recorded;
+  - read-only audit: what the audit utility flash_fs_audit does, check_full() with the filesystem
+    unmounted and then the reads of its report (the file table, each head's name read raw, each chain's
+    blocks, the violation list, the inactive list, the class of every block), on a just-formatted flash
+    (no file, no violation), on a flash with three files of one, two and three blocks (each name read
+    raw is found again by find_file(), each chain counted the way the utility counts it, no violation)
+    and on that flash with an active body block no chain reaches (V7, the one violation the report
+    counts): check_full() before, after the first and after the reads gives one flash_digest(), so the
+    sequence changed no block, and the counts the report prints are the ones expected;
   - full: create_file() of one file that takes every block, checked with check_full(); then, each
     inside an audit, a create_file() the full flash refuses, which changes nothing, and the remove
     of the file, whose every block is cancelled; then auditGroupEnd();
@@ -267,6 +275,14 @@ CON ' ---- Audited Writers ----
 
     WPLUS_MOVES          = 2                                        ' a "w+" writer's moves while it writes NEW_BYTES: one for each block it grows into
 
+CON ' ---- Read-Only Audit ----
+
+    READ_ONLY_SEED       = $80                                      ' the seed of every file of the read-only audit group
+    READ_ONLY_FILES      = 3                                        ' files of three, two and one blocks
+    READ_ONLY_BLOCKS     = BG_BLOCKS + 2 + ONE_BLOCK                ' the blocks of the three files
+    READ_ONLY_BYTES      = BG_BYTES + HARNESS_FILE_BYTES + PLANT_FILE_BYTES     ' the bytes of the three files
+    NO_FILES             = 0
+
 CON ' ---- Full Flash ----
 
     FULL_FILL            = $5A                                      ' the byte create_file() fills the full file with
@@ -326,10 +342,23 @@ DAT ' ---- Counts and State ----
     freeAddr        LONG    0[PLANT_SLOTS]                          ' the plant slots' addresses
     ringLife        LONG    0[RING_FILES]                           ' each ring file's head lifecycle before its rewrites
 
+DAT ' ---- Read-Only Audit State ----
+
+    readFiles       LONG    0                                       ' what the reads of the audit report found: files in the file table
+    readBlocks      LONG    0                                       ' blocks on the files' chains, counted one by one
+    readBytes       LONG    0                                       ' the files' lengths added
+    readNamesFound  LONG    0                                       ' files whose head name, read raw, find_file() finds as that file
+    readViolations  LONG    0                                       ' violations the check counted
+    readTexts       LONG    0                                       ' violations of those listed whose rule has a text
+    readLeftovers   LONG    0                                       ' inactive whole blocks the check counted
+    readActive      LONG    0                                       ' blocks of CLASS_ACTIVE
+    readClassSum    LONG    0                                       ' blocks of every class added
+
 DAT ' ---- Buffers ----
 
     plantImage      LONG    0[audit.FORMAT_BLOCK_LONGS]                     ' the block a plant is built in; also the copy a CRC is checked on
     chunkBuf        BYTE    0[CHUNK_BYTES]                          ' pattern bytes, as written and as generated again
+    nameCopy        BYTE    0[audit.FORMAT_NAME_AREA]               ' a head's name, read raw, kept to be looked up
 
 PUB go() | status, pFailedCall
 '' Run every checker test, then show the result.
@@ -365,6 +394,7 @@ PUB go() | status, pFailedCall
         testInactiveLeftover()
         testTrimsAndLargeFile()
         testPlantedViolations()
+        testReadOnlyAudit()
         testFullFlash()
         testFileTableBound()
     else
@@ -1631,6 +1661,172 @@ PRI v6MountStep() | digestBefore, bCanMount, canError, mountStatus, firstClass, 
                 DEBUG("  after mount(), classes: first head ", udec_(firstClass), ", shared body ", udec_(bodyClass), ", second head ", udec_(secondClass))
                 DEBUG("  after mount(): violations ", udec_(violationCnt), ", files ", udec_(fileCnt), ", find_file() first ", sdec_(firstIdx), ", second ", sdec_(secondIdx))
         plantedCnt := 0                                 ' the filesystem may now be mounted: the next format() cancels these blocks
+
+PRI testReadOnlyAudit()
+' The sequence flash_fs_audit performs, on a just-formatted flash, a flash with three files and the same flash with a planted fault: no block changes and the report's counts are the ones expected.
+
+    utils.startTestGroup(@"read-only audit: check_full() with the filesystem unmounted, then the reads of the audit's report, change no block and give the expected counts")
+    if freshFlash()
+        readOnlyFormattedStep()
+        readOnlyFilesStep()
+        readOnlyFaultStep()
+        readOnlyMountStep()
+
+PRI readOnlyFormattedStep() | status
+' Unmount the formatted flash and audit it, as one test: no file, no violation, no leftover and no active block.
+
+' Local Variables:
+' @local status - what unmount() returned
+
+    utils.startTest(@"audit of a just-formatted flash: no file, no violation, no leftover, no active block, and flash_digest() unchanged")
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    if auditSequence()
+        utils.evaluateSubValue(readFiles, @"files reported", NO_FILES)
+        utils.evaluateSubValue(readViolations, @"violations counted: the audit prints CLEAN", NO_VIOLATIONS)
+        utils.evaluateSubValue(readLeftovers, @"leftovers", NO_BLOCKS)
+        utils.evaluateSubValue(readActive, @"active blocks", NO_BLOCKS)
+
+PRI readOnlyFilesStep() | status, bWritten
+' Write three files of three, two and one blocks, unmount and audit, as one test: each name, length and chain as written, and no violation.
+
+' Local Variables:
+' @local status - what mount() and unmount() returned
+' @local bWritten - TRUE when a file was written whole
+
+    utils.startTest(@"audit of a flash with files of three, two and one blocks: each name, length and chain as written, no violation, and flash_digest() unchanged")
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount() to write the files", flash.SUCCESS)
+    bWritten := audit.writeFile(@bgName, BG_BYTES, READ_ONLY_SEED, FALSE)
+    utils.evaluateSubValue(bWritten, @"the three-block file is written", TRUE)
+    bWritten := audit.writeFile(@harnessNewName, HARNESS_FILE_BYTES, READ_ONLY_SEED, FALSE)
+    utils.evaluateSubValue(bWritten, @"the two-block file is written", TRUE)
+    bWritten := audit.writeFile(@repairBgName, PLANT_FILE_BYTES, READ_ONLY_SEED, FALSE)
+    utils.evaluateSubValue(bWritten, @"the one-block file is written", TRUE)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    if auditSequence()
+        utils.evaluateSubValue(readFiles, @"files reported", READ_ONLY_FILES)
+        utils.evaluateSubValue(readBytes, @"the files' lengths added", READ_ONLY_BYTES)
+        utils.evaluateSubValue(readBlocks, @"the blocks of the files' chains", READ_ONLY_BLOCKS)
+        utils.evaluateSubValue(readNamesFound, @"files whose name, read raw from the head, find_file() finds again", READ_ONLY_FILES)
+        utils.evaluateSubValue(readViolations, @"violations counted: the audit prints CLEAN", NO_VIOLATIONS)
+        utils.evaluateSubValue(readLeftovers, @"leftovers", NO_BLOCKS)
+        utils.evaluateSubValue(readActive, @"active blocks are the files' blocks", READ_ONLY_BLOCKS)
+
+PRI readOnlyFaultStep() | blockAddr
+' Plant an active body block no chain reaches, beside the three files, and audit, as one test: the audit counts that one violation.
+
+' Local Variables:
+' @local blockAddr - the block planted
+
+    utils.startTest(@"audit of the same flash with a planted active body block no chain reaches: the one violation V7, and flash_digest() unchanged")
+    blockAddr := pickFreeAddr(TOP_ADDR)
+    freeAddr[SLOT_TOP] := blockAddr
+    beginPlants()
+    buildBody(PLANT_ID_FIRST, audit.FORMAT_BODY_DATA + PLANT_FILE_BYTES, audit.FORMAT_TYPE_BODY_LAST, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_TOP, audit.FORMAT_LIFE_FIRST)
+    if plantsWritten()
+        if auditSequence()
+            utils.evaluateSubValue(readFiles, @"files reported", READ_ONLY_FILES)
+            utils.evaluateSubValue(readViolations, @"violations counted: the audit prints one problem", ONE_VIOLATION)
+            utils.evaluateSubValue(readTexts, @"the violation listed has the text of its rule", ONE_VIOLATION)
+            utils.evaluateSubValue(readActive, @"active blocks: the files' and the planted one", READ_ONLY_BLOCKS + ONE_BLOCK)
+            expectViolation(fsck.V7_UNREACHED_BLOCK, blockAddr, PLANT_ID_FIRST, blockAddr)
+    erasePlants()
+
+PRI readOnlyMountStep() | status
+' Mount the flash the audits left, its planted block erased, and check it, as one test: the three files and no violation.
+
+' Local Variables:
+' @local status - what mount() returned
+
+    utils.startTest(@"after the audits: the flash mounts, and check_full() finds the three files and no violation")
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount()", flash.SUCCESS)
+    if runCheck(TRUE)
+        expectNoViolation()
+        utils.evaluateSubValue(fsck.file_count(), @"files", READ_ONLY_FILES)
+
+PRI auditSequence() : bDone | beforeDigest
+' Do what flash_fs_audit does with the filesystem unmounted: check_full(), then every read of its report. A check_full() before it, one as it runs it and one after its reads give one flash_digest(), so it changed no block.
+
+' @returns bDone - TRUE when the three checks read every block
+
+' Local Variables:
+' @local beforeDigest - flash_digest() of the check before the audit
+
+    bDone := FALSE
+    utils.evaluateSubValue(flash.mounted(), @"the filesystem is not mounted", FALSE)
+    if runCheck(TRUE)
+        beforeDigest := fsck.flash_digest()
+        if runCheck(TRUE)
+            utils.evaluateSubValue(fsck.flash_digest(), @"check_full() as the audit runs it leaves flash_digest() as it was", beforeDigest)
+            reportReads()
+            utils.evaluateSubValue(readClassSum, @"every block has a class", flash.BLOCKS)
+            if runCheck(TRUE)
+                utils.evaluateSubValue(fsck.flash_digest(), @"the reads of the report leave flash_digest() as it was", beforeDigest)
+                bDone := TRUE
+
+PRI reportReads() | fileIdx, entryIdx, rule, blockAddr, blockId, groupAddr, classIdx
+' Make the reads flash_fs_audit makes for its report from the last check, and keep what they found: the files with their lengths, chains and raw head names, the violations with their texts and the blocks they name, the inactive blocks, and the class of every block.
+
+' Local Variables:
+' @local fileIdx - the file read
+' @local entryIdx - the violation read
+' @local rule - the rule it breaks
+' @local blockAddr - the block it names
+' @local blockId - that block's ThisID
+' @local groupAddr - the head of the file it belongs to
+' @local classIdx - the block class counted
+
+    readFiles := fsck.file_count()
+    readBlocks := 0
+    readBytes := 0
+    readNamesFound := 0
+    repeat readFiles with fileIdx
+        readBytes += fsck.file_length(fileIdx)
+        readBlocks += chainBlocks(fileIdx)
+        if headNameIndex(fsck.file_block(fileIdx, HEAD_PLACE)) == fileIdx
+            readNamesFound++
+    readViolations := fsck.violation_count()
+    readTexts := 0
+    repeat (readViolations <# VIOLATIONS_SHOWN) with entryIdx
+        rule, blockAddr, blockId, groupAddr := fsck.violation(entryIdx)
+        if strsize(fsck.violation_text(rule)) > 0 and flash.raw_read_block(groupAddr) >= 0
+            readTexts++
+    readLeftovers := fsck.list_count(fsck.LIST_INACTIVE)
+    readActive := countClass(fsck.CLASS_ACTIVE)
+    readClassSum := 0
+    repeat fsck.CLASS_CANCELLED + 1 with classIdx
+        readClassSum += countClass(classIdx)
+
+PRI chainBlocks(fileIdx) : blockCnt
+' Count the blocks of a file's chain one place at a time.
+
+' @param fileIdx - the file's entry in the file table
+' @returns blockCnt - the blocks of its chain, its head included
+
+    blockCnt := 0
+    repeat while fsck.file_block(fileIdx, blockCnt) >= 0
+        blockCnt++
+
+PRI headNameIndex(headAddr) : fileIdx | pBlock
+' Read a head block raw, keep the name it holds and look the name up with find_file().
+
+' @param headAddr - the head's address, or a negative code
+' @returns fileIdx - find_file() of the name read, or the driver's E_FILE_NOT_FOUND when the block could not be read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or the code of the read that failed
+
+    fileIdx := flash.E_FILE_NOT_FOUND
+    if headAddr >= 0
+        pBlock := flash.raw_read_block(headAddr)
+        if pBlock >= 0
+            bytemove(@nameCopy, pBlock + audit.FORMAT_NAME_OFFSET, audit.FORMAT_NAME_AREA)
+            nameCopy[audit.FORMAT_NAME_AREA - 1] := audit.FORMAT_NAME_TERMINATOR
+            fileIdx := fsck.find_file(@nameCopy)
 
 PRI testFullFlash()
 ' One file that takes every block: no violation, every block active, and the file decoded whole with a chain of BLOCKS blocks.

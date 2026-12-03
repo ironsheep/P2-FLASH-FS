@@ -1,0 +1,280 @@
+{Spin2_v52}
+'' =================================================================================================
+''
+''   File....... flash_fs_audit.spin2
+''   Purpose.... Audit the flash file system without changing it: read every block raw, check it
+''               against the format rules, and report what the flash holds and what is wrong with it
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 03 DEC 2026
+''
+'' =================================================================================================
+''
+'' Using the program
+'' -----------------
+'' Put flash_fs_audit.spin2, flash_fs_fsck_utility.spin2 and flash_fs.spin2 in one folder, compile with
+'' debug (pnut-ts -d, or FlexSpin with debug), download and open the debug terminal. It checks the
+'' whole file system with the checker's check_full() and prints, by DEBUG:
+'' -- DRIVER: the driver's version
+'' -- FILES and BLOCKS: how many files, and how many blocks of each class
+'' -- FILE: each file with its length, its block count, its head block and its name
+'' -- PROBLEM: each violation with its rule number V1 to V12 and the rule's text, the block's address
+''    and ID, and the name of the file it belongs to
+'' -- LEFTOVER: each uncommitted write or cut rewrite, an inactive block that mount() removes; these
+''    are not problems, and they are not in the count below
+'' -- PARTIAL: each inactive block that holds a part-written image (not a problem either)
+'' -- AUDIT: CLEAN when the checker found no violation, or AUDIT: <n> PROBLEMS, then END_SESSION
+'' It does not check V11, a change to a block outside the file system: that needs a copy of the
+'' blocks taken before, which a program run once does not have.
+''
+'' It never writes the flash. The file system is not mounted: it calls no method that programs the flash
+'' (no mount(), format(), raw_write_block() or raw_clear_bits(), and no regression control). It
+'' reads blocks with raw_read_block() and the checker's methods only, so it audits a flash that
+'' mount() would change, and a flash that was never formatted (every block is then reported).
+''
+'' Building the program
+'' --------------------
+'' Build with pnut-ts or FlexSpin only. The checker reads the flash through raw_read_block(), which the
+'' driver compiles only when its test symbol is defined, so this program defines that symbol and exports
+'' it to the driver with #pragma exportdef. PNut and the Propeller Tool have no #pragma exportdef and
+'' cannot build it. The image carries the driver's raw write methods and regression controls too; the
+'' program never calls them.
+'' -------------------------------------------------------------------------------------------------
+
+' The driver compiles its raw block methods when this symbol is defined; FlexSpin needs the symbol
+' defined here as well as exported
+#ifdef __FLEXSPIN__
+#define FLASH_FS_INCLUDE_TEST
+#pragma exportdef FLASH_FS_INCLUDE_TEST
+#else
+#pragma exportdef FLASH_FS_INCLUDE_TEST
+#endif
+
+CON ' ---- Configuration ----
+
+    _CLKFREQ        = 320_000_000                                   ' the system clock the driver is tested at
+    FILES_OPEN      = 2                                             ' files open at one time: both declarations take it, so they are one driver
+
+CON ' ---- Report ----
+
+    VERSION_UNIT    = 10                                            ' the driver's version: major * 100 + minor * 10 + patch
+    HEAD_PLACE      = 0                                             ' file_block() place of a file's head
+    FIRST_BODY_PLACE = 1                                            ' file_block() place of a file's first body block
+    PLACE_DOUBLE    = 2                                             ' a search for a chain's end doubles its probe
+    PLACE_HALVES    = 2                                             ' and then halves its span
+    NO_PROBLEMS     = 0
+    NAME_CHARS_MAX  = fsck.FMT_NAME_AREA - 1                        ' the longest name: 127 characters and its zero
+    FIRST_LONG      = 0                                             ' the long of a block that holds its type
+    PRINT_FIRST     = " "                                           ' the first and last characters a name is shown with
+    PRINT_LAST      = "~"
+    NOT_PRINTABLE   = "?"                                           ' shown for any other byte of a name
+    PART_LIST_MAX   = 64                                            ' part-written blocks listed; any more are counted
+    CLASS_KINDS     = fsck.CLASS_CANCELLED + 1                      ' block classes, CLASS_UNREAD up to CLASS_CANCELLED
+    NAME_TEXT_BYTES = fsck.FMT_NAME_AREA + 1                        ' a name shown, and its zero
+
+OBJ
+    fsck    : "flash_fs_fsck_utility" | MAX_FLASH_BUFFERS = FILES_OPEN      ' the checker
+    flash   : "flash_fs" | MAX_FILES_OPEN = FILES_OPEN                      ' the driver: its version and raw_read_block() only
+
+DAT ' ---- Report State ----
+
+                        ALIGNL
+    classCounts         LONG    0[CLASS_KINDS]                      ' blocks of each class, as block_class() gives it
+    nameText            BYTE    0[NAME_TEXT_BYTES]                  ' the name being shown
+    textNone            BYTE    "(none)", 0                         ' shown for a block that has no name
+
+PUB main() | status
+'' Check the file system and report what the check found, then end the debug session
+
+' Local Variables:
+' @local status - SUCCESS, or the driver's code for a block that could not be read
+
+    DEBUG("FLASH FILE SYSTEM AUDIT: reads the flash, never writes it")
+    show_version()
+    DEBUG("NOT CHECKED: V11, a change to a block outside the file system")
+    DEBUG("CHECKING: every block is read, which takes some seconds")
+    status := fsck.check_full()
+    if status == flash.SUCCESS
+        show_counts()
+        show_files()
+        show_problems()
+        show_leftovers()
+        show_partial()
+        if fsck.violation_count() == NO_PROBLEMS
+            DEBUG("AUDIT: CLEAN")
+        else
+            DEBUG("AUDIT: ", udec_(fsck.violation_count()), " PROBLEMS")
+    else
+        DEBUG("AUDIT: NOT DONE, a block could not be read: ", sdec_(status), " ", zstr_(flash.string_for_error(status)))
+    DEBUG(DEBUG_END_SESSION)
+
+PRI show_version() | libVersion
+' Show the driver's version as major.minor.patch
+
+' Local Variables:
+' @local libVersion - the driver's version, one decimal digit each for major, minor and patch
+
+    libVersion := flash.version()
+    DEBUG("DRIVER: ", udec_(libVersion / (VERSION_UNIT * VERSION_UNIT)), ".", udec_(libVersion / VERSION_UNIT // VERSION_UNIT), ".", udec_(libVersion // VERSION_UNIT))
+
+PRI show_counts() | blockAddr
+' Show how many files the check found and how many blocks it put in each class
+
+' Local Variables:
+' @local blockAddr - the block counted
+
+    longfill(@classCounts, 0, CLASS_KINDS)
+    repeat flash.BLOCKS with blockAddr
+        classCounts[fsck.block_class(blockAddr)]++
+    DEBUG("FILES: ", udec_(fsck.file_count()))
+    DEBUG("BLOCKS: ", udec_(flash.BLOCKS), " in all, ", udec_(classCounts[fsck.CLASS_ERASED]), " erased, ", udec_(classCounts[fsck.CLASS_ACTIVE]), " active, ", udec_(classCounts[fsck.CLASS_CANCELLED]), " cancelled")
+    DEBUG("BLOCKS: ", udec_(classCounts[fsck.CLASS_INACTIVE_WHOLE]), " inactive and whole, ", udec_(classCounts[fsck.CLASS_INACTIVE_PART]), " inactive and part written, ", udec_(classCounts[fsck.CLASS_UNREAD]), " not read")
+
+PRI show_files() | fileIdx, headAddr
+' Show each file of the file table: its length, its block count, its head block and its name
+
+' Local Variables:
+' @local fileIdx - the file shown
+' @local headAddr - the address of its head block
+
+    repeat fsck.file_count() with fileIdx
+        headAddr := fsck.file_block(fileIdx, HEAD_PLACE)
+        read_head_name(headAddr)
+        DEBUG("FILE: ", sdec_(fsck.file_length(fileIdx)), " bytes, ", udec_(count_blocks(fileIdx)), " blocks, head ", uhex_word_(headAddr), ", name ", zstr_(@nameText))
+
+PRI show_problems() | problemCnt, entryIdx, rule, blockAddr, blockId, groupAddr
+' Show each violation the check listed: its rule and the rule's text, its block, the block's ID and the file it belongs to
+
+' Local Variables:
+' @local problemCnt - violations the check found, those in its list and any beyond it
+' @local entryIdx - the violation shown
+' @local rule - the rule it breaks
+' @local blockAddr - the block it names
+' @local blockId - that block's ThisID, as read
+' @local groupAddr - the head of the file it belongs to
+
+    problemCnt := fsck.violation_count()
+    repeat (problemCnt <# fsck.VIOLATION_ENTRIES) with entryIdx
+        rule, blockAddr, blockId, groupAddr := fsck.violation(entryIdx)
+        read_head_name(groupAddr)
+        DEBUG("PROBLEM: V", udec_(rule), ", ", zstr_(fsck.violation_text(rule)), ", block ", uhex_word_(blockAddr), ", ID ", udec_(blockId), ", file ", zstr_(@nameText))
+    if problemCnt > fsck.VIOLATION_ENTRIES
+        DEBUG("PROBLEM: ", udec_(problemCnt - fsck.VIOLATION_ENTRIES), " more are in the count but not listed")
+
+PRI show_leftovers() | leftCnt, entryIdx, copyEntry, blockAddr
+' Show each inactive whole block the check found, an uncommitted write or the leftover of a cut rewrite, which the next mount removes; they are not violations
+
+' Local Variables:
+' @local leftCnt - inactive whole blocks found, those in the list and any beyond it
+' @local entryIdx - the block shown
+' @local copyEntry - the list's entry: the block's address, ID and lifecycle
+' @local blockAddr - the block's address
+
+    leftCnt := fsck.list_count(fsck.LIST_INACTIVE)
+    repeat (leftCnt <# fsck.COPY_LIST_ENTRIES) with entryIdx
+        copyEntry := fsck.list_entry(fsck.LIST_INACTIVE, entryIdx)
+        blockAddr := copyEntry & fsck.COPY_ADDRESS_MASK
+        read_head_name(blockAddr)
+        DEBUG("LEFTOVER: block ", uhex_word_(blockAddr), ", ID ", udec_((copyEntry >> fsck.COPY_ID_SHIFT) & fsck.FMT_FIELD_MASK), ", name ", zstr_(@nameText), ", removed by the next mount")
+    if leftCnt > fsck.COPY_LIST_ENTRIES
+        DEBUG("LEFTOVER: ", udec_(leftCnt - fsck.COPY_LIST_ENTRIES), " more are counted but not listed")
+    DEBUG("LEFTOVERS: ", udec_(leftCnt), ", not problems and not in the count below")
+
+PRI show_partial() | blockAddr, partCnt
+' Show the inactive blocks that hold a part-written image, up to PART_LIST_MAX of them; they are not violations
+
+' Local Variables:
+' @local blockAddr - the block tested
+' @local partCnt - part-written blocks found
+
+    partCnt := 0
+    repeat flash.BLOCKS with blockAddr
+        if fsck.block_class(blockAddr) == fsck.CLASS_INACTIVE_PART
+            if partCnt < PART_LIST_MAX
+                DEBUG("PARTIAL: block ", uhex_word_(blockAddr), " is inactive and holds a part-written image")
+            partCnt++
+    if partCnt > PART_LIST_MAX
+        DEBUG("PARTIAL: ", udec_(partCnt - PART_LIST_MAX), " more are counted but not listed")
+
+PRI read_head_name(blockAddr) | pBlock, nameLen, charIdx, charValue
+' Read a block raw and put its name in nameText, each byte outside " " to "~" shown as "?"; the text "(none)" when the block is not a head or holds no name
+
+' @param blockAddr - the block's address in the file system; a negative value is no block
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or the code of the read that failed
+' @local nameLen - characters put in nameText
+' @local charIdx - the byte of the name area taken
+' @local charValue - that byte
+
+    nameLen := 0
+    if blockAddr >= 0
+        pBlock := flash.raw_read_block(blockAddr)
+        if pBlock >= 0 and (LONG[pBlock][FIRST_LONG] & fsck.FMT_TYPE_BODY) == 0
+            repeat NAME_CHARS_MAX with charIdx
+                charValue := BYTE[pBlock][fsck.FMT_NAME_OFFSET + charIdx]
+                if charValue == 0
+                    quit
+                if charValue >= PRINT_FIRST and charValue <= PRINT_LAST
+                    nameText[charIdx] := charValue
+                else
+                    nameText[charIdx] := NOT_PRINTABLE
+                nameLen++
+    nameText[nameLen] := 0
+    if nameLen == 0
+        bytemove(@nameText, @textNone, strsize(@textNone) + 1)
+
+PRI count_blocks(fileIdx) : blockCnt | goodPlace, badPlace, midPlace
+' Count the blocks of a file's chain: the checker gives a block by its place on the chain, so find the last place that holds a block by doubling a probe and then halving the span
+
+' @param fileIdx - the file's entry in the file table
+' @returns blockCnt - the blocks of its chain, its head included
+
+' Local Variables:
+' @local goodPlace - the highest place known to hold a block
+' @local badPlace - the lowest place known to hold none
+' @local midPlace - the place probed between them
+
+    goodPlace := HEAD_PLACE
+    badPlace := FIRST_BODY_PLACE
+    repeat while fsck.file_block(fileIdx, badPlace) >= 0
+        goodPlace := badPlace
+        badPlace *= PLACE_DOUBLE
+    repeat while badPlace - goodPlace > 1
+        midPlace := (goodPlace + badPlace) / PLACE_HALVES
+        if fsck.file_block(fileIdx, midPlace) >= 0
+            goodPlace := midPlace
+        else
+            badPlace := midPlace
+    blockCnt := goodPlace + 1
+
+CON ' ---- License ----
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

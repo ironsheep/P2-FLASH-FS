@@ -16,7 +16,9 @@
 #                      harnesses RT_utilities.spin2 and RT_*_utilities.spin2, which have no tests;
 #                      --prebuilt takes every program of the manifest).
 #   --compile-only     compile, do not run (the default off the macOS host); writes
-#                      RegresssionTests/build/bin/MANIFEST.md5, one line per image
+#                      RegresssionTests/build/bin/MANIFEST.md5, one line per image. A run that names
+#                      no program and builds against the shipped driver (no --set, no --driver) also
+#                      compiles the root utilities (see "Root utilities")
 #   --run              compile, download, run and capture (the default on the macOS host)
 #   --prebuilt         compile nothing: check the md5 and size of every image the manifest lists,
 #                      then download and run the programs asked for from those images. It refuses,
@@ -64,6 +66,14 @@
 # compat program. fixtures/ is outside the RT_*.spin2 glob. The manifest carries the populator's
 # md5 and size on the compat program's line (fixture=<md5>:<size>).
 #
+# Root utilities: flash_fs_audit.spin2, at the repository root, is a program for users, not a test. A
+# default --compile-only run compiles it after the test programs, from the root so that it takes the
+# shipped flash_fs.spin2 and flash_fs_fsck_utility.spin2 beside it, with `-d -I . -I ..` and no -D: it
+# defines and exports FLASH_FS_INCLUDE_TEST itself, and the compile proves it does. The result is counted
+# in the TOTAL line and listed in the manifest as flash_fs_audit.spin2 (options drivertag=- settag=-
+# defines=-), so --prebuilt checks its image with the others. Run and --prebuilt runs never download or
+# run it. A run that names programs, or builds against a generated driver, does not compile it.
+#
 # Manifest: build/bin/MANIFEST.md5 holds one tab-separated line per image: md5, size in bytes,
 # program, options (drivertag=, settag=, defines=, and fixture= where it applies). --compile-only
 # and --run delete it first; a compile-only run with no failure writes it.
@@ -103,6 +113,8 @@ FIXTURE_BIN="$BINDIR/fixtures/populate_v14.bin"
 FIXTURE_LOG="$V14DIR/populate_v14.log"
 COMPAT="RT_read_circular_compat_tests.spin2"
 MANIFEST="$BINDIR/MANIFEST.md5"
+# the utilities at the repository root that a default --compile-only run compiles; none is ever run
+ROOT_UTILS=("flash_fs_audit.spin2")
 
 MODE=""
 TIMEOUT=600
@@ -377,14 +389,20 @@ check_shadow() {
 
 # ---- resolve the program list -------------------------------------------------------
 is_harness() { [[ "$1" == RT_utilities.spin2 || "$1" == RT_*_utilities.spin2 ]]; }
+is_root_util() { local u; for u in "${ROOT_UTILS[@]}"; do [[ "$1" == "$u" ]] && return 0; done; return 1; }
 
+BUILD_UTILS=0
 if [[ ${#PROGS[@]} -eq 0 ]]; then
     if [[ "$MODE" == prebuilt ]]; then
         for pr in "${MP_PROG[@]}"; do
             is_harness "$(basename "$pr")" && continue
+            # a root utility is in the manifest to have its image checked, not to be run
+            is_root_util "$pr" && continue
             PROGS+=("$pr")
         done
     else
+        # the utilities are built against the shipped driver, so only when no generated copy is in play
+        [[ "$MODE" == compile && -z "$GENDIR" ]] && BUILD_UTILS=1
         for f in "$TESTDIR"/RT_*.spin2; do
             b="$(basename "$f")"
             # the harnesses have no tests to run
@@ -561,6 +579,26 @@ for p in "${RESOLVED[@]}"; do
     esac
 done
 
+# the root utilities: compiled from the root, against the shipped driver, as a user builds them
+NUTIL=0
+if [[ $BUILD_UTILS -eq 1 ]]; then
+    for u in "${ROOT_UTILS[@]}"; do
+        NUTIL=$((NUTIL + 1))
+        ubin="$BINDIR/${u%.spin2}.bin"
+        if [[ ! -f "$ROOT/$u" ]]; then
+            echo "FAIL $u root utility not found: $ROOT/$u"
+            NFAIL=$((NFAIL + 1)); continue
+        fi
+        CARGS=(-d -I . -I ..)
+        if ! compile_one "$u" "$ubin" "../$u"; then
+            NFAIL=$((NFAIL + 1)); continue
+        fi
+        MLINES+=("$(printf '%s\t%s\t%s\t%s' "$(md5_of "$ubin")" "$(size_of "$ubin")" "$u" "drivertag=- settag=- defines=-")")
+        echo "COMPILED $u $BYTES bytes (a root utility: compile-only, this script never runs it)"
+        NCOMP=$((NCOMP + 1))
+    done
+fi
+
 if [[ "$MODE" == compile ]]; then
     if [[ $NFAIL -eq 0 && ${#MLINES[@]} -gt 0 ]]; then
         printf '%s\n' "${MLINES[@]}" > "$MANIFEST"
@@ -570,5 +608,5 @@ if [[ "$MODE" == compile ]]; then
     fi
 fi
 
-echo "TOTAL ${#RESOLVED[@]} programs: $NPASS pass, $NFAIL fail, $NUNK unknown, $NCOMP compiled"
+echo "TOTAL $((${#RESOLVED[@]} + NUTIL)) programs: $NPASS pass, $NFAIL fail, $NUNK unknown, $NCOMP compiled"
 [[ $NFAIL -eq 0 && $NUNK -eq 0 ]]
