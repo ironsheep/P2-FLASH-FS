@@ -33,12 +33,57 @@
 '' -- file_count(), find_file(), file_length(), file_data_crc() and file_block() read the file
 ''    table; block_class(), block_flags() and block_first_long() the block table
 '' -- snapshot() and diff() compare the block table of two checks
+'' -- repair() changes the flash: it makes the repairs of "Repairing a flash" below, and only the FSCK
+''    program calls it; every other method only reads the flash
 '' -- the engine does not read outside the file system, so it never reports V11: a program proves
 ''    V11 by comparing what it reads there before and after
 '' -- the tables are in DAT: every declaration of this object with the same overrides shares one
 ''    copy of them, so a check made through one declaration is read through any other
 '' -- one cog at a time: the driver's raw block buffer and these tables have one copy, and a check
 ''    reads a flash that no call changes while it runs
+''
+'' Repairing a flash
+'' -----------------
+'' repair() never deletes a file's data: each repair keeps every byte a file holds, and a fault it
+'' cannot repair that way is left on the flash and shown. A flash on which the first check finds
+'' nothing to repair is not written. The steps, in order:
+'' 1. The file system is unmounted (no file may be open) and checked.
+'' 2. Before any mount(), raw, a block on two chains (V6): the file whose head is at the higher
+''    address, which the check reports, gets its own copy of its chain from the first shared block to
+''    its end, with new IDs (the lowest free, as the driver hands them out) and lifecycle 011, each copy
+''    programmed active; then the block before them on its chain is rewritten to name the first copy:
+''    the next lifecycle, programmed inactive, activated, the old block cancelled. The other file keeps
+''    the shared blocks. One pair at a time, the flash checked before each.
+'' 3. Before any mount(), raw, each copy of an ID the lifecycle ring cannot order (V4): mount() keeps
+''    the first copy by address unless the ring names a later one newer, and cancels the others. For
+''    each copy it cancels, the file it is part of is recovered: the kept file's chain with the copy in
+''    place of the kept one (a head copy starts its own chain), copied whole with new IDs and 011, so
+''    it shares no block with the kept file; its head named by the suffix rule below from the kept
+''    file's name, programmed inactive and activated once the chain is on the flash. A copy on no
+''    whole chain is part of no file. One copy at a time, the flash checked before each.
+''    A copy of step 2 or 3 that the free blocks or IDs cannot hold, or that finds no free name, is
+''    shown as left, and nothing more is written: no mount() runs to cancel a copy whose data is not
+''    yet elsewhere.
+'' 4. mount(), when the check found blocks it cancels: a bad block (V1, V2), the older of two copies
+''    (V3), each V4 copy, now recovered, a broken file's blocks (V5), a block no file reaches (V7) and
+''    the body blocks of an uncommitted write. Each such block is one repair. Then unmount().
+'' A cut during step 2 or 3 leaves what mount() resolves: copies no chain reaches (V7), which it
+'' cancels; an inactive head, which it leaves; or a rewritten block and its old copy one generation
+'' apart (V3), of which it keeps the new. Either the files as they were or as repaired, never part.
+'' 5. Each head under V10, raw, with the file system unmounted: its block is copied to a free block
+''    (an erased one first, then a cancelled one, then one part written) with the next lifecycle, its
+''    filename CRC computed from its name, its data and its data offset as they were; the copy is
+''    programmed inactive, activated, and the old head cancelled, the steps of rename(). A head with
+''    no name takes the first free name of the stem fsck_recovered: fsck_recovered~1, ~2, ...
+'' 6. mount(), and rename() of each file whose name is a folder of another file's (V9), the shortest
+''    name first, then of the second file of each name (V8). rename() takes the file of the name at
+''    the lowest block address.
+'' 7. The file system is unmounted and checked again: the violations found are the problems left.
+'' A new name is the old one with ~1, ~2, ... appended to its last component: the first that no file
+'' has, that no file lies under, and that has no file for a folder. Where the suffix would take the
+'' name past 127 characters, the last component is shortened from its end, and the folder path is
+'' kept whole. Each repair and each fault left is shown as one DEBUG line, "REPAIR: ..." or
+'' "LEFT: ...", with the old name and the new one. A call that fails stops the repairs there.
 ''
 '' Configuring the object
 '' ----------------------
@@ -187,6 +232,11 @@ CON ' ---- Block Format ----
     FMT_NAME_AREA          = FMT_HEAD_DATA - FMT_NAME_OFFSET        ' bytes of a head that hold its name and terminator
     FMT_MAX_DATA_OFFSET    = 4088                                   ' the largest data offset of a v2 head with a next block
     FMT_PATH_SEPARATOR     = "/"                                    ' separates the folders of a name
+    FMT_NAME_MAX           = FMT_NAME_AREA - 1                      ' the longest name: 127 characters, then its zero
+    FMT_NAME_TERMINATOR    = 0                                      ' the zero that ends a name
+    FMT_TERMINATOR_BYTES   = 1                                      ' bytes of that zero
+    FMT_V2_FILLER          = $E5                                    ' a v2 head's bytes after its name's terminator
+    FMT_FIRST_BYTE         = $000                                   ' the byte of a block that holds its lifecycle bits
 
     ' Fields of a block's first long
     FMT_NEXT_SHIFT         = 20                                     ' bits 31..20: NextID, or EndPtr in a last block
@@ -224,6 +274,24 @@ CON ' ---- Engine ----
     CRC_BYTES_PER_LONG     = 4                                      ' bytes data_crc() folds from one block's digest into the flash digest
     HEAP_CHILD_STEP        = 2                                      ' the children of heap entry n are 2n + 1 and 2n + 2
     SEARCH_HALVES          = 2                                      ' a binary search splits its span in two
+
+CON ' ---- Repair ----
+    REPAIR_NO_BLOCK        = -1                                     ' take_block() and the chain searches: no block found
+    REPAIR_NO_FILE         = -1                                     ' bad_names(): no file breaks V10
+    FREE_CLASSES           = 3                                      ' the classes a repair writes a block into: erased, cancelled, part written
+    SUFFIX_MARK            = "~"                                    ' starts the suffix a new name takes
+    SUFFIX_MARK_BYTES      = 1
+    SUFFIX_FIRST           = 1                                      ' the first suffix number tried
+    SUFFIX_RADIX           = 10                                     ' the suffix number is written in decimal..
+    SUFFIX_MIN_DIGITS      = 1                                      ' ..with at least one digit
+    REPAIR_NO_ID           = -1                                     ' take_id(): no ID is free
+    DONE_COPIES_MAX        = COPY_LIST_ENTRIES                      ' V4 copies one repair() takes; with more, the rest are left
+    BITMAP_SHIFT           = 5                                      ' a bit map holds 32 bits in a long: the long is the index >> 5..
+    BITMAP_BIT_MASK        = 31                                     ' ..and the bit is the index & 31
+    ID_MAP_LONGS           = ID_COUNT >> BITMAP_SHIFT
+    BLOCK_MAP_LONGS        = (flash.BLOCKS + BITMAP_BIT_MASK) >> BITMAP_SHIFT
+    FMT_NEXT_FIELD         = FMT_FIELD_MASK << FMT_NEXT_SHIFT       ' a first long's NextID, or EndPtr
+    FMT_ID_FIELD           = FMT_FIELD_MASK << FMT_ID_SHIFT         ' a first long's ThisID
 
 OBJ
     flash : "flash_fs" | MAX_FILES_OPEN = MAX_FLASH_BUFFERS, FIRST_BLOCK = FS_FIRST_BLOCK, LAST_BLOCK = FS_LAST_BLOCK, HANDLE_BASE = FS_HANDLE_BASE
@@ -271,6 +339,18 @@ DAT ' ---- Check State ----
 
                         ALIGNL
     idIndex             WORD    0[ID_COUNT]                         ' for each ID, its indexed copy and the count of its copies
+
+DAT ' ---- Repair State ----
+
+    recoveredStem       BYTE    "fsck_recovered", 0                 ' the name a head with no name is given, with its suffix
+    oldName             BYTE    0[FMT_NAME_AREA]                    ' the name of the file being renamed
+    newName             BYTE    0[FMT_NAME_AREA]                    ' the name a repair gives, or the name it rewrites a CRC from
+
+                        ALIGNL
+    idTaken             LONG    0[ID_MAP_LONGS]                     ' one bit for each ID an active or an inactive whole block holds, or a repair took
+    blockTaken          LONG    0[BLOCK_MAP_LONGS]                  ' one bit for each free block a repair took
+    doneCount           LONG    0                                   ' the V4 copies repair() has taken
+    doneCopies          WORD    0[DONE_COPIES_MAX]                  ' their addresses
 
 CON ' ---- Check Methods ----
 
@@ -591,6 +671,59 @@ PUB data_crc(seed, p_bytes, count) : crcValue | byteValue, polyValue
                 crcnib  crcValue, polyValue                                     ' bits 7..4
                 crcnib  crcValue, polyValue                                     ' bits 3..0
         end
+
+CON ' ---- Repair Method ----
+
+PUB repair() : status, repairCnt, problemCnt | madeCnt, endStatus, bStopped
+'' Repair the flash and check it again, by the steps of "Repairing a flash" in this object's header:
+'' the copies that keep each file whole before mount() runs, mount() for the blocks it cancels, then
+'' the repairs mount() does not make. No file's data is deleted. Each repair and each fault left is
+'' shown as a DEBUG line. Called with no file open: the file system is unmounted first, and is not
+'' mounted on return
+''
+'' @returns status - SUCCESS, or the code of the call that stopped the repairs: a check that could not
+'' .. read a block, or a mount(), unmount(), raw write or rename() that failed, or the code that tells
+'' .. why a name or a free block could not be found (E_BAD_FILENAME, E_FILE_EXISTS, E_DRIVE_FULL). A
+'' .. copy the free blocks or IDs cannot hold is no failed call: it is left and shown, and status is SUCCESS
+'' @returns repairCnt - the repairs made: each shared block copied, each file recovered, each block
+'' .. mount() cancelled, each head rewritten and each file renamed
+'' @returns problemCnt - the violations check() finds after the repairs: 0 when the flash is clean
+
+' Local Variables:
+' @local madeCnt - the repairs one step made
+' @local endStatus - what the last unmount() or the last check() returned
+' @local bStopped - TRUE when a copy that must be made before mount() could not be made: no later step runs
+
+    repairCnt := 0
+    bStopped := FALSE
+    status := flash.SUCCESS
+    if flash.mounted()
+        status := flash.unmount()
+    if status == flash.SUCCESS
+        status := check()
+    if status == flash.SUCCESS and repairs_wanted()
+        status, madeCnt, bStopped := shared_repairs()
+        repairCnt += madeCnt
+        if status == flash.SUCCESS and bStopped == FALSE
+            status, madeCnt, bStopped := copy_repairs()
+            repairCnt += madeCnt
+        if status == flash.SUCCESS and bStopped == FALSE                        ' every V4 copy and V6 block is copied: mount() can cancel what it cancels
+            status, madeCnt := mount_repairs()
+            repairCnt += madeCnt
+            if status == flash.SUCCESS
+                status, madeCnt := name_crc_repairs()
+                repairCnt += madeCnt
+            if status == flash.SUCCESS
+                status, madeCnt := rename_repairs()
+                repairCnt += madeCnt
+    if flash.mounted()                                                          ' the renames, or a step stopped while it was mounted
+        endStatus := flash.unmount()
+        if status == flash.SUCCESS
+            status := endStatus
+    endStatus := check()
+    if status == flash.SUCCESS
+        status := endStatus
+    problemCnt := violationTotal
 
 CON ' ---- Check ----
 
@@ -1415,12 +1548,24 @@ PRI report_folders() : status | fileIdx, nameLen, charIdx
                 nameLen := name_length()
                 bytemove(@nameBuffer, @readBuffer + FMT_NAME_OFFSET, nameLen)
                 repeat nameLen with charIdx
-                    if charIdx > 0 and charIdx + 1 < nameLen and nameBuffer[charIdx] == FMT_PATH_SEPARATOR and nameBuffer[charIdx + 1] <> FMT_PATH_SEPARATOR
+                    if is_folder_split(@nameBuffer, nameLen, charIdx)
                         status := report_folder_file(charIdx)                   ' a name, a "/" and a character other than "/"
                         if status <> flash.SUCCESS
                             quit
         if status <> flash.SUCCESS
             quit
+
+PRI is_folder_split(pName, nameLen, charIdx) : bSplit
+' Tell whether a name splits at a character into a folder and what lies under it, by V9: the character
+' is a "/" after at least one character, and a character other than "/" follows it. The part before
+' it is then a folder of the name
+'
+' @param pName - address of the name's characters
+' @param nameLen - characters of the name
+' @param charIdx - the character tested
+' @returns bSplit - TRUE when the name splits there
+
+    bSplit := charIdx > 0 and charIdx + 1 < nameLen and BYTE[pName][charIdx] == FMT_PATH_SEPARATOR and BYTE[pName][charIdx + 1] <> FMT_PATH_SEPARATOR
 
 PRI report_folder_file(prefixLen) : status | prefixCrc, scanIdx
 ' Report under V9 each named file whose name is the first prefixLen characters of the name in nameBuffer
@@ -1598,6 +1743,862 @@ PRI add_violation(rule, blockAddr, blockId, groupAddr) | entryBase
         violationList[entryBase + VIOL_RULE] := rule | (groupAddr << VIOL_GROUP_SHIFT)
         violationList[entryBase + VIOL_PLACE] := blockAddr | (blockId << VIOL_ID_SHIFT)
     violationTotal++
+
+CON ' ---- Repairs: what the check found ----
+
+PRI repairs_wanted() : bWanted
+' Tell whether the last check found anything repair() acts on: a violation other than V12, which
+' nothing repairs, or a block mount() cancels
+'
+' @returns bWanted - TRUE when there is something to repair, or to leave and show
+
+    bWanted := violationTotal > rule_count(V12_EMPTY_FILE) or mount_block_count() > 0
+
+PRI rule_count(rule) : ruleCnt | entryIdx
+' Count the entries of the violation list that break one rule
+'
+' @param rule - the rule
+' @returns ruleCnt - the entries of the list that break it
+
+' Local Variables:
+' @local entryIdx - the entry taken
+
+    ruleCnt := 0
+    repeat (violationTotal <# VIOLATION_ENTRIES) with entryIdx
+        if (violationList[entryIdx * VIOLATION_ENTRY_LONGS + VIOL_RULE] & VIOL_RULE_MASK) == rule
+            ruleCnt++
+
+PRI mount_block_count() : blockCnt | blockAddr
+' Count the blocks mount() cancels: the active blocks on no file's chain. They are the blocks set aside
+' under V1 to V5, the blocks under V7 and the body blocks of an uncommitted write; a body block on two
+' chains (V6) is on a file's chain and is not counted
+'
+' @returns blockCnt - the blocks
+
+' Local Variables:
+' @local blockAddr - the block taken
+
+    blockCnt := 0
+    repeat flash.BLOCKS with blockAddr
+        if (flags_of(blockAddr) & (FLAG_CLASS_MASK | FLAG_REACHED_FILE)) == CLASS_ACTIVE
+            blockCnt++
+
+PRI is_unordered_copy(blockAddr) : bCopy | indexEntry
+' Tell whether a block is a copy of an ID that mount() cancels and that the lifecycle ring cannot order
+' with the copy it keeps (V4): a good active copy the ID index does not hold, whose ID has three or more
+' copies or whose lifecycle is the kept copy's. A copy of an ID with two copies of different
+' lifecycles (V3) is the older one, left by a cut copy: it is not one
+'
+' @param blockAddr - the block
+' @returns bCopy - TRUE for such a copy
+
+' Local Variables:
+' @local indexEntry - the index word of its ID
+
+    bCopy := FALSE
+    if (flags_of(blockAddr) & (FLAG_CLASS_MASK | FLAG_SET_ASIDE | FLAG_CRC_MATCH | FLAG_INDEXED)) == (CLASS_ACTIVE | FLAG_SET_ASIDE | FLAG_CRC_MATCH)
+        indexEntry := idIndex[id_in(first_long_of(blockAddr))]
+        bCopy := (indexEntry >> INDEX_COPIES_SHIFT) > TWO_COPIES or life_of(blockAddr) == life_of(indexEntry & INDEX_ADDRESS_MASK)
+
+CON ' ---- Repairs: V6 ----
+
+PRI shared_repairs() : status, madeCnt, bStopped | passCnt, sharedAddr, headAddr, predAddr, tailCnt, freeBlocks, freeIds, firstId
+' Copy, for each body block on the chains of two files (V6), the chain of the later file from that block
+' to its end, so that each file holds its own blocks: one pair at a time, checking the flash before each.
+' The earlier file keeps the shared blocks; the later file's chain is copied with new IDs, active, and
+' then the block before them on its chain is rewritten to name the first copy, as program_copy() writes
+' a block. With too few free blocks or IDs the pair is left, shown, and nothing more is written
+'
+' @returns status - SUCCESS, or the code that stopped the copies
+' @returns madeCnt - the chains copied
+' @returns bStopped - TRUE when a pair was left: no later step may run
+
+' Local Variables:
+' @local passCnt - the violations the last check found: no more pairs are taken
+' @local sharedAddr - the first shared block on the later file's chain
+' @local headAddr - the later file's head
+' @local predAddr - the block before the shared block on the later file's chain
+' @local tailCnt - the blocks from the shared block to the end of the chain
+' @local freeBlocks - free blocks
+' @local freeIds - free IDs
+' @local firstId - the ID of the copy of the shared block
+
+    status := flash.SUCCESS
+    madeCnt := 0
+    bStopped := FALSE
+    passCnt := violationTotal
+    repeat passCnt
+        status := check()
+        if status <> flash.SUCCESS
+            quit
+        sharedAddr, headAddr := first_shared()
+        if sharedAddr == REPAIR_NO_BLOCK
+            quit
+        _, predAddr := chain_find(headAddr, sharedAddr)
+        tailCnt := plan_chain(sharedAddr, REPAIR_NO_BLOCK, REPAIR_NO_BLOCK)
+        freeBlocks, freeIds := build_free_maps()
+        if predAddr == REPAIR_NO_BLOCK or tailCnt == 0 or freeBlocks < tailCnt + 1 or freeIds < tailCnt
+            DEBUG("LEFT: V6 block ", uhex_word_(sharedAddr), ": the copy needs ", udec_(tailCnt + 1), " free blocks and ", udec_(tailCnt), " free IDs, ", udec_(freeBlocks), " and ", udec_(freeIds), " are free; no further block is written")
+            bStopped := TRUE
+            quit
+        firstId := take_id()
+        status, _ := copy_chain(sharedAddr, REPAIR_NO_BLOCK, REPAIR_NO_BLOCK, firstId)
+        if status == flash.SUCCESS                                              ' the copies are active and no chain reaches them yet
+            status := load_block(predAddr)
+        if status == flash.SUCCESS
+            readBuffer[0] := (readBuffer[0] & !FMT_NEXT_FIELD) | (firstId << FMT_NEXT_SHIFT)
+            status := program_copy(predAddr, take_block())
+        if status <> flash.SUCCESS
+            DEBUG("LEFT: V6 block ", uhex_word_(sharedAddr), ": the copy stopped, ", zstr_(flash.string_for_error(status)))
+            quit
+        DEBUG("REPAIR: V6 block ", uhex_word_(sharedAddr), " on two chains: the file of head ", uhex_word_(headAddr), " given its own copy of its last ", udec_(tailCnt), " blocks")
+        madeCnt++
+
+PRI first_shared() : sharedAddr, headAddr | entryIdx, rule, blockAddr, groupAddr
+' Find the first V6 violation of the last check: the first block of the later file's chain that an
+' earlier file's chain reached, and the later file's head. When the list is full and holds none, a body
+' block reported on a file's chain is looked for in the block table, with no head
+'
+' @returns sharedAddr - the block, or REPAIR_NO_BLOCK when there is none
+' @returns headAddr - the later file's head, or REPAIR_NO_BLOCK
+
+' Local Variables:
+' @local entryIdx - the violation taken
+' @local rule - its rule
+' @local blockAddr - the block it names, or the block taken
+' @local groupAddr - the head it is grouped under
+
+    sharedAddr := REPAIR_NO_BLOCK
+    headAddr := REPAIR_NO_BLOCK
+    repeat (violationTotal <# VIOLATION_ENTRIES) with entryIdx
+        rule, blockAddr, _, groupAddr := violation(entryIdx)
+        if rule == V6_SHARED_BODY
+            sharedAddr := blockAddr
+            headAddr := groupAddr
+            quit
+    if sharedAddr == REPAIR_NO_BLOCK and violationTotal > VIOLATION_ENTRIES
+        repeat flash.BLOCKS with blockAddr
+            if (flags_of(blockAddr) & (FLAG_CLASS_MASK | FLAG_SET_ASIDE | FLAG_REACHED_FILE | FLAG_REPORTED)) == (CLASS_ACTIVE | FLAG_REACHED_FILE | FLAG_REPORTED) and (first_long_of(blockAddr) & FMT_TYPE_BODY) <> 0
+                sharedAddr := blockAddr                                         ' left: its head is not known
+                quit
+
+PRI chain_find(headAddr, blockAddr) : bFound, predAddr | scanAddr, prevAddr
+' Look for a block on a chain from a head, through next_in_chain()
+'
+' @param headAddr - the head, or REPAIR_NO_BLOCK
+' @param blockAddr - the block
+' @returns bFound - TRUE when the chain holds it
+' @returns predAddr - the block before it on the chain, or REPAIR_NO_BLOCK when it is the head or not found
+
+' Local Variables:
+' @local scanAddr - the block taken
+' @local prevAddr - the block taken before it
+
+    bFound := FALSE
+    predAddr := REPAIR_NO_BLOCK
+    prevAddr := REPAIR_NO_BLOCK
+    scanAddr := headAddr
+    if headAddr >= 0
+        repeat flash.BLOCKS                                                     ' a chain holds at most BLOCKS blocks
+            if scanAddr == blockAddr
+                bFound := TRUE
+                predAddr := prevAddr
+                quit
+            prevAddr := scanAddr
+            scanAddr := next_in_chain(scanAddr)
+            if scanAddr < 0
+                quit
+
+CON ' ---- Repairs: V4 ----
+
+PRI copy_repairs() : status, madeCnt, bStopped | copyAddr, bMade
+' Recover, for each copy of an ID under V4, the file it is part of: the kept file's chain with the copy in
+' place, copied whole with new IDs and named by the suffix rule from the kept file's name, one copy at a
+' time, checking the flash before each. Then mount() may cancel the copies: their data lives in the
+' recovered files. A copy on no whole chain is part of no file, and is left to mount() to cancel
+'
+' @returns status - SUCCESS, or the code that stopped the recoveries
+' @returns madeCnt - the files recovered
+' @returns bStopped - TRUE when a copy was left: no later step may run
+
+' Local Variables:
+' @local copyAddr - the copy taken
+' @local bMade - TRUE when its file was recovered
+
+    status := flash.SUCCESS
+    madeCnt := 0
+    bStopped := FALSE
+    doneCount := 0
+    repeat DONE_COPIES_MAX + 1                                                  ' one pass for each copy, and one that finds none
+        status := check()
+        if status <> flash.SUCCESS
+            quit
+        copyAddr := next_copy()
+        if copyAddr == REPAIR_NO_BLOCK
+            quit
+        if doneCount == DONE_COPIES_MAX
+            DEBUG("LEFT: V4 block ", uhex_word_(copyAddr), ": more copies than one repair() takes; no further block is written")
+            bStopped := TRUE
+            quit
+        doneCopies[doneCount++] := copyAddr
+        status, bMade, bStopped := recover_copy(copyAddr)
+        if bMade
+            madeCnt++
+        if status <> flash.SUCCESS or bStopped
+            quit
+
+PRI next_copy() : copyAddr | blockAddr, doneIdx, bDone
+' Find the lowest V4 copy this repair() has not taken
+'
+' @returns copyAddr - the copy, or REPAIR_NO_BLOCK when there is none
+
+' Local Variables:
+' @local blockAddr - the block taken
+' @local doneIdx - the copy taken already that is compared
+' @local bDone - TRUE when the block is one of them
+
+    copyAddr := REPAIR_NO_BLOCK
+    repeat flash.BLOCKS with blockAddr
+        if is_unordered_copy(blockAddr)
+            bDone := FALSE
+            repeat doneCount with doneIdx
+                if doneCopies[doneIdx] == blockAddr
+                    bDone := TRUE
+                    quit
+            if bDone == FALSE
+                copyAddr := blockAddr
+                quit
+
+PRI recover_copy(copyAddr) : status, bMade, bStopped | copyId, keptAddr, startAddr, nameHead, blockCnt, freeBlocks, freeIds
+' Recover the file a V4 copy is part of. mount() keeps the copy the ID index holds (the first by address
+' unless the ring names a later one newer) and cancels this one. A head copy starts its own chain; a body
+' copy takes the place of the kept copy on the kept file's chain. That chain is copied whole, with new
+' IDs: shares no block with the kept file
+'
+' @param copyAddr - the copy
+' @returns status - SUCCESS, or the code that stopped the recovery
+' @returns bMade - TRUE when the file was recovered
+' @returns bStopped - TRUE when it could not be: too few free blocks or IDs, or no free name
+
+' Local Variables:
+' @local copyId - the copy's ID
+' @local keptAddr - the copy mount() keeps
+' @local startAddr - the head the recovered chain starts from, or REPAIR_NO_BLOCK
+' @local nameHead - the head whose name the recovered file's name is made from
+' @local blockCnt - the blocks of the recovered chain, 0 when it is not whole
+' @local freeBlocks - free blocks
+' @local freeIds - free IDs
+
+    status := flash.SUCCESS
+    bMade := FALSE
+    bStopped := FALSE
+    copyId := id_in(first_long_of(copyAddr))
+    keptAddr := idIndex[copyId] & INDEX_ADDRESS_MASK
+    nameHead := file_head_holding(keptAddr)
+    if first_long_of(copyAddr) & FMT_TYPE_BODY
+        startAddr := nameHead
+    else
+        startAddr := copyAddr
+        if nameHead == REPAIR_NO_BLOCK
+            nameHead := copyAddr
+    blockCnt := 0
+    if startAddr <> REPAIR_NO_BLOCK
+        blockCnt := plan_chain(startAddr, keptAddr, copyAddr)
+    if blockCnt > 0                                                             ' with none the copy is part of no file
+        status := load_block(nameHead)
+        if status == flash.SUCCESS
+            if name_length() > 0                                                ' a name: neither none nor empty
+                bytemove(@oldName, @readBuffer + FMT_NAME_OFFSET, name_length() + FMT_TERMINATOR_BYTES)
+            else
+                bytemove(@oldName, @recoveredStem, strsize(@recoveredStem) + FMT_TERMINATOR_BYTES)
+            status := free_name(@oldName)
+            if status <> flash.SUCCESS
+                DEBUG("LEFT: V4 block ", uhex_word_(copyAddr), ": no name for its file from ", zstr_(@oldName), ", ", zstr_(flash.string_for_error(status)), "; no further block is written")
+                status := flash.SUCCESS
+                bStopped := TRUE
+        if status == flash.SUCCESS and bStopped == FALSE
+            freeBlocks, freeIds := build_free_maps()
+            if freeBlocks < blockCnt or freeIds < blockCnt
+                DEBUG("LEFT: V4 block ", uhex_word_(copyAddr), ": its file needs ", udec_(blockCnt), " free blocks and IDs, ", udec_(freeBlocks), " and ", udec_(freeIds), " are free; no further block is written")
+                bStopped := TRUE
+            else
+                status, _ := copy_chain(startAddr, keptAddr, copyAddr, take_id())
+                if status == flash.SUCCESS
+                    DEBUG("REPAIR: V4 block ", uhex_word_(copyAddr), ", ID ", udec_(copyId), ": its file of ", udec_(blockCnt), " blocks recovered as ", zstr_(@newName), "; mount() then cancels the copy")
+                    bMade := TRUE
+                else
+                    DEBUG("LEFT: V4 block ", uhex_word_(copyAddr), ": the recovery stopped, ", zstr_(flash.string_for_error(status)))
+
+PRI file_head_holding(blockAddr) : headAddr | fileIdx, bFound
+' Find the head of the first file of the last check whose chain holds a block
+'
+' @param blockAddr - the block
+' @returns headAddr - the head, or REPAIR_NO_BLOCK when no file holds it
+
+' Local Variables:
+' @local fileIdx - the file taken
+' @local bFound - TRUE when its chain holds the block
+
+    headAddr := REPAIR_NO_BLOCK
+    repeat fileCount with fileIdx
+        bFound, _ := chain_find(head_of(fileIdx), blockAddr)
+        if bFound
+            headAddr := head_of(fileIdx)
+            quit
+
+CON ' ---- Repairs: chains copied ----
+
+PRI chain_next(blockAddr, keptAddr, copyAddr) : nextAddr
+' Find the block after a block on a chain, with a copy in place of the kept copy of its ID
+'
+' @param blockAddr - the block
+' @param keptAddr - the kept copy, or REPAIR_NO_BLOCK for the chain as it is
+' @param copyAddr - the copy that takes its place
+' @returns nextAddr - the block, CHAIN_END or CHAIN_MISSING
+
+    nextAddr := next_in_chain(blockAddr)
+    if keptAddr >= 0 and nextAddr == keptAddr
+        nextAddr := copyAddr
+
+PRI plan_chain(firstAddr, keptAddr, copyAddr) : blockCnt | blockAddr, nextAddr, bWhole
+' Count the blocks of a chain from a block, with a copy in place of the kept copy of its ID, when it is
+' whole by V5: it reaches a last block, each NextID names an active body block, and it never comes back
+' to a block it has passed
+'
+' @param firstAddr - the block the chain starts at
+' @param keptAddr - the kept copy, or REPAIR_NO_BLOCK
+' @param copyAddr - the copy that takes its place
+' @returns blockCnt - its blocks, or 0 when it is not whole
+
+' Local Variables:
+' @local blockAddr - the block reached
+' @local nextAddr - the block after it
+' @local bWhole - TRUE once the chain reaches a last block
+
+    blockCnt := 0
+    bWhole := FALSE
+    blockAddr := firstAddr
+    repeat flash.BLOCKS                                                         ' a chain holds at most BLOCKS blocks
+        if flags_of(blockAddr) & FLAG_IN_WALK
+            quit
+        add_flags(blockAddr, FLAG_IN_WALK)
+        blockCnt++
+        nextAddr := chain_next(blockAddr, keptAddr, copyAddr)
+        if nextAddr == CHAIN_END
+            bWhole := TRUE
+            quit
+        if nextAddr == CHAIN_MISSING or (first_long_of(nextAddr) & FMT_TYPE_BODY) == 0
+            quit
+        blockAddr := nextAddr
+    repeat flash.BLOCKS with blockAddr
+        set_flags(blockAddr, flags_of(blockAddr) & !FLAG_IN_WALK)
+    if bWhole == FALSE
+        blockCnt := 0
+
+PRI copy_chain(firstAddr, keptAddr, copyAddr, firstId) : status, headCopy | blockAddr, nextAddr, thisId, nextId, newAddr
+' Copy a whole chain from a block, with a copy in place of the kept copy of its ID, to free blocks with
+' new IDs from build_free_maps(): each copy holds its block's data and type, its new ThisID and the new
+' NextID of the copy after it, and lifecycle 011. A body copy is programmed active; a head copy is
+' given newName, its filename CRC and its data offset (0 for a v1.4 head), programmed inactive and
+' activated once every block after it is on the flash, as create_file() commits a file
+'
+' @param firstAddr - the block the chain starts at
+' @param keptAddr - the kept copy, or REPAIR_NO_BLOCK
+' @param copyAddr - the copy that takes its place
+' @param firstId - the ID of the first block's copy, taken already
+' @returns status - SUCCESS, or what a raw read or write returned
+' @returns headCopy - the head's copy, or REPAIR_NO_BLOCK when the chain starts at a body block
+
+' Local Variables:
+' @local blockAddr - the block copied
+' @local nextAddr - the block after it
+' @local thisId - its copy's ID
+' @local nextId - the ID of the copy after it, or REPAIR_NO_ID
+' @local newAddr - the free block its copy is written to
+
+    status := flash.SUCCESS
+    headCopy := REPAIR_NO_BLOCK
+    blockAddr := firstAddr
+    thisId := firstId
+    repeat flash.BLOCKS                                                         ' plan_chain() found the chain whole
+        nextAddr := chain_next(blockAddr, keptAddr, copyAddr)
+        nextId := REPAIR_NO_ID
+        if nextAddr >= 0
+            nextId := take_id()
+        status := load_block(blockAddr)
+        if status <> flash.SUCCESS
+            quit
+        newAddr := take_block()
+        if (readBuffer[0] & FMT_TYPE_BODY) == 0
+            put_name(TRUE, TRUE)
+            headCopy := newAddr
+        readBuffer[0] := (readBuffer[0] & !FMT_ID_FIELD) | (thisId << FMT_ID_SHIFT)
+        if nextId <> REPAIR_NO_ID
+            readBuffer[0] := (readBuffer[0] & !FMT_NEXT_FIELD) | (nextId << FMT_NEXT_SHIFT)
+        seal_block(FMT_LIFE_FIRST, newAddr == headCopy)                         ' a head is programmed inactive, a body active
+        status := flash.raw_write_block(newAddr, @readBuffer)
+        if status <> flash.SUCCESS or nextAddr < 0
+            quit
+        blockAddr := nextAddr
+        thisId := nextId
+    if status == flash.SUCCESS and headCopy <> REPAIR_NO_BLOCK
+        status := flash.raw_clear_bits(headCopy, FMT_FIRST_BYTE, ((!FMT_LIFE_FIRST) & FMT_LIFE_MASK) << FMT_LIFE_SHIFT)  ' activate: 111 to 011
+
+PRI put_name(bWriteName, bV14Offset) | dataOffset
+' Give the head in readBuffer the name in newName: when asked, the $E5 filler and the name in its name
+' area; and at $004 the name's filename CRC and the head's data offset, bits 11..0 as they are
+'
+' @param bWriteName - TRUE to write the name area; FALSE when it holds newName already
+' @param bV14Offset - TRUE to give a v1.4 head, whose long at $004 is all a CRC, data offset 0
+
+' Local Variables:
+' @local dataOffset - the data offset the head keeps
+
+    dataOffset := readBuffer[FMT_NAME_CRC_LONG] & FMT_FIELD_MASK
+    if bV14Offset and is_v14_head()
+        dataOffset := 0
+    if bWriteName
+        bytefill(@readBuffer + FMT_NAME_OFFSET, FMT_V2_FILLER, FMT_NAME_AREA)
+        bytemove(@readBuffer + FMT_NAME_OFFSET, @newName, strsize(@newName) + FMT_TERMINATOR_BYTES)
+    readBuffer[FMT_NAME_CRC_LONG] := (getcrc(@newName, FMT_NAME_CRC_POLY, strsize(@newName)) << FMT_NAME_CRC_SHIFT) | dataOffset
+
+PRI seal_block(lifecycle, bInactive)
+' Give the block in readBuffer a lifecycle and its block CRC computed with it; when it is to be
+' programmed inactive, then set its lifecycle bits to 111, the CRC still the lifecycle's
+'
+' @param lifecycle - the active lifecycle it takes
+' @param bInactive - TRUE to program it inactive, to be activated by raw_clear_bits()
+
+    BYTE[@readBuffer][FMT_FIRST_BYTE] := (BYTE[@readBuffer][FMT_FIRST_BYTE] & !FMT_LIFE_BYTE_MASK) | (lifecycle << FMT_LIFE_SHIFT)
+    readBuffer[FMT_CRC_LONG] := getcrc(@readBuffer, FMT_BLOCK_CRC_POLY, FMT_CRC_OFFSET)
+    if bInactive
+        BYTE[@readBuffer][FMT_FIRST_BYTE] |= FMT_LIFE_BYTE_MASK                 ' programmed inactive: lifecycle 111
+
+CON ' ---- Repairs: free blocks and IDs ----
+
+PRI build_free_maps() : freeBlocks, freeIds | blockAddr, flagClass, blockId
+' Mark, from the last check, each ID an active or an inactive whole block holds, and clear every free
+' block's mark; count the free blocks a repair writes into and the free IDs, 0 to BLOCKS - 1
+'
+' @returns freeBlocks - the erased, cancelled and part-written blocks
+' @returns freeIds - the IDs no active and no inactive whole block holds
+
+' Local Variables:
+' @local blockAddr - the block taken
+' @local flagClass - its class
+' @local blockId - its ID, or the ID counted
+
+    longfill(@idTaken, 0, ID_MAP_LONGS)
+    longfill(@blockTaken, 0, BLOCK_MAP_LONGS)
+    freeBlocks := 0
+    repeat flash.BLOCKS with blockAddr
+        flagClass := flags_of(blockAddr) & FLAG_CLASS_MASK
+        if flagClass == CLASS_ACTIVE or flagClass == CLASS_INACTIVE_WHOLE          ' an inactive whole block may be a fork that names its ID
+            blockId := id_in(first_long_of(blockAddr))
+            idTaken[blockId >> BITMAP_SHIFT] |= 1 << (blockId & BITMAP_BIT_MASK)
+        elseif flagClass == CLASS_ERASED or flagClass == CLASS_CANCELLED or flagClass == CLASS_INACTIVE_PART
+            freeBlocks++
+    freeIds := 0
+    repeat flash.BLOCKS with blockId
+        if (idTaken[blockId >> BITMAP_SHIFT] & (1 << (blockId & BITMAP_BIT_MASK))) == 0
+            freeIds++
+
+PRI take_id() : blockId | scanId
+' Take the lowest free ID, as the driver hands out IDs, and mark it
+'
+' @returns blockId - the ID, or REPAIR_NO_ID when none is free
+
+' Local Variables:
+' @local scanId - the ID tested
+
+    blockId := REPAIR_NO_ID
+    repeat flash.BLOCKS with scanId
+        if (idTaken[scanId >> BITMAP_SHIFT] & (1 << (scanId & BITMAP_BIT_MASK))) == 0
+            idTaken[scanId >> BITMAP_SHIFT] |= 1 << (scanId & BITMAP_BIT_MASK)
+            blockId := scanId
+            quit
+
+CON ' ---- Repairs: mount() ----
+
+PRI mount_repairs() : status, madeCnt | entryIdx, rule, blockAddr
+' Check the flash, then show each block mount() cancels, then mount() and unmount(), when there is any
+'
+' @returns status - SUCCESS, or what check(), mount() or unmount() returned
+' @returns madeCnt - the blocks mount() cancels, each one repair
+
+' Local Variables:
+' @local entryIdx - the violation taken
+' @local rule - its rule
+' @local blockAddr - the block it names, or the block taken
+
+    madeCnt := 0
+    status := check()
+    if status == flash.SUCCESS
+        madeCnt := mount_block_count()
+    if madeCnt > 0
+        DEBUG("REPAIR: mount() cancels ", udec_(madeCnt), " blocks that no whole file holds")
+        repeat (violationTotal <# VIOLATION_ENTRIES) with entryIdx
+            rule, blockAddr, _, _ := violation(entryIdx)
+            if rule == V1_FIELD_RANGE or rule == V2_BLOCK_CRC or rule == V3_TWO_GENERATIONS or rule == V4_UNORDERED_COPIES or rule == V5_BROKEN_CHAIN or rule == V7_UNREACHED_BLOCK
+                DEBUG("REPAIR: V", udec_(rule), " block ", uhex_word_(blockAddr), " cancelled by mount(): ", zstr_(violation_text(rule)))
+        repeat flash.BLOCKS with blockAddr
+            if (flags_of(blockAddr) & (FLAG_CLASS_MASK | FLAG_REACHED_FORK)) == (CLASS_ACTIVE | FLAG_REACHED_FORK)
+                DEBUG("REPAIR: block ", uhex_word_(blockAddr), " of a write never committed cancelled by mount()")
+        status := flash.mount()
+        if status == flash.E_BAD_BLOCKS_REMOVED                                 ' what mount() returns when it cancelled a block
+            status := flash.SUCCESS
+        if status == flash.SUCCESS
+            status := flash.unmount()
+
+CON ' ---- Repairs: V10 ----
+
+PRI name_crc_repairs() : status, madeCnt | passCnt, fileIdx, headAddr
+' Rewrite each head under V10, one at a time, checking the flash before each: the file system is not
+' mounted, and each rewrite changes the tables a check builds
+'
+' @returns status - SUCCESS, or the code that stopped the rewrites
+' @returns madeCnt - the heads rewritten
+
+' Local Variables:
+' @local passCnt - the heads under V10 the first check found: no more rewrites are made
+' @local fileIdx - the file whose head is rewritten
+' @local headAddr - its head
+
+    madeCnt := 0
+    passCnt := 0
+    status := check()
+    if status == flash.SUCCESS
+        passCnt, _ := bad_names()
+    repeat passCnt                                                              ' each pass reads the check before it: the first, or the one after the last rewrite
+        _, fileIdx := bad_names()
+        if fileIdx == REPAIR_NO_FILE
+            quit
+        headAddr := head_of(fileIdx)
+        status := rewrite_head(fileIdx)
+        if status <> flash.SUCCESS
+            DEBUG("LEFT: V10 head ", uhex_word_(headAddr), ": not rewritten, ", zstr_(flash.string_for_error(status)))
+            quit
+        madeCnt++
+        if madeCnt < passCnt
+            status := check()
+            if status <> flash.SUCCESS
+                quit
+
+PRI bad_names() : badCnt, firstIdx | fileIdx
+' Count the files of the file table under V10, and find the first
+'
+' @returns badCnt - the files whose head breaks V10
+' @returns firstIdx - the first of them in the table, or REPAIR_NO_FILE
+
+' Local Variables:
+' @local fileIdx - the file taken
+
+    badCnt := 0
+    firstIdx := REPAIR_NO_FILE
+    repeat fileCount with fileIdx
+        if fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_NAME_BAD
+            if firstIdx == REPAIR_NO_FILE
+                firstIdx := fileIdx
+            badCnt++
+
+PRI rewrite_head(fileIdx) : status | headAddr, bNameless, newAddr
+' Copy a file's head to a free block with its filename CRC computed from its name, or, for a head with
+' no name, with the first free name of the stem: the next lifecycle, its data and its data offset kept
+'
+' @param fileIdx - the file, whose head breaks V10
+' @returns status - SUCCESS, or the code that stopped the rewrite
+
+' Local Variables:
+' @local headAddr - the file's head
+' @local bNameless - TRUE when the head holds no name
+' @local newAddr - the free block the copy is written to
+
+    headAddr := head_of(fileIdx)
+    bNameless := (fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_NAME_NONE) <> 0
+    status := flash.SUCCESS
+    if bNameless
+        status := free_name(@recoveredStem)                                     ' before the head is read: the search reads heads into readBuffer
+    if status == flash.SUCCESS
+        build_free_maps()
+        newAddr := take_block()
+        if newAddr == REPAIR_NO_BLOCK
+            status := flash.E_DRIVE_FULL
+    if status == flash.SUCCESS
+        status := load_block(headAddr)
+    if status == flash.SUCCESS
+        if bNameless == FALSE
+            bytemove(@newName, @readBuffer + FMT_NAME_OFFSET, name_length() + FMT_TERMINATOR_BYTES)
+        put_name(bNameless, FALSE)                                              ' a named head keeps its name area as it is
+        status := program_copy(headAddr, newAddr)
+    if status == flash.SUCCESS
+        if bNameless
+            DEBUG("REPAIR: V10 head ", uhex_word_(headAddr), " holds no name: named ", zstr_(@newName), ", head now at block ", uhex_word_(newAddr))
+        else
+            DEBUG("REPAIR: V10 head ", uhex_word_(headAddr), ": filename CRC rewritten from its name ", zstr_(@newName), ", head now at block ", uhex_word_(newAddr))
+
+PRI program_copy(oldAddr, newAddr) : status | nextLife
+' Write the block in readBuffer, a copy of a block with changes, to a free block in place of the old one,
+' as rename() writes a head: the next lifecycle, its block CRC computed with it, programmed inactive,
+' activated, and the old block cancelled. A cut between the activation and the cancel leaves two copies
+' one generation apart, which mount() resolves by keeping the new one
+'
+' @param oldAddr - the block replaced
+' @param newAddr - the free block written
+' @returns status - SUCCESS, or what raw_write_block() or raw_clear_bits() returned
+
+' Local Variables:
+' @local nextLife - the lifecycle the copy takes: the one after the old block's in the ring
+
+    nextLife := ring_next((readBuffer[0] >> FMT_LIFE_SHIFT) & FMT_LIFE_MASK)
+    seal_block(nextLife, TRUE)
+    status := flash.raw_write_block(newAddr, @readBuffer)
+    if status == flash.SUCCESS
+        status := flash.raw_clear_bits(newAddr, FMT_FIRST_BYTE, ((!nextLife) & FMT_LIFE_MASK) << FMT_LIFE_SHIFT)  ' activate: clear the one zero bit of the lifecycle
+    if status == flash.SUCCESS
+        status := flash.raw_clear_bits(oldAddr, FMT_FIRST_BYTE, FMT_LIFE_BYTE_MASK)    ' cancel the old block: lifecycle 000
+
+PRI ring_next(lifecycle) : nextLife
+' Give the active lifecycle after one in the ring 011, 101, 110, 011, ...
+'
+' @param lifecycle - an active lifecycle
+' @returns nextLife - the one after it
+
+    nextLife := lookupz((lookdownz(lifecycle : FMT_LIFE_FIRST, FMT_LIFE_SECOND, FMT_LIFE_THIRD) + 1) // FMT_RING_SIZE : FMT_LIFE_FIRST, FMT_LIFE_SECOND, FMT_LIFE_THIRD)
+
+PRI take_block() : blockAddr | classIdx, wantClass, scanAddr
+' Take the free block a repair writes, of those build_free_maps() cleared and none taken since: the
+' lowest erased block, else the lowest cancelled block, else the lowest part-written block; and mark it.
+' An inactive, whole block is never taken: it may be a fork
+'
+' @returns blockAddr - the block, or REPAIR_NO_BLOCK when none is free
+
+' Local Variables:
+' @local classIdx - the class tried, in that order
+' @local wantClass - its CLASS_ value
+' @local scanAddr - the block looked at
+
+    blockAddr := REPAIR_NO_BLOCK
+    repeat FREE_CLASSES with classIdx
+        wantClass := lookupz(classIdx : CLASS_ERASED, CLASS_CANCELLED, CLASS_INACTIVE_PART)
+        repeat flash.BLOCKS with scanAddr
+            if (flags_of(scanAddr) & FLAG_CLASS_MASK) == wantClass and (blockTaken[scanAddr >> BITMAP_SHIFT] & (1 << (scanAddr & BITMAP_BIT_MASK))) == 0
+                blockTaken[scanAddr >> BITMAP_SHIFT] |= 1 << (scanAddr & BITMAP_BIT_MASK)
+                blockAddr := scanAddr
+                quit
+        if blockAddr <> REPAIR_NO_BLOCK
+            quit
+
+CON ' ---- Repairs: V9 and V8 ----
+
+PRI rename_repairs() : status, madeCnt | passCnt, headAddr, rule
+' Mount the file system and rename, one at a time, each file under V9, then each under V8, checking the
+' flash before each rename
+'
+' @returns status - SUCCESS, or the code that stopped the renames
+' @returns madeCnt - the files renamed
+
+' Local Variables:
+' @local passCnt - the violations under V8 and V9 the first check found: no more renames are made
+' @local headAddr - the head of the file the violation chosen names
+' @local rule - its rule
+
+    madeCnt := 0
+    passCnt := 0
+    status := check()
+    if status == flash.SUCCESS
+        passCnt := rule_count(V8_DUPLICATE_NAME) + rule_count(V9_FILE_IS_FOLDER)
+    if status == flash.SUCCESS and passCnt > 0
+        status := flash.mount()
+        if status == flash.E_BAD_BLOCKS_REMOVED                                 ' what mount() returns when it cancelled a block
+            status := flash.SUCCESS
+    if status == flash.SUCCESS
+        repeat passCnt
+            status := check()
+            if status <> flash.SUCCESS
+                quit
+            status, headAddr, rule := next_name_fault()
+            if status <> flash.SUCCESS or headAddr == REPAIR_NO_BLOCK
+                quit
+            status := load_block(headAddr)
+            if status <> flash.SUCCESS
+                quit
+            bytemove(@oldName, @readBuffer + FMT_NAME_OFFSET, name_length() + FMT_TERMINATOR_BYTES)
+            status := free_name(@oldName)
+            if status == flash.SUCCESS
+                status := flash.rename(@oldName, @newName)
+            if status <> flash.SUCCESS
+                DEBUG("LEFT: V", udec_(rule), " file ", zstr_(@oldName), ": not renamed, ", zstr_(flash.string_for_error(status)))
+                quit
+            if rule == V9_FILE_IS_FOLDER
+                DEBUG("REPAIR: V9 file ", zstr_(@oldName), " is also a folder of another file's name: renamed ", zstr_(@newName))
+            else
+                DEBUG("REPAIR: V8 two files are named ", zstr_(@oldName), ": the one at the lower head block renamed ", zstr_(@newName))
+            madeCnt++
+
+PRI next_name_fault() : status, headAddr, rule | entryIdx, entryRule, entryAddr, shortestLen
+' Choose the violation the next rename repairs: of those under V9, the file with the shortest name, so a
+' file is renamed before a file that lies under it; with none, the first under V8
+'
+' @returns status - SUCCESS, or the code of a head that could not be read
+' @returns headAddr - the head of the file the violation names, or REPAIR_NO_BLOCK when there is none
+' @returns rule - V9_FILE_IS_FOLDER or V8_DUPLICATE_NAME, or NO_RULE
+
+' Local Variables:
+' @local entryIdx - the violation taken
+' @local entryRule - its rule
+' @local entryAddr - the head it names
+' @local shortestLen - the shortest name of a file under V9 found so far
+
+    status := flash.SUCCESS
+    headAddr := REPAIR_NO_BLOCK
+    rule := NO_RULE
+    shortestLen := FMT_NAME_AREA                                                ' longer than any name
+    repeat (violationTotal <# VIOLATION_ENTRIES) with entryIdx
+        entryRule, entryAddr, _, _ := violation(entryIdx)
+        if entryRule == V9_FILE_IS_FOLDER
+            status := load_block(entryAddr)
+            if status <> flash.SUCCESS
+                quit
+            if name_length() < shortestLen
+                shortestLen := name_length()
+                headAddr := entryAddr
+                rule := V9_FILE_IS_FOLDER
+    if status == flash.SUCCESS and headAddr == REPAIR_NO_BLOCK
+        repeat (violationTotal <# VIOLATION_ENTRIES) with entryIdx
+            entryRule, entryAddr, _, _ := violation(entryIdx)
+            if entryRule == V8_DUPLICATE_NAME
+                headAddr := entryAddr
+                rule := V8_DUPLICATE_NAME
+                quit
+
+CON ' ---- Repairs: names ----
+
+PRI free_name(p_base) : status | suffixNum, readStatus, bFree
+' Put in newName the first free name made from a name by the suffix rule: the name with ~1, ~2, ...
+' appended to its last component. One more candidate is tried than there are files, and each file
+' takes at most one of them, so one is free unless every one has a file for a folder
+'
+' @param p_base - address of the name, which is not newName
+' @returns status - SUCCESS, E_BAD_FILENAME when the folder path leaves no room for a suffix,
+' .. E_FILE_EXISTS when no candidate is free, or the code of a head that could not be read
+
+' Local Variables:
+' @local suffixNum - the suffix number tried
+' @local readStatus - what the test of a candidate returned
+' @local bFree - TRUE when the candidate is free
+
+    status := flash.E_FILE_EXISTS
+    repeat suffixNum from SUFFIX_FIRST to fileCount + SUFFIX_FIRST
+        if suffixed_name(p_base, suffixNum) == FALSE
+            status := flash.E_BAD_FILENAME
+            quit
+        readStatus, bFree := name_is_free()
+        if readStatus <> flash.SUCCESS
+            status := readStatus
+            quit
+        if bFree
+            status := flash.SUCCESS
+            quit
+
+PRI suffixed_name(p_base, suffixNum) : bFormed | baseLen, folderLen, keepLen, digitCnt, numberLeft, charIdx, digitIdx, markIdx
+' Build in newName a name with a suffix: its folder path whole, then as much of its last component as
+' leaves room for "~" and the number within 127 characters, then "~" and the number in decimal
+'
+' @param p_base - address of the name
+' @param suffixNum - the number, 1 or more
+' @returns bFormed - TRUE when it fits; FALSE when the folder path leaves no room for the suffix
+
+' Local Variables:
+' @local baseLen - characters of the name
+' @local folderLen - characters of its folder path, its last "/" included; 0 when it has none
+' @local keepLen - characters of its last component kept
+' @local digitCnt - digits of the number
+' @local numberLeft - the digits of the number not yet counted or written
+' @local charIdx - the character of the name tested for a "/"
+' @local digitIdx - the digit written
+' @local markIdx - the place of the "~" in newName
+
+    baseLen := strsize(p_base)
+    folderLen := 0
+    repeat baseLen with charIdx
+        if BYTE[p_base][charIdx] == FMT_PATH_SEPARATOR
+            folderLen := charIdx + 1                                            ' the folder path ends at the last "/"
+    digitCnt := SUFFIX_MIN_DIGITS
+    numberLeft := suffixNum / SUFFIX_RADIX
+    repeat while numberLeft > 0                                                 ' one pass for each digit after the first
+        digitCnt++
+        numberLeft /= SUFFIX_RADIX
+    keepLen := (baseLen - folderLen) <# (FMT_NAME_MAX - folderLen - SUFFIX_MARK_BYTES - digitCnt)    ' the last component shortened from its end to make room
+    bFormed := keepLen >= 0
+    if bFormed
+        markIdx := folderLen + keepLen
+        bytemove(@newName, p_base, markIdx)
+        newName[markIdx] := SUFFIX_MARK
+        numberLeft := suffixNum
+        repeat digitIdx from digitCnt - 1 to 0                                  ' the last digit first
+            newName[markIdx + SUFFIX_MARK_BYTES + digitIdx] := "0" + numberLeft // SUFFIX_RADIX
+            numberLeft /= SUFFIX_RADIX
+        newName[markIdx + SUFFIX_MARK_BYTES + digitCnt] := FMT_NAME_TERMINATOR
+
+PRI name_is_free() : status, bFree | fileIdx, newLen, scanIdx, charIdx
+' Tell whether the name in newName can be given, against every file the last check found, as the
+' driver's rule for a name a call creates: no file has the name; no file lies under it (the name, a
+' "/" and a character other than "/"); and no folder of it is a file (no part of it that ends before
+' a "/" followed by a character other than "/" is a file's name)
+'
+' @returns status - SUCCESS, or the code of a head that could not be read
+' @returns bFree - TRUE when the name can be given
+
+' Local Variables:
+' @local fileIdx - what find_file() returned
+' @local newLen - characters of the name
+' @local scanIdx - the file whose name is compared
+' @local charIdx - the character of the name tested for a "/"
+
+    status := flash.SUCCESS
+    bFree := FALSE
+    newLen := strsize(@newName)
+    fileIdx := find_file(@newName)
+    if fileIdx <> flash.E_FILE_NOT_FOUND
+        if fileIdx < 0
+            status := fileIdx                                                   ' a head could not be read; at 0 or more a file has the name
+    else
+        bFree := TRUE
+        repeat fileCount with scanIdx                                           ' no file lies under the name
+            if has_name(scanIdx) and (fileTable[scanIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_HAS_FOLDER) <> 0
+                status := load_block(head_of(scanIdx))
+                if status <> flash.SUCCESS
+                    bFree := FALSE
+                    quit
+                if is_folder_split(@readBuffer + FMT_NAME_OFFSET, name_length(), newLen) and name_starts(newLen)  ' its name splits right after newName's characters
+                    bFree := FALSE
+                    quit
+        if bFree
+            repeat newLen with charIdx                                          ' no folder of the name is a file
+                if is_folder_split(@newName, newLen, charIdx)
+                    newName[charIdx] := FMT_NAME_TERMINATOR                     ' the folder: the name up to this "/"
+                    fileIdx := find_file(@newName)
+                    newName[charIdx] := FMT_PATH_SEPARATOR
+                    if fileIdx <> flash.E_FILE_NOT_FOUND
+                        bFree := FALSE
+                        if fileIdx < 0
+                            status := fileIdx
+                        quit
+
+PRI name_starts(prefixLen) : bStarts | charIdx
+' Tell whether the name of the head block in readBuffer starts with the first prefixLen characters of newName
+'
+' @param prefixLen - characters compared
+' @returns bStarts - TRUE when each of them is the same
+
+' Local Variables:
+' @local charIdx - the character compared
+
+    bStarts := TRUE
+    repeat prefixLen with charIdx
+        if BYTE[@readBuffer][FMT_NAME_OFFSET + charIdx] <> newName[charIdx]
+            bStarts := FALSE
+            quit
 
 CON ' ---- License ----
 

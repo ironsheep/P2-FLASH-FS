@@ -1,0 +1,228 @@
+{Spin2_v52}
+'' =================================================================================================
+''
+''   File....... flash_fs_fsck.spin2
+''   Purpose.... Check and repair the flash file system: audit every block raw, repair what the audit
+''               found without deleting any file's data, and audit the flash again
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 03 DEC 2026
+''
+'' =================================================================================================
+''
+'' Using the program
+'' -----------------
+'' Put flash_fs_fsck.spin2, flash_fs_fsck_utility.spin2 and flash_fs.spin2 in one folder, compile with
+'' debug (pnut-ts -d, or FlexSpin with debug), download and open the debug terminal. It changes the
+'' flash: run flash_fs_audit first to see what it would find. It prints, by DEBUG:
+'' -- DRIVER: the driver's version
+'' -- BEFORE: the audit of the flash as found, with the checker's check_full(): the counts of files
+''    and blocks, and each PROBLEM with its rule number V1 to V12, the rule's text, the block's address
+''    and ID, and the name of the file it belongs to
+'' -- REPAIR: each repair, and LEFT: each fault the repair leaves, as the checker's repair() shows them;
+''    a renamed file is shown with its old name and its new one
+'' -- AFTER: the audit again, in the same form
+'' -- FSCK: CLEAN, <n> REPAIRS when the audit after finds no violation, or FSCK: <n> PROBLEMS LEFT,
+''    then END_SESSION
+'' It does not check V11, a change to a block outside the file system.
+''
+'' The repairs: first, before any mount(), a body block on the chains of two files is copied so each
+'' file holds its own, and each copy of a block mount() would cancel among copies it cannot order is
+'' kept as a file of its own, named by appending ~1, ~2, ... to the kept file's name; then mount() for
+'' the blocks it cancels (a bad block, the older of two copies, those copies, a broken file, a block
+'' no file reaches, a write never committed); then, for what mount() does not repair, a
+'' head whose filename CRC does not match its name is rewritten from its name, a head with no name is
+'' named fsck_recovered~1, ~2, ..., and a second file of a name, or a file whose name is also a
+'' folder, is renamed by appending ~1, ~2, ... to the last part of its name. No file's data is
+'' deleted: a fault the repair cannot make that way is left and shown. A flash on which the audit
+'' finds nothing to repair is not written. The file system is left unmounted.
+''
+'' Building the program
+'' --------------------
+'' Build with pnut-ts or FlexSpin only. The checker reads and writes the flash through the driver's raw
+'' block methods, which the driver compiles only when its test symbol is defined, so this program
+'' defines that symbol and exports it to the driver with #pragma exportdef. PNut and the Propeller Tool
+'' have no #pragma exportdef and cannot build it. The image carries the driver's regression controls
+'' too; the program never calls them.
+'' -------------------------------------------------------------------------------------------------
+
+' The driver compiles its raw block methods when this symbol is defined; FlexSpin needs the symbol
+' defined here as well as exported
+#ifdef __FLEXSPIN__
+#define FLASH_FS_INCLUDE_TEST
+#pragma exportdef FLASH_FS_INCLUDE_TEST
+#else
+#pragma exportdef FLASH_FS_INCLUDE_TEST
+#endif
+
+CON ' ---- Configuration ----
+
+    _CLKFREQ        = 320_000_000                                   ' the system clock the driver is tested at
+    FILES_OPEN      = 2                                             ' files open at one time: both declarations take it, so they are one driver
+
+CON ' ---- Report ----
+
+    VERSION_UNIT    = 10                                            ' the driver's version: major * 100 + minor * 10 + patch
+    NO_PROBLEMS     = 0
+    NAME_CHARS_MAX  = fsck.FMT_NAME_AREA - 1                        ' the longest name: 127 characters and its zero
+    FIRST_LONG      = 0                                             ' the long of a block that holds its type
+    PRINT_FIRST     = " "                                           ' the first and last characters a name is shown with
+    PRINT_LAST      = "~"
+    NOT_PRINTABLE   = "?"                                           ' shown for any other byte of a name
+    CLASS_KINDS     = fsck.CLASS_CANCELLED + 1                      ' block classes, CLASS_UNREAD up to CLASS_CANCELLED
+    NAME_TEXT_BYTES = fsck.FMT_NAME_AREA + 1                        ' a name shown, and its zero
+
+OBJ
+    fsck    : "flash_fs_fsck_utility" | MAX_FLASH_BUFFERS = FILES_OPEN      ' the checker, and its repair()
+    flash   : "flash_fs" | MAX_FILES_OPEN = FILES_OPEN                      ' the driver: its version, its error texts and raw_read_block()
+
+DAT ' ---- Report State ----
+
+                        ALIGNL
+    classCounts         LONG    0[CLASS_KINDS]                      ' blocks of each class, as block_class() gives it
+    nameText            BYTE    0[NAME_TEXT_BYTES]                  ' the name being shown
+    textNone            BYTE    "(none)", 0                         ' shown for a block that has no name
+
+PUB main() | status, repairCnt, problemCnt
+'' Audit the file system, repair it, audit it again and report, then end the debug session
+
+' Local Variables:
+' @local status - SUCCESS, or the code of the check or the repair that failed
+' @local repairCnt - the repairs repair() made
+' @local problemCnt - the violations repair() found after its repairs
+
+    DEBUG("FLASH FILE SYSTEM CHECK: audits the flash, repairs it, and audits it again")
+    show_version()
+    DEBUG("NOT CHECKED: V11, a change to a block outside the file system")
+    DEBUG("CHECKING: every block is read, which takes some seconds")
+    status := audit(@"BEFORE")
+    if status == flash.SUCCESS
+        DEBUG("REPAIRING: the file system is unmounted while blocks are written raw")
+        status, repairCnt, problemCnt := fsck.repair()
+        DEBUG("REPAIRS: ", udec_(repairCnt), " made, ", udec_(problemCnt), " problems found after them")
+        if status <> flash.SUCCESS
+            DEBUG("REPAIRS STOPPED: ", sdec_(status), " ", zstr_(flash.string_for_error(status)))
+        status := audit(@"AFTER")
+    if status == flash.SUCCESS
+        if fsck.violation_count() == NO_PROBLEMS
+            DEBUG("FSCK: CLEAN, ", udec_(repairCnt), " REPAIRS")
+        else
+            DEBUG("FSCK: ", udec_(fsck.violation_count()), " PROBLEMS LEFT")
+    else
+        DEBUG("FSCK: NOT DONE, a block could not be read: ", sdec_(status), " ", zstr_(flash.string_for_error(status)))
+    DEBUG(DEBUG_END_SESSION)
+
+PRI audit(pWhen) : status
+' Check the file system with check_full() and show the counts and each violation, each line headed by when it was made
+
+' @param pWhen - address of the word that heads the lines: BEFORE or AFTER
+' @returns status - SUCCESS, or the code of a block that could not be read
+
+    status := fsck.check_full()
+    if status == flash.SUCCESS
+        show_counts(pWhen)
+        show_problems(pWhen)
+
+PRI show_version() | libVersion
+' Show the driver's version as major.minor.patch
+
+' Local Variables:
+' @local libVersion - the driver's version, one decimal digit each for major, minor and patch
+
+    libVersion := flash.version()
+    DEBUG("DRIVER: ", udec_(libVersion / (VERSION_UNIT * VERSION_UNIT)), ".", udec_(libVersion / VERSION_UNIT // VERSION_UNIT), ".", udec_(libVersion // VERSION_UNIT))
+
+PRI show_counts(pWhen) | blockAddr
+' Show how many files the check found and how many blocks it put in each class
+
+' @param pWhen - address of the word that heads the lines
+
+' Local Variables:
+' @local blockAddr - the block counted
+
+    longfill(@classCounts, 0, CLASS_KINDS)
+    repeat flash.BLOCKS with blockAddr
+        classCounts[fsck.block_class(blockAddr)]++
+    DEBUG(zstr_(pWhen), ": FILES: ", udec_(fsck.file_count()), ", LEFTOVERS: ", udec_(fsck.list_count(fsck.LIST_INACTIVE)))
+    DEBUG(zstr_(pWhen), ": BLOCKS: ", udec_(flash.BLOCKS), " in all, ", udec_(classCounts[fsck.CLASS_ERASED]), " erased, ", udec_(classCounts[fsck.CLASS_ACTIVE]), " active, ", udec_(classCounts[fsck.CLASS_CANCELLED]), " cancelled, ", udec_(classCounts[fsck.CLASS_INACTIVE_WHOLE] + classCounts[fsck.CLASS_INACTIVE_PART]), " inactive")
+    DEBUG(zstr_(pWhen), ": PROBLEMS: ", udec_(fsck.violation_count()))
+
+PRI show_problems(pWhen) | problemCnt, entryIdx, rule, blockAddr, blockId, groupAddr
+' Show each violation the check listed: its rule and the rule's text, its block, the block's ID and the file it belongs to
+
+' @param pWhen - address of the word that heads the lines
+
+' Local Variables:
+' @local problemCnt - violations the check found, those in its list and any beyond it
+' @local entryIdx - the violation shown
+' @local rule - the rule it breaks
+' @local blockAddr - the block it names
+' @local blockId - that block's ThisID, as read
+' @local groupAddr - the head of the file it belongs to
+
+    problemCnt := fsck.violation_count()
+    repeat (problemCnt <# fsck.VIOLATION_ENTRIES) with entryIdx
+        rule, blockAddr, blockId, groupAddr := fsck.violation(entryIdx)
+        read_head_name(groupAddr)
+        DEBUG(zstr_(pWhen), ": PROBLEM: V", udec_(rule), ", ", zstr_(fsck.violation_text(rule)), ", block ", uhex_word_(blockAddr), ", ID ", udec_(blockId), ", file ", zstr_(@nameText))
+    if problemCnt > fsck.VIOLATION_ENTRIES
+        DEBUG(zstr_(pWhen), ": PROBLEM: ", udec_(problemCnt - fsck.VIOLATION_ENTRIES), " more are in the count but not listed")
+
+PRI read_head_name(blockAddr) | pBlock, nameLen, charIdx, charValue
+' Read a block raw and put its name in nameText, each byte outside " " to "~" shown as "?"; the text "(none)" when the block is not a head or holds no name
+
+' @param blockAddr - the block's address in the file system; a negative value is no block
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or the code of the read that failed
+' @local nameLen - characters put in nameText
+' @local charIdx - the byte of the name area taken
+' @local charValue - that byte
+
+    nameLen := 0
+    if blockAddr >= 0
+        pBlock := flash.raw_read_block(blockAddr)
+        if pBlock >= 0 and (LONG[pBlock][FIRST_LONG] & fsck.FMT_TYPE_BODY) == 0
+            repeat NAME_CHARS_MAX with charIdx
+                charValue := BYTE[pBlock][fsck.FMT_NAME_OFFSET + charIdx]
+                if charValue == 0
+                    quit
+                if charValue >= PRINT_FIRST and charValue <= PRINT_LAST
+                    nameText[charIdx] := charValue
+                else
+                    nameText[charIdx] := NOT_PRINTABLE
+                nameLen++
+    nameText[nameLen] := 0
+    if nameLen == 0
+        bytemove(@nameText, @textNone, strsize(@textNone) + 1)
+
+CON ' ---- License ----
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

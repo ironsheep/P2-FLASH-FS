@@ -66,13 +66,14 @@
 # compat program. fixtures/ is outside the RT_*.spin2 glob. The manifest carries the populator's
 # md5 and size on the compat program's line (fixture=<md5>:<size>).
 #
-# Root utilities: flash_fs_audit.spin2, at the repository root, is a program for users, not a test. A
-# default --compile-only run compiles it after the test programs, from the root so that it takes the
-# shipped flash_fs.spin2 and flash_fs_fsck_utility.spin2 beside it, with `-d -I . -I ..` and no -D: it
-# defines and exports FLASH_FS_INCLUDE_TEST itself, and the compile proves it does. The result is counted
-# in the TOTAL line and listed in the manifest as flash_fs_audit.spin2 (options drivertag=- settag=-
-# defines=-), so --prebuilt checks its image with the others. Run and --prebuilt runs never download or
-# run it. A run that names programs, or builds against a generated driver, does not compile it.
+# Root utilities: flash_fs_audit.spin2 and flash_fs_fsck.spin2, at the repository root, are programs
+# for users, not tests. A default --compile-only run compiles each after the test programs, from the
+# root so that it takes the shipped flash_fs.spin2 and flash_fs_fsck_utility.spin2 beside it, with
+# `-d -I . -I ..` and no -D: each defines and exports FLASH_FS_INCLUDE_TEST itself, and the compile
+# proves it does. Each is counted in the TOTAL line and listed in the manifest under its own name
+# (options drivertag=- settag=- defines=-), so --prebuilt checks its image with the others. Run and
+# --prebuilt runs never download or run them. A run that names programs, or builds against a
+# generated driver, does not compile them.
 #
 # Manifest: build/bin/MANIFEST.md5 holds one tab-separated line per image: md5, size in bytes,
 # program, options (drivertag=, settag=, defines=, and fixture= where it applies). --compile-only
@@ -114,7 +115,7 @@ FIXTURE_LOG="$V14DIR/populate_v14.log"
 COMPAT="RT_read_circular_compat_tests.spin2"
 MANIFEST="$BINDIR/MANIFEST.md5"
 # the utilities at the repository root that a default --compile-only run compiles; none is ever run
-ROOT_UTILS=("flash_fs_audit.spin2")
+ROOT_UTILS=("flash_fs_audit.spin2" "flash_fs_fsck.spin2")
 
 MODE=""
 TIMEOUT=600
