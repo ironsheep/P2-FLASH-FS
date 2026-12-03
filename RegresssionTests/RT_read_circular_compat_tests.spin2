@@ -34,7 +34,24 @@ CON
     CIRCULAR_LEN_IN_BYTES    = RECORD_LEN * 8                       ' 8_192 bytes
     OLD_FORMAT_READ_RECORDS  = 2                                    ' records read before the relative seek checks
 
+    ' the on-flash head block, as the format specification gives it, independent of the driver's own names
+    HEAD_CRC_WORD_INDEX      = 1                                    ' the long at $004 of a head block: the filename CRC word
+    HEAD_NAME_OFFSET         = $008                                 ' the filename starts at $008 of a head block
+    CRC19_POLYNOMIAL         = $B5827                               ' filename CRC of a head block: the CRC19 in bits 31..12 of the word
+    CRC19_REVERSE_BITS       = 19
+    CRC19_MASK               = $FFFFF                               ' the 20 bits a CRC19 fills
+    CRC32_POLYNOMIAL         = $AD0424F3                            ' filename CRC of an old head block: the whole word, terminator included
+    CRC32_REVERSE_BITS       = 31
+    FIRST_APPENDED_RECORD    = 9                                    ' the 8 records the populator wrote to the file the grow cases take fill the limit
+    GROWN_RECORD_COUNT       = 2                                    ' records appended past the limit
+    TOTAL_RECORDS_AFTER_GROW = FIRST_APPENDED_RECORD + GROWN_RECORD_COUNT - 1
+    A1_RECORDS               = 6                                    ' records the populator wrote to the file the rename case takes
+
 DAT
+
+    renamedA1           BYTE                    "rw0KB-A1-renamed.bin", 0
+    renamedA2           BYTE                    "rw0KB-A2-renamed.bin", 0
+    sigList             LONG                    0[flash.MAX_FILE_LEN_IN_BLOCKS * 2]
 
     testfileA1          BYTE                    "rw0KB-A1-blocks.bin", 0
     testfileA2          BYTE                    "rw0KB-A2-blocks.bin", 0
@@ -222,6 +239,16 @@ PUB go()
     utils.startTestGroup(@"Relative seek in an old format circular file")
     testOldFormatRelativeSeek(@testfileD2, 20)
 
+    ' the cases below change files the cases above read, so they run after every one of those
+    utils.startTestGroup(@"rename() of a file whose head block holds the CRC32 of its name")
+    testRenameOldFormatHead()
+
+    utils.startTestGroup(@"A circular file whose head block holds the CRC32 of its name, grown past its limit")
+    testTrimOldFormatHead()
+
+    utils.startTestGroup(@"rename() of a trimmed circular file")
+    testRenameTrimmedHead()
+
     utils.startTest(@"Unmount Flash")
     status := flash.unmount()                                                                  ' Comment out this line to not erase all files
     utils.evaluateResultNegError(status, flash.SUCCESS)
@@ -375,6 +402,157 @@ PRI testOldFormatRelativeSeek(pFilename, totalRecordsWritten) | oldHandle, bytes
     else
         status := oldHandle
     utils.evaluateResultNegError(status, flash.SUCCESS)
+
+PRI specCrc19(pFilename) : crc19
+' Return the filename CRC of a head block as the format specification gives it: GETCRC over the name, 20 bits.
+'
+' @param pFilename - address of zstring with the file name
+' @returns crc19 - the 20 bit CRC
+
+    crc19 := getcrc(pFilename, CRC19_POLYNOMIAL rev CRC19_REVERSE_BITS, strsize(pFilename)) & CRC19_MASK
+
+PRI specCrc32(pFilename) : crc32
+' Return the filename CRC word of an old head block as the format specification gives it: GETCRC over the name and its terminator.
+'
+' @param pFilename - address of zstring with the file name
+' @returns crc32 - the 32 bit CRC
+
+    crc32 := getcrc(pFilename, CRC32_POLYNOMIAL rev CRC32_REVERSE_BITS, strsize(pFilename) + 1)
+
+PRI rawHeadWord(pFilename) : headWord, nameMatches | sigCount, headAddr, pBlock
+' Read the head block of a file straight from the flash and return its filename CRC word, and whether the name held at $008 is the file's name.
+'
+' @param pFilename - address of zstring with the file name
+' @returns headWord - the long at $004 of the head block, 0 when the block could not be read
+' @returns nameMatches - TRUE when the name at $008 of the head block is pFilename
+' @local sigCount - longs the signature list holds
+' @local headAddr - the block address of the head block
+' @local pBlock - address of the block read, or a negative error code
+
+    headWord := 0
+    nameMatches := FALSE
+    sigCount := flash.TEST_getFileBlockSignatures(pFilename, @sigList)
+    if sigCount > 0
+        headAddr := flash.TEST_getBlockAddressForId(LONG[@sigList][0].[19..8], -1)     ' the block ID of the head, then the address its block is at
+        pBlock := flash.raw_read_block(headAddr)
+        if pBlock > 0
+            headWord := LONG[pBlock][HEAD_CRC_WORD_INDEX]
+            nameMatches := strcomp(pFilename, pBlock + HEAD_NAME_OFFSET)
+
+PRI appendRecords(pFilename, firstRecordNbr, recordCount) | appendHandle, recordNbr, wrLength
+' Append records to a circular file, with the circular limit every case here uses, and close it.
+'
+' @param pFilename - address of zstring with the file name
+' @param firstRecordNbr - number of the first record to write
+' @param recordCount - records to write
+' @local appendHandle - handle of the file being written
+' @local recordNbr - number of the record being written
+' @local wrLength - bytes the latest write returned
+
+    utils.startTest(@"Open circular file for append")
+    appendHandle := flash.open_circular(pFilename, "a", CIRCULAR_LEN_IN_BYTES)
+    utils.evaluateHandle(appendHandle, @"open_circular(,'a')")
+
+    utils.startTest(@"Append records")
+    utils.setCheckCountPerTest(recordCount)
+    if appendHandle >= utils.FIRST_HANDLE
+        repeat recordNbr from firstRecordNbr to firstRecordNbr + recordCount - 1
+            recordID := recordNbr
+            bytefill(@recordData, $40 + recordNbr, RECORD_DATA_LEN)
+            recordCRC := utils.record_crc(@record, RECORD_LEN)
+            wrLength := flash.write(appendHandle, @record, RECORD_LEN)
+            utils.evaluateSubValue(wrLength, @"write() of a record", RECORD_LEN)
+    else
+        repeat recordCount
+            utils.evaluateSubValue(appendHandle, @"usable handle", utils.FIRST_HANDLE)
+
+    utils.startTest(@"Close appended file")
+    if appendHandle >= utils.FIRST_HANDLE
+        status := utils.closeHandle(appendHandle)
+    else
+        status := appendHandle
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+PRI testRenameOldFormatHead() | headWord, nameMatches
+' Rename a file whose head block holds the CRC32 of its name in its whole filename CRC word: the head block of the new name holds the CRC19 of the new name in bits 31..12 and no data offset, and every byte of the file is still there.
+
+    utils.startTest(@"head block word is the CRC32 of the name before the rename")
+    utils.setCheckCountPerTest(2)
+    headWord, nameMatches := rawHeadWord(@testfileA1)
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC32 of the name and its terminator", specCrc32(@testfileA1))
+    utils.evaluateSubValue(nameMatches, @"name at $008 is the file name", TRUE)
+
+    utils.startTest(@"rename()")
+    status := flash.rename(@testfileA1, @renamedA1)
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    utils.startTest(@"head block of the new name, read raw")
+    utils.setCheckCountPerTest(2)
+    headWord, nameMatches := rawHeadWord(@renamedA1)
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC19 of the new name in bits 31..12 and a data offset of 0", specCrc19(@renamedA1) << 12)
+    utils.evaluateSubValue(nameMatches, @"name at $008 is the new name", TRUE)
+
+    utils.startTest(@"the file is found by its new name only")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(flash.exists(@renamedA1), @"exists(new name)", TRUE)
+    utils.evaluateSubValue(flash.exists(@testfileA1), @"exists(old name)", FALSE)
+
+    utils.startTest(@"length of the renamed file")
+    bValue := flash.file_size(@renamedA1)
+    utils.evaluateSingleValue(bValue, @"file_size()", A1_RECORDS * RECORD_LEN)
+
+    utils.testVerifyRecords(@renamedA1, A1_RECORDS, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' every byte of the file
+
+PRI testTrimOldFormatHead() | headWord, nameMatches
+' Grow a circular file whose head block holds the CRC32 of its name past its limit: after the trim its head block holds the CRC19 of its name in bits 31..12, so a lookup by name finds it, and it holds the last limit bytes written.
+
+    utils.startTest(@"head block word is the CRC32 of the name before the file grows")
+    utils.setCheckCountPerTest(2)
+    headWord, nameMatches := rawHeadWord(@testfileA2)
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC32 of the name and its terminator", specCrc32(@testfileA2))
+    utils.evaluateSubValue(nameMatches, @"name at $008 is the file name", TRUE)
+
+    appendRecords(@testfileA2, FIRST_APPENDED_RECORD, GROWN_RECORD_COUNT)
+
+    utils.startTest(@"head block after the trim, read raw")
+    utils.setCheckCountPerTest(2)
+    headWord, nameMatches := rawHeadWord(@testfileA2)
+    utils.evaluateSubValue(headWord.[31..12], @"bits 31..12 of the long at $004 are the CRC19 of the name", specCrc19(@testfileA2))
+    utils.evaluateSubValue(nameMatches, @"name at $008 is the file name", TRUE)
+
+    utils.startTest(@"the trimmed file is found by name")
+    utils.evaluateSingleValue(flash.exists(@testfileA2), @"exists()", TRUE)
+
+    utils.startTest(@"length of the trimmed file")
+    bValue := flash.file_size(@testfileA2)
+    utils.evaluateSingleValue(bValue, @"file_size()", CIRCULAR_LEN_IN_BYTES)
+
+    utils.testVerifyRecords(@testfileA2, TOTAL_RECORDS_AFTER_GROW, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' the last limit bytes written
+
+PRI testRenameTrimmedHead() | headWord, nameMatches, dataOffset
+' Rename the trimmed circular file the case before leaves: its head block keeps its data offset and gets the CRC19 of the new name in bits 31..12.
+'
+' @local headWord - the long at $004 of a head block
+' @local nameMatches - TRUE when the name held in the head block is the file's name
+' @local dataOffset - the data offset of the head block before the rename
+
+    utils.startTest(@"trimmed head block has a data offset")
+    utils.setCheckCountPerTest(1)
+    headWord, nameMatches := rawHeadWord(@testfileA2)
+    dataOffset := headWord.[11..0]
+    utils.evaluateSubValue(dataOffset <> 0, @"data offset in bits 11..0 of the long at $004 is not 0", TRUE)
+
+    utils.startTest(@"rename()")
+    status := flash.rename(@testfileA2, @renamedA2)
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    utils.startTest(@"head block of the new name, read raw")
+    utils.setCheckCountPerTest(2)
+    headWord, nameMatches := rawHeadWord(@renamedA2)
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC19 of the new name in bits 31..12 and the data offset", (specCrc19(@renamedA2) << 12) | dataOffset)
+    utils.evaluateSubValue(nameMatches, @"name at $008 is the new name", TRUE)
+
+    utils.testVerifyRecords(@renamedA2, TOTAL_RECORDS_AFTER_GROW, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' the file holds the same last limit bytes
 
 CON { license }
 
