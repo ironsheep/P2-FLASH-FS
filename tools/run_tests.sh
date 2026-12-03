@@ -173,6 +173,9 @@ for d in ${DEFINES[@]+"${DEFINES[@]}"}; do
     DEFARGS+=(-D "$d")
     SETTAG="${SETTAG:+$SETTAG.}$d"
 done
+# The regression controls and raw block methods compile only with FLASH_FS_INCLUDE_TEST;
+# every program here needs them, so every compile defines it (not part of the log tag).
+DEFARGS+=(-D FLASH_FS_INCLUDE_TEST)
 
 # ---- generate the hook-enabled copy -------------------------------------------------
 n=$(grep -c "$MARKER" "$DRIVER")

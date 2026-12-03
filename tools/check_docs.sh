@@ -4,7 +4,8 @@
 # describe it. Shell tools only (bash, awk, sed, grep).
 #
 # Checks, each reported under its own heading:
-#   1. every PUB signature in flash_fs.spin2 (TEST_ methods excluded) against the
+#   1. every PUB signature in flash_fs.spin2 (TEST_ methods excluded; the raw_ methods of the
+#      FLASH_FS_INCLUDE_TEST region are included) against the
 #      flash_fs.txt interface list and the per-method headings; locals after the `|`
 #      are not part of the public signature and are ignored
 #   2. the E_* codes in the driver's CON against the string_for_error cases (and that
@@ -103,13 +104,24 @@ fi
 PROD="$(mktemp)" || die 3 "cannot create a temporary file"
 trap 'rm -f "$PROD"' EXIT
 
-# The regression-test block (from the REMOVE BEFORE FLIGHT line to the end) ships commented out
-# and is not part of the public interface, so checks 1-3 read only the lines before it.
-MARKER_LINE="$(grep -n 'REMOVE BEFORE FLIGHT' "$DRIVER" | head -n 1 | cut -d: -f1)"
-if [[ -n "$MARKER_LINE" ]]; then
-    head -n "$((MARKER_LINE - 1))" "$DRIVER" > "$PROD"
+# The test region (from the `#ifdef FLASH_FS_INCLUDE_TEST` line to its #endif) is compiled only when
+# that symbol is defined. Its constants and its TEST_ methods are not part of the public interface,
+# so checks 2 and 3 read only the lines before it. Its raw methods are: check 1 reads every PUB of
+# the driver, region included, and leaves out the TEST_ methods. A driver without the #ifdef region
+# has the older block that begins at the REMOVE BEFORE FLIGHT line, which ships commented out and
+# is cut off the same way, PUBs and all.
+REGION_LINE="$(grep -n -i '^#ifdef[[:space:]]\+FLASH_FS_INCLUDE_TEST' "$DRIVER" | head -n 1 | cut -d: -f1)"
+PUBSRC="$PROD"
+if [[ -n "$REGION_LINE" ]]; then
+    head -n "$((REGION_LINE - 1))" "$DRIVER" > "$PROD"
+    PUBSRC="$DRIVER"
 else
-    cp "$DRIVER" "$PROD"
+    MARKER_LINE="$(grep -n 'REMOVE BEFORE FLIGHT' "$DRIVER" | head -n 1 | cut -d: -f1)"
+    if [[ -n "$MARKER_LINE" ]]; then
+        head -n "$((MARKER_LINE - 1))" "$DRIVER" > "$PROD"
+    else
+        cp "$DRIVER" "$PROD"
+    fi
 fi
 
 echo ""
@@ -174,7 +186,7 @@ echo ""
 echo "== 1. PUB signatures: $DRIVER vs $APITXT"
 declare -A DSIG
 DORDER=()
-load_sigs DSIG DORDER < <(grep -E '^PUB ' "$PROD" | grep -v -E '^PUB[[:space:]]+TEST_')
+load_sigs DSIG DORDER < <(grep -E '^PUB ' "$PUBSRC" | grep -v -E '^PUB[[:space:]]+TEST_')
 [[ ${#DORDER[@]} -gt 0 ]] || drift "no PUB found in $DRIVER"
 sigs_vs_txt DSIG DORDER "$APITXT" driver
 

@@ -4940,9 +4940,14 @@ PRI flash_receive(p_buffer, count) | rx_byte
     END
 
 {   ' REMOVE BEFORE FLIGHT: uncomment this line before commit to git, and release!!!
+'}
+
+#ifdef FLASH_FS_INCLUDE_TEST
 
 ' ----------------------------------------------------------------------------------------------
-'   these methods are for regression testing only - they are not used in production code
+'   everything from here to the #endif is compiled only when FLASH_FS_INCLUDE_TEST is defined
+'   (pnut-ts -D FLASH_FS_INCLUDE_TEST, FlexSpin -DFLASH_FS_INCLUDE_TEST): the raw block methods
+'   and the controls that regression testing uses. The driver never calls any of them.
 
 CON { constants exposed for regression testing }
 
@@ -4978,6 +4983,136 @@ DAT { regression testing buffers and such }
    block2ForUser        BYTE    0[4096]
 
 
+CON { raw block access }
+
+
+PUB raw_read_block(block_address) : p_buffer | status
+'' RAW ACCESS: read one block of the file system straight from the flash, as the chip holds it
+''
+'' This reads the flash directly and uses none of the driver's tables, so it works whether or not the file
+'' system is mounted; the lock is created here if no cog has created it yet. The block is read into a buffer
+'' shared by every method of this section that returns a block, so this method is for use by one cog at a
+'' time: the returned buffer is valid only until the next such call from any cog.
+''
+'' @param block_address - the block offset within the file system
+'' @returns p_buffer - address of a 4KB buffer containing the block, or a negative error code:
+'' .. E_TEST_BAD_BLOCK_ARG if block_address is outside 0..BLOCKS-1 (nothing is sent to the flash),
+'' .. E_NO_LOCK_AVAIL if the lock could not be created
+
+' Local Variables:
+' @local status - SUCCESS, or the reason the block was not read
+
+    status := SUCCESS
+    if block_address < 0 or block_address > BLOCKS - 1                         ' refuse an address outside the file system
+        status := E_TEST_BAD_BLOCK_ARG
+    elseif fsLock == -1                                                         ' don't acquire lock if already have it
+        status := setup_semaphore()
+
+    if status == SUCCESS
+        repeat while locktry(fsLock) == 0                                       ' lock for exlusive use
+
+        flash_read_block_addr(block_address, @blockForUser, $000, BLOCK_SIZE - 1) ' read the whole block into the buffer
+        status := release_lock(status)                                          ' release the lock, we're done with it
+        p_buffer := @blockForUser
+    else
+        p_buffer := status
+
+    LONG[@errorCode][cogid()] := status
+
+
+PUB raw_write_block(block_address, p_image) : status | pageIndex
+'' RAW ACCESS: erase one block of the file system and program it with the 4,096 bytes at p_image, exactly
+''
+'' No lifecycle and no CRC is installed: the block holds the image byte for byte, so the caller builds both,
+'' and a block whose lifecycle field is not %111 is active as soon as it is written. The image is not changed.
+'' Only the flash changes: the driver's tables are not updated, so call this while the file system is NOT
+'' mounted and let the next can_mount() or mount() read the result. The lock is created here if no cog has
+'' created it yet. The block address is checked before any flash command is sent, so no call can write
+'' below the file system or past its end.
+''
+'' A flash wait that times out raises the device fault and stops the programming there, so no later page is
+'' sent and the block is left erased or part programmed; mount() and format() clear the fault. Called while
+'' the file system is mounted, such a call takes the fault exit and returns E_FLASH_TIMEOUT with the file
+'' system unmounted.
+''
+'' @param block_address - the block offset within the file system
+'' @param p_image - address of the 4KB image to program
+'' @returns status - SUCCESS (0) if the block was programmed, E_TEST_BAD_BLOCK_ARG if block_address is
+'' .. outside 0..BLOCKS-1 (nothing is sent to the flash), E_FLASH_TIMEOUT if a flash wait timed out, or
+'' .. E_NO_LOCK_AVAIL if the lock could not be created
+
+' Local Variables:
+' @local pageIndex - index [0-15] of the 256-byte page within the 4KB block
+
+    status := SUCCESS
+    if block_address < 0 or block_address > BLOCKS - 1                         ' refuse an address outside the file system
+        status := E_TEST_BAD_BLOCK_ARG
+    elseif fsLock == -1                                                         ' don't acquire lock if already have it
+        status := setup_semaphore()
+
+    if status == SUCCESS
+        repeat while locktry(fsLock) == 0                                       ' lock for exlusive use
+
+        flash_command($06, 1)                                                   ' enable write
+        flash_command($20 | (FIRST_BLOCK + block_address) << 20, 4)             ' erase 4KB block
+        status := flash_wait()                                                  ' wait for erasure to complete; a timeout sends no page
+        if status == SUCCESS
+            repeat 16 with pageIndex                                            ' program 16 pages within 4KB block
+                flash_command($06, 1)                                           ' enable write
+                flash_command($02 | (FIRST_BLOCK + block_address) << 20 | pageIndex << 16, 4) ' program
+                flash_send(p_image + pageIndex << 8, 256)                       ' send 256 bytes
+                status := flash_wait()                                          ' wait for programming to complete..
+                if status <> SUCCESS
+                    quit                                                        ' ..a timeout sends no further page
+        status := release_lock(status)                                          ' release the lock, we're done with it
+
+    LONG[@errorCode][cogid()] := status
+
+
+PUB raw_clear_bits(block_address, offset, mask) : status | BYTE clearedByte
+'' RAW ACCESS: clear bits of one byte of one block of the file system, straight on the flash
+''
+'' The one byte at offset in the block is programmed with the bits of mask cleared; every other bit of it stays
+'' as it is, because a flash program can only clear bits, never set them. Only the flash changes: the driver's
+'' tables are not updated, so call this while the file system is NOT mounted. The lock is created here if no
+'' cog has created it yet. The block address and the offset are checked before any flash command is sent, so
+'' no call can write below the file system or past its end.
+''
+'' A flash wait that times out raises the device fault; called while the file system is mounted, such a call
+'' takes the fault exit and returns E_FLASH_TIMEOUT with the file system unmounted.
+''
+'' @param block_address - the block offset within the file system
+'' @param offset - the offset of the byte in the block, 0..BLOCK_SIZE-1
+'' @param mask - the bits to clear: each 1 bit among the low eight clears that bit of the byte
+'' @returns status - SUCCESS (0) if the byte was programmed, E_TEST_BAD_BLOCK_ARG if block_address is outside
+'' .. 0..BLOCKS-1 or offset is outside 0..BLOCK_SIZE-1 (nothing is sent to the flash), E_FLASH_TIMEOUT if the
+'' .. flash wait timed out, or E_NO_LOCK_AVAIL if the lock could not be created
+
+' Local Variables:
+' @local clearedByte - the byte sent: every bit set but those of mask
+
+    status := SUCCESS
+    if block_address < 0 or block_address > BLOCKS - 1                         ' refuse an address outside the file system
+        status := E_TEST_BAD_BLOCK_ARG
+    elseif offset < 0 or offset > BLOCK_SIZE - 1                               ' refuse an offset that would address another block
+        status := E_TEST_BAD_BLOCK_ARG
+    elseif fsLock == -1                                                         ' don't acquire lock if already have it
+        status := setup_semaphore()
+
+    if status == SUCCESS
+        repeat while locktry(fsLock) == 0                                       ' lock for exlusive use
+
+        clearedByte := !mask                                                    ' a 0 bit programs that bit, a 1 bit leaves it as it is
+        flash_command($06, 1)                                                   ' enable write
+        flash_command($02 | (FIRST_BLOCK + block_address) << 20 | offset << 8, 4) ' program the one byte
+        flash_send(@clearedByte, 1)
+        if flash_wait() <> SUCCESS                                              ' a timeout raises the device fault
+            status := E_FLASH_TIMEOUT
+        status := release_lock(status)                                          ' release the lock, we're done with it
+
+    LONG[@errorCode][cogid()] := status
+
+
 CON { methods supporting regression testing }
 
 
@@ -4995,19 +5130,17 @@ PUB TEST_count_file_bytes(p_filename) : bytes_used, bytes_free, block_count | si
   'debug("TEST_count_file_bytes() ENTRY")
 
   ifnot fsMounted
-    return (LONG[@errorCode][cogid()] := E_NOT_MOUNTED), 0, 0
-
-  repeat while locktry(fsLock) == 0                                             ' lock for exlusive use
-
-  LONG[@errorCode][cogid()] := SUCCESS
-  if signature := get_file_head_signature(p_filename)                           'does file exist?
-    'debug("* have signature")
-    bytes_used, bytes_free, block_count := count_file_bytes(signature.[19..8], head_data_start_of_format(signature.[19..8], signature.[2] == 0))
+    bytes_used := (LONG[@errorCode][cogid()] := E_NOT_MOUNTED)
   else
-    bytes_used := (LONG[@errorCode][cogid()] := E_FILE_NOT_FOUND)
-  'debug("TEST_count_file_bytes() EXIT")
+    repeat while locktry(fsLock) == 0                                           ' lock for exlusive use
 
-  lockrel(fsLock)                                                               ' release the lock, we're done with it
+    LONG[@errorCode][cogid()] := SUCCESS
+    if signature := get_file_head_signature(p_filename)                         'does file exist?
+      bytes_used, bytes_free, block_count := count_file_bytes(signature.[19..8], head_data_start_of_format(signature.[19..8], signature.[2] == 0))
+    else
+      bytes_used := (LONG[@errorCode][cogid()] := E_FILE_NOT_FOUND)
+
+    lockrel(fsLock)                                                             ' release the lock, we're done with it
 
 
 PUB TEST_getHead4kBlock(p_filename) : p_buffer | signature
@@ -5303,13 +5436,11 @@ PUB TEST_filename_for_handle(handle) : pStr
   handle := handle_index(handle)                                                'from here on handle is the index in the handle tables
   ifnot fsMounted
     LONG[@errorCode][cogid()] := E_NOT_MOUNTED
-    return 0
   elseif handle < 0 or handle > MAX_FILES_OPEN - 1
     LONG[@errorCode][cogid()] := E_BAD_HANDLE
-    return 0
-
-  LONG[@errorCode][cogid()] := SUCCESS
-  pStr := @hFilename + handle * FILENAME_SIZE
+  else
+    LONG[@errorCode][cogid()] := SUCCESS
+    pStr := @hFilename + handle * FILENAME_SIZE
 
 
 PUB TEST_enableRTdebug()
@@ -5772,16 +5903,16 @@ pri TEST_trace_n_set(block_address, set, pFileBlocks) : valid, lenLongs | signat
       'debug("tfsf() - OK complete file")
       LONG[pFileBlocks][lenLongs++] := 0
       valid := true
-      return
+      quit
     block_id := signature.[31..20]                                              'get "next" ID from this full block
     ifnot field[IDValid][block_id]                                              'if ID invalid (bit == 0), error!, return false
       'debug("tfsf() - BAD next ID is bad")
-      return
+      quit
     block_address := field[IDToBlock][block_id]                                 'get address of block having this ID
     flash_read_block_addr(block_address, @signature, $000, $007)                'read first long of "next" block
     ifnot signature.[1]                                                         'if "next" is head block, error!, return false
       'debug("tfsf() - BAD head within file")
-      return
+      quit
     LONG[pFileBlocks][lenLongs++] := block_address
     LONG[pFileBlocks][lenLongs++] := signature[0]
     LONG[pFileBlocks][lenLongs++] := signature[1]
@@ -5790,7 +5921,7 @@ pri TEST_trace_n_set(block_address, set, pFileBlocks) : valid, lenLongs | signat
 
 
 ' ----------------------------------------------------------------------------------------------
-'}
+#endif
 
 CON ' --- Technical Details ---
 

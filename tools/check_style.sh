@@ -62,7 +62,7 @@ declare -A SCOPE=(
     [2.1.4]="single-letter-plus-digit names (h1, h2) in method signatures"
     [2.4]="a local CON constant whose name an OBJ-declared tracked object already defines (constants marked user-overridable excepted)"
     [3.1]="{Spin2_v##} only on line 1; the first CON, OBJ, DAT/VAR and PUB blocks appear in guide order (a DAT/VAR block that first appears after the methods is allowed by 3.4)"
-    [3.2]="no PUB method after the first PRI"
+    [3.2]="no PUB method after the first PRI (the FLASH_FS_INCLUDE_TEST region, which follows the private methods, excepted)"
     [4.1]="'' doc comment inside CON/DAT/VAR/OBJ/PRI blocks or on a PUB @local line; {{ }} outside the license footer"
     [4.2]="a '' header block at line 1 (line 2 after a directive) naming File, Purpose, Author(s), E-mail, Started and Updated"
     [4.2.1]="file ends with a CON line plus {{ }} block containing the repo LICENSE text (copyright holder and year included)"
@@ -263,16 +263,20 @@ sub analyse {
     my ($f) = @_;
     my @raw = slurp($f);
     my ($code, $cm, $blocks) = strip_comments(@raw);
-    my (@sec, @iskw);
-    my $cur = '';
+    my (@sec, @iskw, @inreg);
+    my ($cur, $inreg) = ('', 0);
     for my $i (0 .. $#raw) {
+        # the test region: from `#ifdef FLASH_FS_INCLUDE_TEST` to its `#endif`, compiled only with that symbol
+        $inreg = 1 if $code->[$i] =~ /^#ifdef\s+FLASH_FS_INCLUDE_TEST\b/i;
+        $inreg[$i] = $inreg;
+        $inreg = 0 if $inreg && $code->[$i] =~ /^#endif\b/i;
         if ($code->[$i] =~ /^(con|dat|var|obj|pub|pri)(?=\s|$)/i) {
             $cur = uc $1;
             $iskw[$i] = $cur;
         }
         $sec[$i] = $cur;
     }
-    return { raw => \@raw, code => $code, cm => $cm, blocks => $blocks, sec => \@sec, iskw => \@iskw };
+    return { raw => \@raw, code => $code, cm => $cm, blocks => $blocks, sec => \@sec, iskw => \@iskw, inreg => \@inreg };
 }
 
 sub indent_of {
@@ -319,6 +323,7 @@ sub check_spin2 {
     my @sec = @{ $an->{sec} };
     my @iskw = @{ $an->{iskw} };
     my @blocks = @{ $an->{blocks} };
+    my @inreg = @{ $an->{inreg} };
     my $last = $#raw;
 
     # 1.1
@@ -388,9 +393,10 @@ sub check_spin2 {
         }
     }
 
-    # 3.2
+    # 3.2: the test region sits after the private methods, so its PUBs are not counted
     my ($firstpri, $lastpub);
     for my $m (@methods) {
+        next if $inreg[$m->{start}];
         $firstpri //= $m->{start} if $m->{kind} eq 'PRI';
         $lastpub = $m->{start} if $m->{kind} eq 'PUB';
     }
