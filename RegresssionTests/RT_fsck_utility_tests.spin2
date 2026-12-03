@@ -1,0 +1,1956 @@
+'' =================================================================================================
+''
+''   File....... RT_fsck_utility_tests.spin2
+''   Purpose.... This object checks the flash checker flash_fs_fsck_utility. A flash the driver
+''               wrote, in every shape a file takes (one block, two, many, a full head block, a
+''               name in a folder, heads rewritten round the lifecycle ring, a v1.4 file beside
+''               v2 files, "w", "a" and "w+" writers still open, an inactive leftover from a cut
+''               rewrite, two circular trims, a 1 MB file, a file that fills the flash, and a
+''               one-byte file in every block, which fills the file table), must
+''               pass with no violation while each file's name, length and data CRC decode as
+''               written. A block planted raw to break one of the rules V1 to V10 or V12 must be
+''               reported by that rule at that block, and nothing else. flash_digest(), snapshot(),
+''               diff(), block_differs(), list_count(), list_entry() and find_file() are checked on
+''               the same flashes, and what mount() does with two heads that share a body block is
+''               recorded. Every expected value is computed here from the format specification and
+''               the bytes this program wrote: data_crc() is the one method of the checker an
+''               expected value is computed with, as the checker's contract for a data CRC states
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail.....stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 03 DEC 2026
+''
+'' =================================================================================================
+
+{ The format facts this program builds and decodes blocks with are its own constants, taken from
+  THEOPSv2.md "Checking a flash [V]" and independent of the driver's and the checker's names, so a
+  checker that misreads the format cannot agree with this program by sharing a constant.  Its CRCs
+  are computed with GETCRC as that page gives the call.  A file's expected data CRC is data_crc() of
+  the checker run over the bytes this program generates again, from EXPECTED_CRC_SEED, as the
+  checker's contract states: that is the one hash the two share.  The checker's find_file() and
+  file_block() are used only to find a block, whose bytes are then read raw and decoded here.
+
+  The checker reads every block raw, so each check takes some seconds.  Blocks are planted while the
+  filesystem is not mounted, as raw_write_block() requires, and the flash is checked while it is
+  mounted where a writer is open.  The run starts by erasing every inactive block an earlier program
+  left, so that no fork or leftover this program did not make is found.
+
+  The groups:
+  - clean: files written with "w" in every size from one byte to many blocks, one in a folder, three
+    heads rewritten with "r+" once, twice and three times, each rewrite into a free block named for
+    it, and a two-block v1.4 file planted from the format; checked with check() and, after the
+    rewrites, with check_full();
+  - writers: "w", "a" and "w+" each on a new name and over a file that exists, checked while the
+    writer is open (one inactive block, the fork, with its body blocks marked, and no violation), and
+    once all six are closed;
+  - leftover: an "r+" rewrite whose last page program reports a timeout, which leaves the new copy
+    whole and never activated;
+  - trims and a large file: two circular files trimmed to a data offset inside the head block and to
+    the largest data offset, 4,088, and a 1 MB file of 257 blocks, checked with check_full();
+  - planted: beside a background file, blocks planted raw to break V1, V2, V3, V4, V5, V6, V7, V8, V9,
+    V10 and V12, each case checked and its blocks erased again; flash_digest() across a mount and an
+    unmount, and after one byte changes in an erased block, which check() classes erased and
+    check_full() part written; snapshot(), diff() and block_differs() around a planted block; and
+    can_mount() and mount() on two heads that share a body block, whose result is recorded;
+  - full: create_file() of one file that takes every block, checked with check_full();
+  - bound: create_file() of a one-byte file in every block, which fills the file table to its bound
+    of BLOCKS entries, checked with check_full() and each file found by its name.  The driver reads
+    every head for each name it creates, so this group takes some minutes.
+}
+
+CON
+
+    _CLKFREQ  = 320_000_000
+
+OBJ
+    flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    utils       : "RT_utilities"
+
+CON ' ---- Format Specification ----
+
+    ' The block format as THEOPSv2.md "Checking a flash [V]" states it
+    SPEC_BLOCK_BYTES     = 4096                                     ' bytes of a block
+    SPEC_BLOCK_LONGS     = SPEC_BLOCK_BYTES / 4
+    SPEC_CRC_OFFSET      = $FFC                                     ' the block CRC, over the bytes before it; also the end of a data area
+    SPEC_CRC_LONG        = SPEC_CRC_OFFSET / 4
+    SPEC_NAME_CRC_LONG   = $004 / 4                                 ' a head's long at $004: filename CRC and data offset, or a v1.4 CRC32
+    SPEC_NAME_OFFSET     = $008                                     ' a head's first filename byte
+    SPEC_HEAD_DATA       = $088                                     ' a head's data start
+    SPEC_BODY_DATA       = $004                                     ' a body block's data start
+    SPEC_NAME_AREA       = SPEC_HEAD_DATA - SPEC_NAME_OFFSET        ' bytes of a head that hold its name, its terminator and the filler
+    SPEC_HEAD_BYTES      = SPEC_CRC_OFFSET - SPEC_HEAD_DATA         ' data bytes of a head block: 3,956
+    SPEC_BODY_BYTES      = SPEC_CRC_OFFSET - SPEC_BODY_DATA         ' data bytes of a body block: 4,088
+    SPEC_MAX_DATA_OFFSET = 4088                                     ' the largest data offset of a v2 head with a next block
+
+    ' Fields of a block's first long
+    SPEC_NEXT_SHIFT      = 20                                       ' bits 31..20: NextID, or EndPtr in a last block
+    SPEC_ID_SHIFT        = 8                                        ' bits 19..8: ThisID
+    SPEC_LIFE_SHIFT      = 5                                        ' bits 7..5: the lifecycle
+    SPEC_FIELD_MASK      = $FFF                                     ' a 12-bit field; also bits 11..0 of a v2 head's long at $004, its data offset
+    SPEC_LIFE_MASK       = %111
+    SPEC_LIFE_BYTE_MASK  = SPEC_LIFE_MASK << SPEC_LIFE_SHIFT        ' the lifecycle bits of the first byte
+    SPEC_RESERVED_BITS   = %111 << 2                                ' bits 4..2, which the driver writes as 111
+
+    ' Bits 1..0 of a block's first long: bit 1 set for a body block, bit 0 set for a block with a next block
+    SPEC_TYPE_HEAD_LAST  = %00
+    SPEC_TYPE_HEAD_MORE  = %01
+    SPEC_TYPE_BODY_LAST  = %10
+    SPEC_TYPE_BODY_MORE  = %11
+
+    ' Lifecycles: no zero is inactive, one zero is active, in the ring 011, 101, 110
+    SPEC_LIFE_INACTIVE   = %111
+    SPEC_LIFE_FIRST      = %011
+    SPEC_LIFE_SECOND     = %101
+    SPEC_LIFE_THIRD      = %110
+    SPEC_ACTIVE_ONES     = 2                                        ' ones in an active lifecycle
+
+    ' The two CRCs, as GETCRC takes each polynomial
+    SPEC_BLOCK_POLY      = $AD0424F3 REV 31                         ' the block CRC, and a v1.4 filename CRC over the name and its terminator
+    SPEC_NAME_POLY       = $B5827 REV 19                            ' the filename CRC of a v2 head, over the name without its terminator
+    SPEC_NAME_CRC_SHIFT  = 12                                       ' a v2 head holds its filename CRC in bits 31..12 of $004
+
+    SPEC_V2_FILLER       = $E5                                      ' a v2 head's bytes after its name's terminator
+    SPEC_ERASED_BYTE     = $FF                                      ' a byte as an erase leaves it; also a v1.4 head's filler
+    SPEC_ERASED_LONG     = $FFFF_FFFF                               ' a long as an erase leaves it
+    NAME_TERMINATOR      = 0                                        ' the zero byte that ends a name
+    TERMINATOR_BYTES     = 1                                        ' bytes of that terminator
+
+    EXPECTED_CRC_SEED    = $FFFF_FFFF                               ' the seed of a file's data CRC, as the checker's contract for data_crc() states it
+
+CON ' ---- Test Data ----
+
+    CHUNK_BYTES          = SPEC_BLOCK_BYTES                         ' bytes the pattern is generated in at a time
+    PATTERN_BLOCK_SHIFT  = 8                                        ' the pattern mixes in its offset divided by 256..
+    PATTERN_MIX          = 31                                       ' ..times this, so no 256-byte run repeats the one before it
+    BYTE_VALUE_MASK      = $FF                                      ' keeps a value to one byte
+    FILE_START           = 0                                        ' the offset of a file's first byte
+    ONE_BYTE             = 1
+    NO_BYTES             = 0
+    ONE_BLOCK            = 1
+    NO_BLOCKS            = 0
+    NO_BLOCK             = -1                                       ' a block address no block has
+    TOP_ADDR             = flash.BLOCKS - 1                         ' the highest block address, where a search for a free block starts
+    HEAD_PLACE           = 0                                        ' file_block() place of a file's head
+    FIRST_BODY_PLACE     = 1                                        ' file_block() place of its first body block
+    FIRST_ENTRY          = 0                                        ' the first entry of a copy list
+    NO_DATA_OFFSET       = 0                                        ' the data offset of a head that skips nothing
+    NO_DATA_READ         = -1                                       ' rawDataOffset() of a block that could not be read
+    NO_VIOLATIONS        = 0
+    ONE_VIOLATION        = 1
+    NO_ERRORS            = 0
+    ONE_FILE             = 1
+    VIOLATIONS_SHOWN     = 16                                       ' violations shown when a count does not match
+
+CON ' ---- Clean Files ----
+
+    ' The files of the clean group, in the order they are written; the last is the v1.4 file, which is planted
+    #0, CLEAN_ONE, CLEAN_SMALL, CLEAN_HEAD_FULL, CLEAN_TWO, CLEAN_MANY, CLEAN_FOLDER, CLEAN_RING_ONCE, CLEAN_RING_TWICE
+    CLEAN_RING_THRICE, CLEAN_V14, CLEAN_COUNT
+
+    CLEAN_SMALL_BYTES    = 100                                      ' a file well inside its head block
+    CLEAN_TAIL_BYTES     = 1000                                     ' bytes a two-block file puts in its body block
+    CLEAN_MANY_BODIES    = 3                                        ' full body blocks of the many-block file before its last
+    CLEAN_MANY_TAIL      = 500                                      ' bytes of its last block
+    CLEAN_TWO_BYTES      = SPEC_HEAD_BYTES + CLEAN_TAIL_BYTES
+    CLEAN_MANY_BYTES     = SPEC_HEAD_BYTES + CLEAN_MANY_BODIES * SPEC_BODY_BYTES + CLEAN_MANY_TAIL
+    CLEAN_FOLDER_BYTES   = 200                                      ' the file whose name is in a folder
+    RING_BYTES           = 100                                      ' each file whose head is rewritten round the ring
+    RING_FILES           = 3                                        ' rewritten once, twice and three times
+    V14_TAIL_BYTES       = 700                                      ' bytes of the v1.4 file's body block
+    V14_BYTES            = SPEC_HEAD_BYTES + V14_TAIL_BYTES
+    V14_HEAD_ID          = flash.BLOCKS - 1                         ' IDs the driver's lowest-first ID allocation does not reach in this group
+    V14_BODY_ID          = flash.BLOCKS - 2
+    CLEAN_SEED_BASE      = $10                                      ' the seed of the first clean file; each file's is one more
+
+CON ' ---- Writers ----
+
+    ' The writer cases: each mode on a new name and over a file that exists
+    #0, WCASE_W_NEW, WCASE_W_OLD, WCASE_A_NEW, WCASE_A_OLD, WCASE_WP_NEW, WCASE_WP_OLD, WCASE_COUNT
+
+    WRITER_TAIL_BYTES    = 1000                                     ' bytes of the last block of a file the writers write over
+    OLD_BYTES            = SPEC_HEAD_BYTES + SPEC_BODY_BYTES + WRITER_TAIL_BYTES  ' a file a writer opens over: a head and two body blocks
+    OLD_BLOCKS           = 3
+    OLD_FILES            = 3                                        ' one for each mode
+    NEW_BYTES            = SPEC_HEAD_BYTES + SPEC_BODY_BYTES + WRITER_TAIL_BYTES  ' a "w" or "w+" write: past a head and a body block into a third
+    APPEND_MORE_BYTES    = 500                                      ' what an append puts in the block it leaves in the buffer
+    APPEND_BYTES         = (SPEC_BODY_BYTES - WRITER_TAIL_BYTES) + SPEC_BODY_BYTES + APPEND_MORE_BYTES  ' fills the last block, a new block, and starts another
+    EDIT_BYTES           = 10                                       ' bytes a "w+" writer rewrites at the start of its file
+    EDIT_SEED            = $A5
+    FORK_BLOCKS_WRITE    = 2                                        ' a "w" or "a" writer's blocks on the flash: its inactive first block and one body block
+    FORK_BLOCKS_WPLUS    = 3                                        ' a "w+" writer's after its edit: its inactive head copy and two body blocks
+    WRITER_SEED_BASE     = $20                                      ' the seed of what writer case 0 writes; each case's is one more
+    OLD_SEED_BASE        = $30                                      ' the seed of the file writer case 0 opens over; each case's is one more
+
+CON ' ---- Leftover ----
+
+    LEFT_TAIL_BYTES      = 500
+    LEFT_BYTES           = SPEC_HEAD_BYTES + LEFT_TAIL_BYTES        ' a two-block file
+    LEFT_SEED            = $40
+    FAULT_WAIT_ERASE     = 1                                        ' the flash waits of a block program, counted from 1: the erase..
+    FAULT_PAGES          = 16                                       ' ..then one for each page
+    WAIT_LAST_PAGE       = FAULT_WAIT_ERASE + FAULT_PAGES           ' the wait of the last page, which the chip has been sent
+    FAULT_DISARM         = 0                                        ' TEST_armFlashFault() value that disarms the countdown
+    PROGRAM_SETTLE_MS    = 5                                        ' longer than a page program the reported timeout did not wait for
+
+CON ' ---- Trims and the Large File ----
+
+    TRIM_TAIL_BYTES      = 2000
+    TRIM_TOTAL_BYTES     = SPEC_HEAD_BYTES + SPEC_BODY_BYTES + TRIM_TAIL_BYTES  ' what each circular file is written with
+    TRIM_HEAD_LIMIT      = 5000                                     ' keeps from data byte 1,088 of the first body block, which becomes the head..
+    TRIM_HEAD_OFFSET     = (TRIM_TOTAL_BYTES - TRIM_HEAD_LIMIT) - SPEC_HEAD_BYTES - (SPEC_HEAD_DATA - SPEC_BODY_DATA)  ' ..with a data offset of 956
+    TRIM_EDGE_LIMIT      = TRIM_TOTAL_BYTES - SPEC_MAX_DATA_OFFSET  ' keeps from data byte 132 of the first body block: the old head stays the head..
+    TRIM_EDGE_OFFSET     = SPEC_MAX_DATA_OFFSET                     ' ..with the largest data offset
+    TRIM_HEAD_SEED       = $50
+    TRIM_EDGE_SEED       = $51
+    ONE_MB_BYTES         = 1_048_576
+    ONE_MB_BLOCKS        = 257                                      ' a head and 256 body blocks, the last part filled
+    ONE_MB_SEED          = $52
+    TRIM_FILES           = 3
+
+CON ' ---- Planted Blocks ----
+
+    ' The plant slots: free blocks picked from the top of the file system down, so each is below the one before
+    #0, SLOT_TOP, SLOT_SECOND, SLOT_THIRD, SLOT_FOURTH, SLOT_FIFTH, PLANT_SLOTS
+
+    PLANT_FILE_BYTES     = 100                                      ' data bytes of a one-block planted file, and of a planted last body block
+    PLANT_SEED           = $60
+    BG_TAIL_BYTES        = 1000
+    BG_BYTES             = SPEC_HEAD_BYTES + SPEC_BODY_BYTES + BG_TAIL_BYTES  ' the background file: a head and two body blocks
+    BG_BLOCKS            = 3
+    BG_SEED              = $61
+    BG_FILES             = 1
+
+    ' IDs of planted blocks: the driver hands out the lowest free IDs, so the background file holds none of these
+    PLANT_ID_FIRST       = flash.BLOCKS - 1
+    PLANT_ID_SECOND      = flash.BLOCKS - 2
+    PLANT_ID_THIRD       = flash.BLOCKS - 3
+    PLANT_ID_FOURTH      = flash.BLOCKS - 4
+    PLANT_ID_MISSING     = flash.BLOCKS - 8                         ' an ID no block holds
+    PLANT_ID_OUT_OF_RANGE = flash.BLOCKS                            ' one past the largest ID, still inside a 12-bit field
+
+    CRC_FLIP_BIT         = %1                                       ' flipped in a stored block CRC
+    NAME_CRC_FLIP        = %1 << SPEC_NAME_CRC_SHIFT                ' flips bit 0 of a v2 head's filename CRC
+    UNTERMINATED_FILL    = "n"                                      ' fills a name area that holds no zero byte
+    V2_CLEARED_OFFSET    = $FF0                                     ' a byte past the EndPtr of a one-block planted file, still $FF
+    V2_CLEARED_MASK      = %1
+    CHANGED_BYTE_OFFSET  = $800                                     ' a byte of an erased block's body, away from its first and its CRC long
+    CHANGED_BYTE_MASK    = $FF
+
+    V1_PLANTS            = 5
+    V2_PLANTS            = 2
+    V5_BLOCKS_REPORTED   = 4                                        ' three heads and the body block of the loop
+    V10_PLANTS           = 3
+    V12_PLANTS           = 2
+    V12_TAIL_BYTES       = 10                                       ' bytes of the last block of each V12 chain
+    V12_CHAIN_BYTES      = SPEC_HEAD_BYTES + V12_TAIL_BYTES         ' data bytes of such a chain
+    V12_ALL_OFFSET       = V12_CHAIN_BYTES                          ' a data offset that skips the whole chain: length 0
+    V12_PAST_OFFSET      = V12_CHAIN_BYTES + 1                      ' one that skips one byte more than the chain holds: length -1
+    TWO_PLANTED_FILES    = 2
+
+CON ' ---- Full Flash ----
+
+    FULL_FILL            = $5A                                      ' the byte create_file() fills the full file with
+    FULL_BYTES           = SPEC_HEAD_BYTES + (flash.BLOCKS - ONE_BLOCK) * SPEC_BODY_BYTES   ' the length of a file whose chain holds every block
+
+CON ' ---- File Table at Its Bound ----
+
+    TABLE_NAME_DIGITS    = 4                                        ' decimal digits of a table file's number..
+    TABLE_DIGITS_AT      = 3                                        ' ..at this offset of its name, after "fb_"
+
+DAT ' ---- Names ----
+
+    bgName          BYTE    "fp_background.bin", 0                  ' the background file of the planted group
+    leftName        BYTE    "fl_leftover.bin", 0                    ' the file whose rewrite is cut
+    trimHeadName    BYTE    "ft_trim_in_head.bin", 0                ' trimmed to a data offset inside its head
+    trimEdgeName    BYTE    "ft_trim_edge.bin", 0                   ' trimmed to the largest data offset
+    oneMbName       BYTE    "ft_one_mb.bin", 0                      ' the 1 MB file
+    fullName        BYTE    "ff_full.bin", 0                        ' the file that takes every block
+    tableName       BYTE    "fb_0000.bin", 0                        ' a one-block file of the bound group; its number is set in place
+    v3Name          BYTE    "v3_two_lifecycles.bin", 0
+    v4Name          BYTE    "v4_one_lifecycle.bin", 0
+    v6FirstName     BYTE    "v6_first.bin", 0
+    v6SecondName    BYTE    "v6_second.bin", 0
+    v8Name          BYTE    "v8_same.bin", 0
+    v9FolderName    BYTE    "v9_fold", 0
+    v9InnerName     BYTE    "v9_fold/inner.bin", 0
+    v10CrcName      BYTE    "v10_name_crc.bin", 0
+    v12PastName     BYTE    "v12_past.bin", 0
+    v12AllName      BYTE    "v12_all.bin", 0
+
+DAT ' ---- Counts and State ----
+
+    committedFiles  LONG    0                                       ' files committed in the writer group
+    bLeftCut        LONG    FALSE                                   ' TRUE when the leftover's rewrite was cut
+    leftTarget      LONG    NO_BLOCK                                ' the block the cut rewrite programmed
+    bPlantReady     LONG    FALSE                                   ' TRUE when the planted group's background is set up
+    bV6Planted      LONG    FALSE                                   ' TRUE when the shared body block case is planted and checked
+    cleanDigest     LONG    0                                       ' flash_digest() of the planted group's background
+    bgHeadId        LONG    0                                       ' ThisID of the background file's head, read raw
+    bgBodyId        LONG    0                                       ' ThisID of its first body block, read raw
+    plantErrors     LONG    0                                       ' plants since beginPlants() that raw_write_block() refused
+    plantedCnt      LONG    0                                       ' blocks planted since beginPlants()
+    plantedAddrs    LONG    0[PLANT_SLOTS]                          ' their addresses
+    freeAddr        LONG    0[PLANT_SLOTS]                          ' the plant slots' addresses
+    ringLife        LONG    0[RING_FILES]                           ' each ring file's head lifecycle before its rewrites
+
+DAT ' ---- Buffers ----
+
+    plantImage      LONG    0[SPEC_BLOCK_LONGS]                     ' the block a plant is built in; also the copy a CRC is checked on
+    chunkBuf        BYTE    0[CHUNK_BYTES]                          ' pattern bytes, as written and as generated again
+    snapshotBuf     BYTE    0[fsck.SNAPSHOT_SIZE]                   ' a snapshot() of the checker's tables
+
+PUB go() | status, pFailedCall
+'' Run every checker test, then show the result.
+''
+
+' Local Variables:
+' @local status - status of the calls that start the run
+' @local pFailedCall - address of the name of the call that failed
+
+    pFailedCall := @"format()"
+    status := flash.format()                            ' Comment out this line to not erase all files
+    if status == flash.SUCCESS
+        pFailedCall := @"unmount()"
+        status := flash.unmount()
+    if status == flash.SUCCESS
+        pFailedCall := @"the erase of inactive blocks"
+        status := scrubInactive()
+    if status == flash.SUCCESS
+        pFailedCall := @"mount()"
+        status := flash.mount()
+
+    if status == flash.SUCCESS
+        utils.checkDriverInstance(flash.MAX_FILES_OPEN)
+
+        utils.showChipAndDriverVersion()
+        utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
+
+        testCleanShapes()
+        testOpenWriters()
+        testInactiveLeftover()
+        testTrimsAndLargeFile()
+        testPlantedViolations()
+        testFullFlash()
+        testFileTableBound()
+    else
+        utils.showError(pFailedCall, status)
+        utils.startTest(@"format(), the erase of inactive blocks and mount()")  ' a filesystem that did not mount is a failed run
+        utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    DEBUG("* Test Complete")
+    utils.ShowTestResult(@"RT_fsck_utility_tests")
+
+PRI testCleanShapes()
+' Files the driver wrote in every shape, a v1.4 file planted beside them, and heads rewritten round the lifecycle ring: no violation, every file decoded as written.
+
+    utils.startTestGroup(@"clean flash: files the driver wrote in every shape, and a v1.4 file beside them")
+    if freshFlash()
+        writeCleanStep()
+        plantV14Step()
+        cleanCheckStep(FALSE, @"check(): no violation, and each file's name, length and data CRC as written")
+        ringRewriteStep()
+        cleanCheckStep(TRUE, @"check_full() after the rewrites: no violation, and each file's name, length and data CRC as written")
+        ringLifecycleStep()
+
+PRI writeCleanStep() | fileIdx, bWritten
+' Write each clean file but the v1.4 one with "w", as one test.
+
+' Local Variables:
+' @local fileIdx - the clean file written
+' @local bWritten - TRUE when it was written whole
+
+    utils.startTest(@"write each clean file with 'w'")
+    repeat CLEAN_V14 with fileIdx
+        bWritten := writeFile(cleanName(fileIdx), cleanLength(fileIdx), cleanSeed(fileIdx))
+        utils.evaluateSubValue(bWritten, cleanName(fileIdx), TRUE)
+
+PRI plantV14Step() | status, headAddr, bodyAddr
+' Unmount and plant a two-block v1.4 file built from the format, with IDs no v2 file holds, as one test.
+
+' Local Variables:
+' @local status - what unmount() returned
+' @local headAddr - the free block its head takes
+' @local bodyAddr - the free block its body block takes
+
+    utils.startTest(@"unmount, and plant a two-block v1.4 file built from the format")
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    beginPlants()
+    headAddr := pickFreeAddr(TOP_ADDR)
+    bodyAddr := pickFreeAddr(headAddr - 1)
+
+    imageStart()
+    imageFirstLong(V14_BODY_ID, V14_HEAD_ID, SPEC_TYPE_HEAD_MORE)
+    imageV14Name(cleanName(CLEAN_V14))
+    imageData(SPEC_HEAD_DATA, SPEC_HEAD_BYTES, cleanSeed(CLEAN_V14), FILE_START)
+    imageSeal(SPEC_LIFE_FIRST)
+    plantAt(headAddr)
+
+    imageStart()
+    imageFirstLong(SPEC_BODY_DATA + V14_TAIL_BYTES, V14_BODY_ID, SPEC_TYPE_BODY_LAST)
+    imageData(SPEC_BODY_DATA, V14_TAIL_BYTES, cleanSeed(CLEAN_V14), SPEC_HEAD_BYTES)
+    imageSeal(SPEC_LIFE_FIRST)
+    plantAt(bodyAddr)
+
+    plantsWritten()
+    plantedCnt := 0                                     ' the next format() cancels these blocks with the group's files
+
+PRI cleanCheckStep(bFull, pTitle) | fileIdx
+' Check the clean flash while the filesystem is not mounted: no violation, no copy on a list, and each file as written, as one test.
+
+' @param bFull - TRUE to check with check_full(), FALSE with check()
+' @param pTitle - address of zstring naming the test
+
+' Local Variables:
+' @local fileIdx - the clean file checked
+
+    utils.startTest(pTitle)
+    if runCheck(bFull)
+        expectNoViolation()
+        utils.evaluateSubValue(fsck.list_count(fsck.LIST_INACTIVE), @"no inactive whole block", NO_BLOCKS)
+        utils.evaluateSubValue(fsck.list_count(fsck.LIST_SUPERSEDED), @"no superseded copy", NO_BLOCKS)
+        utils.evaluateSubValue(fsck.file_count(), @"file_count(): every clean file", CLEAN_COUNT)
+        repeat CLEAN_COUNT with fileIdx
+            expectFile(cleanName(fileIdx), cleanLength(fileIdx), patternCrc(EXPECTED_CRC_SEED, cleanSeed(fileIdx), FILE_START, cleanLength(fileIdx)), specBlockCount(cleanLength(fileIdx)))
+
+PRI ringRewriteStep() | ringIdx, status, bRewritten
+' Record each ring file's head lifecycle, mount, rewrite each ring file's first byte with "r+" once, twice or three times, and unmount, as one test.
+
+' Local Variables:
+' @local ringIdx - the ring file taken
+' @local status - what mount() and unmount() returned
+' @local bRewritten - TRUE when a rewrite succeeded
+
+    utils.startTest(@"mount, and rewrite the first byte of the ring files with 'r+': once, twice and three times")
+    repeat RING_FILES with ringIdx
+        ringLife[ringIdx] := specLife(headFirstLong(cleanName(CLEAN_RING_ONCE + ringIdx)))
+        utils.evaluateSubValue(isActiveLife(ringLife[ringIdx]), @"the ring file's head reads active before its rewrites", TRUE)
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount()", flash.SUCCESS)
+    if status == flash.SUCCESS
+        repeat RING_FILES with ringIdx
+            repeat ringIdx + 1
+                bRewritten := rewriteFirstByte(cleanName(CLEAN_RING_ONCE + ringIdx), cleanSeed(CLEAN_RING_ONCE + ringIdx))
+                utils.evaluateSubValue(bRewritten, cleanName(CLEAN_RING_ONCE + ringIdx), TRUE)
+        status := flash.unmount()
+        utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+
+PRI ringLifecycleStep() | ringIdx, expectedLife
+' Each ring file's head, read raw, holds the lifecycle its rewrites move it to round the ring, as one test.
+
+' Local Variables:
+' @local ringIdx - the ring file taken
+' @local expectedLife - its head's lifecycle before the rewrites, moved on once per rewrite
+
+    utils.startTest(@"each rewritten head is one lifecycle on round the ring per rewrite")
+    repeat RING_FILES with ringIdx
+        expectedLife := ringLife[ringIdx]
+        repeat ringIdx + 1
+            expectedLife := specNextLife(expectedLife)
+        utils.evaluateSubValue(specLife(headFirstLong(cleanName(CLEAN_RING_ONCE + ringIdx))), cleanName(CLEAN_RING_ONCE + ringIdx), expectedLife)
+
+PRI rewriteFirstByte(pName, seed) : bRewritten | targetAddr, nameStatus, handle, writeCount, status
+' Rewrite a file's first byte with the byte it holds, with "r+", into a free block named for the rewrite so that no allocation moves another file's block.
+
+' @param pName - address of zstring with the file name
+' @param seed - the seed of the file's pattern
+' @returns bRewritten - TRUE when the block was named, the byte written and the file closed
+
+' Local Variables:
+' @local targetAddr - the free block named
+' @local nameStatus - what naming it returned
+' @local handle - handle of the file
+' @local writeCount - what write() returned
+' @local status - what close() returned
+
+    bRewritten := FALSE
+    targetAddr := pickFreeAddr(TOP_ADDR)
+    nameStatus := flash.TEST_setTargetBlock(targetAddr)
+    handle := flash.open(pName, flash.FILEMODE_READ_EXTENDED)
+    if isUsableHandle(handle)
+        chunkBuf[FILE_START] := patternByte(FILE_START, seed)                  ' the byte the file holds: its bytes stay as written
+        writeCount := flash.write(handle, @chunkBuf, ONE_BYTE)
+        status := utils.closeHandle(handle)
+        bRewritten := nameStatus == flash.SUCCESS AND writeCount == ONE_BYTE AND status == flash.SUCCESS
+    flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+
+PRI testOpenWriters() | caseIdx
+' Writers still open in "w", "a" and "w+", on a new name and over a file that exists: each fork is classed as one and nothing is a violation.
+
+' Local Variables:
+' @local caseIdx - the writer case run
+
+    utils.startTestGroup(@"writers still open: each uncommitted fork classed as one, never a violation")
+    if freshFlash()
+        writeOldFilesStep()
+        repeat WCASE_COUNT with caseIdx
+            writerCase(caseIdx)
+        writersCommittedStep()
+
+PRI writeOldFilesStep() | caseIdx, bWritten
+' Write the three files the writers open over, as one test.
+
+' Local Variables:
+' @local caseIdx - the writer case taken
+' @local bWritten - TRUE when its file was written whole
+
+    utils.startTest(@"write the three files the writers open over")
+    repeat WCASE_COUNT with caseIdx
+        if isWriterOverOld(caseIdx)
+            bWritten := writeFile(writerName(caseIdx), OLD_BYTES, oldSeed(caseIdx))
+            utils.evaluateSubValue(bWritten, writerName(caseIdx), TRUE)
+    committedFiles := OLD_FILES
+
+PRI writerCase(caseIdx) | handle, bWritten, status
+' Open one writer, write past its first block, check the flash with the writer open, then close it, as one test.
+
+' @param caseIdx - the writer case, one of the WCASE_ values
+
+' Local Variables:
+' @local handle - handle of the writer
+' @local bWritten - TRUE when every byte was written
+' @local status - what close() returned
+
+    utils.startTest(writerTitle(caseIdx))
+    handle := flash.open(writerName(caseIdx), writerMode(caseIdx))
+    utils.evaluateSubValue(isUsableHandle(handle), @"open() returns a handle", TRUE)
+    if isUsableHandle(handle)
+        bWritten := writeWriter(handle, caseIdx)
+        utils.evaluateSubValue(bWritten, @"every byte is written, and nothing is committed", TRUE)
+        if runCheck(FALSE)
+            checkFork(caseIdx)
+        status := utils.closeHandle(handle)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        if status == flash.SUCCESS AND isWriterOverOld(caseIdx) == FALSE
+            committedFiles++
+
+PRI writeWriter(handle, caseIdx) : bWritten | position
+' Write a writer case's bytes: "a" over a file goes on with that file's pattern, and "w+" writes and then edits its first bytes after a seek to the start.
+
+' @param handle - handle of the writer
+' @param caseIdx - the writer case
+' @returns bWritten - TRUE when every byte was written and the seek reached the start
+
+' Local Variables:
+' @local position - what seek() returned
+
+    case caseIdx
+        WCASE_A_OLD:
+            bWritten := writePattern(handle, OLD_BYTES, APPEND_BYTES, oldSeed(caseIdx))
+        WCASE_WP_NEW, WCASE_WP_OLD:
+            bWritten := writePattern(handle, FILE_START, NEW_BYTES, writerSeed(caseIdx))
+            position := flash.seek(handle, FILE_START, flash.SK_FILE_START)
+            bWritten := bWritten AND position == FILE_START AND writePattern(handle, FILE_START, EDIT_BYTES, EDIT_SEED)
+        other:
+            bWritten := writePattern(handle, FILE_START, NEW_BYTES, writerSeed(caseIdx))
+
+PRI checkFork(caseIdx) | entry, forkAddr, forkId, forkLife, oldIdx, oldId
+' Check the flash with a writer open: no violation, the committed files only, one inactive whole block that is a fork with its body blocks marked, read raw as the copy list gives it, and the ID and lifecycle the format gives a fork of that case.
+
+' @param caseIdx - the writer case
+
+' Local Variables:
+' @local entry - the copy list's entry
+' @local forkAddr - its block address
+' @local forkId - its ID
+' @local forkLife - the lifecycle its CRC matched with
+' @local oldIdx - the file table entry of the file the writer opens over
+' @local oldId - the ThisID of the block the fork replaces, read raw
+
+    expectNoViolation()
+    utils.evaluateSubValue(fsck.file_count(), @"file_count(): the committed files only", committedFiles)
+    utils.evaluateSubValue(fsck.list_count(fsck.LIST_INACTIVE), @"one inactive whole block: the fork", ONE_BLOCK)
+    entry := fsck.list_entry(fsck.LIST_INACTIVE, FIRST_ENTRY)
+    forkAddr := entry & fsck.COPY_ADDRESS_MASK
+    forkId := (entry >> fsck.COPY_ID_SHIFT) & SPEC_FIELD_MASK
+    forkLife := (entry >> fsck.COPY_LIFE_SHIFT) & SPEC_LIFE_MASK
+    utils.evaluateSubValue(fsck.block_class(forkAddr), @"the fork's class: inactive and whole", fsck.CLASS_INACTIVE_WHOLE)
+    utils.evaluateSubValue((fsck.block_flags(forkAddr) & fsck.FLAG_REACHED_FORK) <> 0, @"the fork is marked an uncommitted fork", TRUE)
+    utils.evaluateSubValue(countFlagged(fsck.FLAG_REACHED_FORK), @"blocks marked as the fork and its body blocks", writerForkBlocks(caseIdx))
+    rawCopyCheck(forkAddr, forkId, forkLife)
+
+    if isWriterOverOld(caseIdx)
+        oldIdx := expectFile(writerName(caseIdx), OLD_BYTES, patternCrc(EXPECTED_CRC_SEED, oldSeed(caseIdx), FILE_START, OLD_BYTES), OLD_BLOCKS)
+        if oldIdx >= 0
+            case caseIdx
+                WCASE_W_OLD:
+                    oldId := specId(rawFirstLong(fsck.file_block(oldIdx, HEAD_PLACE)))
+                    utils.evaluateSubValue(forkId, @"the fork has the ID of the head it replaces", oldId)
+                    utils.evaluateSubValue(isActiveLife(forkLife), @"the fork was programmed for an active lifecycle", TRUE)
+                WCASE_A_OLD:
+                    oldId := specId(rawFirstLong(fsck.file_block(oldIdx, OLD_BLOCKS - 1)))
+                    utils.evaluateSubValue(forkId, @"the fork has the ID of the last block it replaces", oldId)
+                    utils.evaluateSubValue(isActiveLife(forkLife), @"the fork was programmed for an active lifecycle", TRUE)
+                other:
+                    oldId := specId(rawFirstLong(fsck.file_block(oldIdx, HEAD_PLACE)))
+                    utils.evaluateSubValue(forkId <> oldId, @"a 'w+' fork has an ID of its own until its commit", TRUE)
+                    utils.evaluateSubValue(forkLife, @"a 'w+' head copy is programmed for 011", SPEC_LIFE_FIRST)
+    else
+        utils.evaluateSubValue(fsck.find_file(writerName(caseIdx)), @"the new name is no file yet", flash.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(forkLife, @"a new file's fork is programmed for 011", SPEC_LIFE_FIRST)
+
+PRI writersCommittedStep() | caseIdx
+' Check the flash once every writer is closed: no violation, no inactive block, and each file as committed, as one test.
+
+' Local Variables:
+' @local caseIdx - the writer case whose file is checked
+
+    utils.startTest(@"every writer closed: no violation, no inactive block, and each file as committed")
+    if runCheck(FALSE)
+        expectNoViolation()
+        utils.evaluateSubValue(fsck.list_count(fsck.LIST_INACTIVE), @"no inactive whole block", NO_BLOCKS)
+        utils.evaluateSubValue(fsck.file_count(), @"file_count(): one file for each case", WCASE_COUNT)
+        repeat WCASE_COUNT with caseIdx
+            expectFile(writerName(caseIdx), writerFinalBytes(caseIdx), writerFinalCrc(caseIdx), specBlockCount(writerFinalBytes(caseIdx)))
+
+PRI testInactiveLeftover()
+' An "r+" rewrite cut after its last page program and before its activation leaves an inactive whole copy: a leftover, never a violation.
+
+    utils.startTestGroup(@"an inactive leftover from a rewrite cut between its program and its activation")
+    if freshFlash()
+        leftoverCutStep()
+        leftoverCheckStep()
+
+PRI leftoverCutStep() | bWritten, handle, writeCount, nameStatus, flushStatus, clearStatus, closeStatus
+' Write a two-block file, rewrite its first byte with "r+" into a named free block, and make the last page program of that copy report a timeout, as one test.
+
+' Local Variables:
+' @local bWritten - TRUE when the file was written whole
+' @local handle - handle of the "r+" open
+' @local writeCount - what write() returned
+' @local nameStatus - what naming the block returned
+' @local flushStatus - what the cut flush() returned
+' @local clearStatus - what clearing the name returned
+' @local closeStatus - what close() after the cut returned
+
+    utils.startTest(@"'r+' flush() whose last page program of the new copy reports a timeout: E_FLASH_TIMEOUT and the filesystem unmounted")
+    bLeftCut := FALSE
+    bWritten := writeFile(@leftName, LEFT_BYTES, LEFT_SEED)
+    utils.evaluateSubValue(bWritten, @"the file is written", TRUE)
+    leftTarget := pickFreeAddr(TOP_ADDR)
+    handle := flash.open(@leftName, flash.FILEMODE_READ_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open() 'r+' returns a handle", TRUE)
+    if isUsableHandle(handle)
+        chunkBuf[FILE_START] := patternByte(FILE_START, LEFT_SEED)              ' the byte the file holds: the rewrite changes no data
+        writeCount := flash.write(handle, @chunkBuf, ONE_BYTE)
+        nameStatus := flash.TEST_setTargetBlock(leftTarget)
+        ' this program runs on one cog, so no other cog calls the filesystem while the countdown is armed
+        flash.TEST_armFlashFault(WAIT_LAST_PAGE)
+        flushStatus := flash.flush(handle)              ' the last page was sent before its wait reports a timeout: the copy is whole, and it is never activated
+        flash.TEST_armFlashFault(FAULT_DISARM)
+        clearStatus := flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+        closeStatus := utils.closeHandle(handle)        ' the fault unmounted the filesystem and freed every handle
+        waitms(PROGRAM_SETTLE_MS)                       ' the chip finishes the page program the reported timeout did not wait for
+        utils.evaluateSubValue(writeCount, @"write() of the first byte", ONE_BYTE)
+        utils.evaluateSubStatus(nameStatus, @"name the block", flash.SUCCESS)
+        utils.evaluateSubStatus(flushStatus, @"the cut flush()", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubStatus(clearStatus, @"clear the name", flash.SUCCESS)
+        utils.evaluateSubStatus(closeStatus, @"close() after the cut", flash.E_NOT_MOUNTED)
+        utils.evaluateSubValue(flash.mounted(), @"the filesystem is not mounted", FALSE)
+        bLeftCut := flushStatus == flash.E_FLASH_TIMEOUT
+
+PRI leftoverCheckStep() | entry, fileIdx, headLong, status
+' Check the cut flash: no violation, the copy an inactive whole block that is no fork, with the head's ID and the lifecycle after the head's, and the file as before the cut; then erase the copy, as one test.
+
+' Local Variables:
+' @local entry - the copy list's entry
+' @local fileIdx - the file's entry in the file table
+' @local headLong - the first long of the file's head, read raw
+' @local status - what the erase of the copy returned
+
+    utils.startTest(@"check(): the copy is an inactive leftover, no fork and never a violation, and the file is as before the cut")
+    utils.evaluateSubValue(bLeftCut, @"the rewrite was cut", TRUE)
+    if bLeftCut
+        if runCheck(FALSE)
+            expectNoViolation()
+            utils.evaluateSubValue(fsck.list_count(fsck.LIST_INACTIVE), @"one inactive whole block", ONE_BLOCK)
+            entry := fsck.list_entry(fsck.LIST_INACTIVE, FIRST_ENTRY)
+            utils.evaluateSubValue(entry & fsck.COPY_ADDRESS_MASK, @"list_entry(): the named block", leftTarget)
+            utils.evaluateSubValue(fsck.block_class(leftTarget), @"its class: inactive and whole", fsck.CLASS_INACTIVE_WHOLE)
+            utils.evaluateSubValue(fsck.block_flags(leftTarget) & fsck.FLAG_REACHED_FORK, @"it is no fork: its next block is on the file's chain", NO_BLOCKS)
+            fileIdx := expectFile(@leftName, LEFT_BYTES, patternCrc(EXPECTED_CRC_SEED, LEFT_SEED, FILE_START, LEFT_BYTES), specBlockCount(LEFT_BYTES))
+            if fileIdx >= 0
+                headLong := rawFirstLong(fsck.file_block(fileIdx, HEAD_PLACE))
+                utils.evaluateSubValue((entry >> fsck.COPY_ID_SHIFT) & SPEC_FIELD_MASK, @"list_entry(): the head's ID", specId(headLong))
+                utils.evaluateSubValue((entry >> fsck.COPY_LIFE_SHIFT) & SPEC_LIFE_MASK, @"list_entry(): the lifecycle after the head's", specNextLife(specLife(headLong)))
+                rawCopyCheck(leftTarget, specId(headLong), specNextLife(specLife(headLong)))
+        status := eraseBlock(leftTarget)
+        utils.evaluateSubStatus(status, @"the leftover erased again", flash.SUCCESS)
+
+PRI testTrimsAndLargeFile()
+' Two circular files trimmed to a data offset inside the head and to the largest data offset, and a 1 MB file, decoded whole.
+
+    utils.startTestGroup(@"circular trims and a 1 MB file")
+    if freshFlash()
+        trimWriteStep()
+        trimCheckStep()
+
+PRI trimWriteStep() | bWritten, status
+' Write the two circular files past their limits and the 1 MB file, then unmount, as one test.
+
+' Local Variables:
+' @local bWritten - TRUE when a file was written and closed
+' @local status - what unmount() returned
+
+    utils.startTest(@"write two circular files past their limits and a 1 MB file, then unmount")
+    bWritten := writeCircular(@trimHeadName, TRIM_HEAD_LIMIT, TRIM_HEAD_SEED)
+    utils.evaluateSubValue(bWritten, @"the circular file trimmed inside its head", TRUE)
+    bWritten := writeCircular(@trimEdgeName, TRIM_EDGE_LIMIT, TRIM_EDGE_SEED)
+    utils.evaluateSubValue(bWritten, @"the circular file trimmed to the largest data offset", TRUE)
+    bWritten := writeFile(@oneMbName, ONE_MB_BYTES, ONE_MB_SEED)
+    utils.evaluateSubValue(bWritten, @"the 1 MB file", TRUE)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+
+PRI trimCheckStep() | fileIdx
+' Check with check_full(): no violation, each trimmed file holds the newest bytes up to its limit behind the data offset the trim gives, and the 1 MB file decodes over 257 blocks, as one test.
+
+' Local Variables:
+' @local fileIdx - the file table entry of a trimmed file
+
+    utils.startTest(@"check_full(): no violation, each trimmed file its newest bytes, and the 1 MB file whole over 257 blocks")
+    if runCheck(TRUE)
+        expectNoViolation()
+        utils.evaluateSubValue(fsck.file_count(), @"file_count()", TRIM_FILES)
+        fileIdx := expectFile(@trimHeadName, TRIM_HEAD_LIMIT, patternCrc(EXPECTED_CRC_SEED, TRIM_HEAD_SEED, TRIM_TOTAL_BYTES - TRIM_HEAD_LIMIT, TRIM_HEAD_LIMIT), specBlockCount(TRIM_HEAD_OFFSET + TRIM_HEAD_LIMIT))
+        if fileIdx >= 0
+            utils.evaluateSubValue(rawDataOffset(fsck.file_block(fileIdx, HEAD_PLACE)), @"the head's data offset, inside its own data", TRIM_HEAD_OFFSET)
+        fileIdx := expectFile(@trimEdgeName, TRIM_EDGE_LIMIT, patternCrc(EXPECTED_CRC_SEED, TRIM_EDGE_SEED, TRIM_TOTAL_BYTES - TRIM_EDGE_LIMIT, TRIM_EDGE_LIMIT), specBlockCount(TRIM_EDGE_OFFSET + TRIM_EDGE_LIMIT))
+        if fileIdx >= 0
+            utils.evaluateSubValue(rawDataOffset(fsck.file_block(fileIdx, HEAD_PLACE)), @"the head's data offset, the largest", TRIM_EDGE_OFFSET)
+        expectFile(@oneMbName, ONE_MB_BYTES, patternCrc(EXPECTED_CRC_SEED, ONE_MB_SEED, FILE_START, ONE_MB_BYTES), ONE_MB_BLOCKS)
+
+PRI testPlantedViolations()
+' Blocks planted raw beside a background file, each case breaking one rule: reported by that rule at that block, and nothing else.
+
+    utils.startTestGroup(@"planted blocks: each case breaks one rule, reported by that rule at that block and nothing else")
+    if freshFlash()
+        plantSetupStep()
+        if bPlantReady
+            digestStep()
+            erasedLongStep()
+            v7Step()
+            v1Step()
+            v2Step()
+            v3Step()
+            v4Step()
+            v5Step()
+            v8Step()
+            v9Step()
+            v10Step()
+            v12Step()
+            v6Step()
+            v6MountStep()
+
+PRI plantSetupStep() | bWritten, status, slotIdx, fromAddr, eraseErrors, fileIdx
+' Write the background file, unmount, pick and erase the plant slots, and check the flash with check_full(), as one test.
+
+' Local Variables:
+' @local bWritten - TRUE when the background file was written
+' @local status - what unmount() returned
+' @local slotIdx - the plant slot picked
+' @local fromAddr - the address the pick scans down from
+' @local eraseErrors - slots that could not be picked or erased
+' @local fileIdx - the background file's entry in the file table
+
+    utils.startTest(@"set up: a background file, the filesystem unmounted, the plant slots erased, and check_full() with no violation")
+    bPlantReady := FALSE
+    bWritten := writeFile(@bgName, BG_BYTES, BG_SEED)
+    utils.evaluateSubValue(bWritten, @"the background file is written", TRUE)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    eraseErrors := NO_ERRORS
+    fromAddr := TOP_ADDR
+    repeat PLANT_SLOTS with slotIdx
+        freeAddr[slotIdx] := pickFreeAddr(fromAddr)
+        if eraseBlock(freeAddr[slotIdx]) <> flash.SUCCESS
+            eraseErrors++
+        fromAddr := freeAddr[slotIdx] - 1
+    utils.evaluateSubValue(eraseErrors, @"every plant slot found free and erased", NO_ERRORS)
+    if runCheck(TRUE)
+        expectNoViolation()
+        fileIdx := expectFile(@bgName, BG_BYTES, patternCrc(EXPECTED_CRC_SEED, BG_SEED, FILE_START, BG_BYTES), BG_BLOCKS)
+        if fileIdx >= 0
+            bgHeadId := specId(rawFirstLong(fsck.file_block(fileIdx, HEAD_PLACE)))
+            bgBodyId := specId(rawFirstLong(fsck.file_block(fileIdx, FIRST_BODY_PLACE)))
+            cleanDigest := fsck.flash_digest()
+            bPlantReady := bWritten AND status == flash.SUCCESS AND eraseErrors == NO_ERRORS AND fsck.violation_count() == NO_VIOLATIONS
+
+PRI digestStep() | status
+' flash_digest() is the same after a mount() and an unmount() that change nothing, as one test.
+
+' Local Variables:
+' @local status - what mount() and unmount() returned
+
+    utils.startTest(@"flash_digest(): the same after a mount() and an unmount()")
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount()", flash.SUCCESS)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    if runCheck(TRUE)
+        utils.evaluateSubValue(fsck.flash_digest(), @"flash_digest() is the one before the mount()", cleanDigest)
+
+PRI erasedLongStep() | status, blockAddr
+' Change one byte of an erased block's body: check_full() classes it part written and its digest changes, check() classes it erased, and neither reports a violation; then erase it, as one test.
+
+' Local Variables:
+' @local status - what raw_clear_bits() and the erase returned
+' @local blockAddr - the block changed
+
+    utils.startTest(@"an erased block with one byte of its body changed: part written to check_full(), erased to check(), no violation, and flash_digest() changes")
+    blockAddr := freeAddr[SLOT_TOP]
+    status := flash.raw_clear_bits(blockAddr, CHANGED_BYTE_OFFSET, CHANGED_BYTE_MASK)
+    utils.evaluateSubStatus(status, @"raw_clear_bits() of one byte of the erased block's body", flash.SUCCESS)
+    if runCheck(TRUE)
+        expectNoViolation()
+        utils.evaluateSubValue(fsck.block_class(blockAddr), @"check_full(): the block is part written", fsck.CLASS_INACTIVE_PART)
+        utils.evaluateSubValue(fsck.flash_digest() <> cleanDigest, @"flash_digest() differs after one byte changed", TRUE)
+        utils.evaluateSubValue(fsck.list_count(fsck.LIST_INACTIVE), @"the block is on no copy list", NO_BLOCKS)
+    if runCheck(FALSE)
+        expectNoViolation()
+        utils.evaluateSubValue(fsck.block_class(blockAddr), @"check(): its first long and CRC long read all ones, so it is erased", fsck.CLASS_ERASED)
+    status := eraseBlock(blockAddr)
+    utils.evaluateSubStatus(status, @"the block erased again", flash.SUCCESS)
+
+PRI v7Step() | status, blockAddr
+' Plant an active body block that no chain reaches: V7 at it, and diff() and block_differs() against the check before it name exactly that block, as one test.
+
+' Local Variables:
+' @local status - what snapshot() returned
+' @local blockAddr - the planted block
+
+    utils.startTest(@"V7: an active body block no chain reaches; diff() and block_differs() name exactly that block")
+    blockAddr := freeAddr[SLOT_TOP]
+    if runCheck(FALSE)
+        status := fsck.snapshot(@snapshotBuf)
+        utils.evaluateSubStatus(status, @"snapshot()", flash.SUCCESS)
+        beginPlants()
+        buildBody(PLANT_ID_FIRST, SPEC_BODY_DATA + PLANT_FILE_BYTES, SPEC_TYPE_BODY_LAST, PLANT_FILE_BYTES)
+        plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+        if plantsWritten()
+            if runCheck(FALSE)
+                expectViolationCount(ONE_VIOLATION)
+                expectViolation(fsck.V7_UNREACHED_BLOCK, blockAddr, PLANT_ID_FIRST, blockAddr)
+                utils.evaluateSubValue(fsck.diff(@snapshotBuf), @"diff(): one block differs", ONE_BLOCK)
+                utils.evaluateSubValue(fsck.block_differs(@snapshotBuf, blockAddr), @"block_differs() of the planted block", TRUE)
+                utils.evaluateSubValue(fsck.block_differs(@snapshotBuf, freeAddr[SLOT_SECOND]), @"block_differs() of another erased block", FALSE)
+        erasePlants()
+
+PRI v1Step()
+' Plant five heads, each with one field out of range and a CRC that matches: V1 at each, and nothing else, as one test.
+
+    utils.startTest(@"V1: an EndPtr past $FFC, a ThisID of BLOCKS, a NextID of BLOCKS, a data offset of 4,089, and an EndPtr before the data start")
+    beginPlants()
+    ' a last head whose EndPtr is one past $FFC
+    buildHead(PLANT_ID_FIRST, @"v1_end_past.bin", SPEC_CRC_OFFSET + 1, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    ' a ThisID one past BLOCKS - 1
+    buildHead(PLANT_ID_OUT_OF_RANGE, @"v1_this_id.bin", SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    ' a NextID one past BLOCKS - 1
+    buildHead(PLANT_ID_SECOND, @"v1_next_id.bin", PLANT_ID_OUT_OF_RANGE, SPEC_TYPE_HEAD_MORE, NO_DATA_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_THIRD, SPEC_LIFE_FIRST)
+    ' a data offset one past 4,088, in a head whose NextID names a body block the background file's chain reaches
+    buildHead(PLANT_ID_THIRD, @"v1_offset.bin", bgBodyId, SPEC_TYPE_HEAD_MORE, SPEC_MAX_DATA_OFFSET + 1, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_FOURTH, SPEC_LIFE_FIRST)
+    ' a last head whose EndPtr is one byte before its data start
+    buildHead(PLANT_ID_FOURTH, @"v1_end_short.bin", SPEC_HEAD_DATA - 1, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, NO_BYTES)
+    plantImageAt(SLOT_FIFTH, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(V1_PLANTS)
+            expectViolation(fsck.V1_FIELD_RANGE, freeAddr[SLOT_TOP], PLANT_ID_FIRST, freeAddr[SLOT_TOP])
+            expectViolation(fsck.V1_FIELD_RANGE, freeAddr[SLOT_SECOND], PLANT_ID_OUT_OF_RANGE, freeAddr[SLOT_SECOND])
+            expectViolation(fsck.V1_FIELD_RANGE, freeAddr[SLOT_THIRD], PLANT_ID_SECOND, freeAddr[SLOT_THIRD])
+            expectViolation(fsck.V1_FIELD_RANGE, freeAddr[SLOT_FOURTH], PLANT_ID_THIRD, freeAddr[SLOT_FOURTH])
+            expectViolation(fsck.V1_FIELD_RANGE, freeAddr[SLOT_FIFTH], PLANT_ID_FOURTH, freeAddr[SLOT_FIFTH])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): the background file only", BG_FILES)
+    erasePlants()
+
+PRI v2Step() | status
+' Plant a head whose stored CRC has one bit flipped, and a valid head one of whose bytes past its EndPtr is then cleared: V2 at each, and nothing else, as one test.
+
+' Local Variables:
+' @local status - what raw_clear_bits() returned
+
+    utils.startTest(@"V2: a stored block CRC with one bit flipped, and a byte cleared after the block was programmed")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @"v2_stored_crc.bin", SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    imageSeal(SPEC_LIFE_FIRST)
+    plantImage[SPEC_CRC_LONG] ^= CRC_FLIP_BIT
+    plantAt(freeAddr[SLOT_TOP])
+    buildHead(PLANT_ID_SECOND, @"v2_cleared_byte.bin", SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    status := flash.raw_clear_bits(freeAddr[SLOT_SECOND], V2_CLEARED_OFFSET, V2_CLEARED_MASK)
+    utils.evaluateSubStatus(status, @"raw_clear_bits() of a byte past the EndPtr", flash.SUCCESS)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(V2_PLANTS)
+            expectViolation(fsck.V2_BLOCK_CRC, freeAddr[SLOT_TOP], PLANT_ID_FIRST, freeAddr[SLOT_TOP])
+            expectViolation(fsck.V2_BLOCK_CRC, freeAddr[SLOT_SECOND], PLANT_ID_SECOND, freeAddr[SLOT_SECOND])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): the background file only", BG_FILES)
+    erasePlants()
+
+PRI v3Step()
+' Plant one head twice under one ID, 011 at the lower address and 101 at the higher: V3 at the older, which is listed superseded, and the newer kept, as one test.
+
+    utils.startTest(@"V3: one ID held by 011 and by 101; the older reported and listed superseded, the newer kept")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @v3Name, SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_SECOND)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(ONE_VIOLATION)
+            expectViolation(fsck.V3_TWO_GENERATIONS, freeAddr[SLOT_SECOND], PLANT_ID_FIRST, freeAddr[SLOT_SECOND])
+            expectSuperseded(freeAddr[SLOT_SECOND], PLANT_ID_FIRST, SPEC_LIFE_FIRST)
+            expectHeadAt(@v3Name, freeAddr[SLOT_TOP])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): the background file and the copy kept", BG_FILES + ONE_FILE)
+    erasePlants()
+
+PRI v4Step()
+' Plant one head twice under one ID with one lifecycle: V4 at the higher address, which is listed superseded, and the lower kept, as one test.
+
+    utils.startTest(@"V4: one ID held twice by 011; the copy at the higher address reported and listed superseded, the lower kept")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @v4Name, SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(ONE_VIOLATION)
+            expectViolation(fsck.V4_UNORDERED_COPIES, freeAddr[SLOT_TOP], PLANT_ID_FIRST, freeAddr[SLOT_TOP])
+            expectSuperseded(freeAddr[SLOT_TOP], PLANT_ID_FIRST, SPEC_LIFE_FIRST)
+            expectHeadAt(@v4Name, freeAddr[SLOT_SECOND])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): the background file and the copy kept", BG_FILES + ONE_FILE)
+    erasePlants()
+
+PRI v5Step()
+' Plant three broken chains: a NextID no block holds, a NextID that names the background file's head, and a body block whose NextID is its own: V5 at each head, and at the loop's body block under its head, as one test.
+
+    utils.startTest(@"V5: a missing ID, a chain that reaches a head, and a chain that loops to itself, bounded and reported")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @"v5_missing.bin", PLANT_ID_MISSING, SPEC_TYPE_HEAD_MORE, NO_DATA_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_SECOND, @"v5_to_head.bin", bgHeadId, SPEC_TYPE_HEAD_MORE, NO_DATA_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_THIRD, @"v5_loop.bin", PLANT_ID_FOURTH, SPEC_TYPE_HEAD_MORE, NO_DATA_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_THIRD, SPEC_LIFE_FIRST)
+    buildBody(PLANT_ID_FOURTH, PLANT_ID_FOURTH, SPEC_TYPE_BODY_MORE, SPEC_BODY_BYTES)
+    plantImageAt(SLOT_FOURTH, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(V5_BLOCKS_REPORTED)
+            expectViolation(fsck.V5_BROKEN_CHAIN, freeAddr[SLOT_TOP], PLANT_ID_FIRST, freeAddr[SLOT_TOP])
+            expectViolation(fsck.V5_BROKEN_CHAIN, freeAddr[SLOT_SECOND], PLANT_ID_SECOND, freeAddr[SLOT_SECOND])
+            expectViolation(fsck.V5_BROKEN_CHAIN, freeAddr[SLOT_THIRD], PLANT_ID_THIRD, freeAddr[SLOT_THIRD])
+            expectViolation(fsck.V5_BROKEN_CHAIN, freeAddr[SLOT_FOURTH], PLANT_ID_FOURTH, freeAddr[SLOT_THIRD])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): the background file only", BG_FILES)
+            expectFile(@bgName, BG_BYTES, patternCrc(EXPECTED_CRC_SEED, BG_SEED, FILE_START, BG_BYTES), BG_BLOCKS)
+    erasePlants()
+
+PRI v8Step()
+' Plant two valid one-block files of one name: V8 at the one with the higher head address, as one test.
+
+    utils.startTest(@"V8: two files of one name; the later of the pair reported")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @v8Name, SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_SECOND, @v8Name, SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(ONE_VIOLATION)
+            expectViolation(fsck.V8_DUPLICATE_NAME, freeAddr[SLOT_TOP], PLANT_ID_SECOND, freeAddr[SLOT_TOP])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): both files stay", BG_FILES + TWO_PLANTED_FILES)
+    erasePlants()
+
+PRI v9Step()
+' Plant a file whose name is a folder of another file's name: V9 at the file whose name is the folder, as one test.
+
+    utils.startTest(@"V9: a file named as the folder of another file; that file reported")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @v9FolderName, SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_SECOND, @v9InnerName, SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(ONE_VIOLATION)
+            expectViolation(fsck.V9_FILE_IS_FOLDER, freeAddr[SLOT_TOP], PLANT_ID_FIRST, freeAddr[SLOT_TOP])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): both files stay", BG_FILES + TWO_PLANTED_FILES)
+    erasePlants()
+
+PRI v10Step()
+' Plant a v2 head whose filename CRC has one bit flipped, a head whose name area holds no zero byte, and a head whose name is empty: V10 at each, every one kept, and find_file() finds the first by its name, as one test.
+
+    utils.startTest(@"V10: a filename CRC with one bit flipped, a name with no terminator, and an empty name; find_file() finds the first")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @v10CrcName, SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    plantImage[SPEC_NAME_CRC_LONG] ^= NAME_CRC_FLIP
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_SECOND, @"v10_no_terminator.bin", SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    bytefill(@plantImage + SPEC_NAME_OFFSET, UNTERMINATED_FILL, SPEC_NAME_AREA)
+    plantImage[SPEC_NAME_CRC_LONG] := NO_DATA_OFFSET                           ' no filename CRC, and a data offset of 0
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_THIRD, @"v10_empty.bin", SPEC_HEAD_DATA + PLANT_FILE_BYTES, SPEC_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+    BYTE[@plantImage][SPEC_NAME_OFFSET] := NAME_TERMINATOR
+    plantImage[SPEC_NAME_CRC_LONG] := NO_DATA_OFFSET
+    plantImageAt(SLOT_THIRD, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(V10_PLANTS)
+            expectViolation(fsck.V10_NAME_CRC, freeAddr[SLOT_TOP], PLANT_ID_FIRST, freeAddr[SLOT_TOP])
+            expectViolation(fsck.V10_NAME_CRC, freeAddr[SLOT_SECOND], PLANT_ID_SECOND, freeAddr[SLOT_SECOND])
+            expectViolation(fsck.V10_NAME_CRC, freeAddr[SLOT_THIRD], PLANT_ID_THIRD, freeAddr[SLOT_THIRD])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): every head stays a file", BG_FILES + V10_PLANTS)
+            expectHeadAt(@v10CrcName, freeAddr[SLOT_TOP])
+    erasePlants()
+
+PRI v12Step() | fileIdx
+' Plant two heads with a next block whose data offset skips one byte more than their chain holds, and exactly what it holds: V12 at each head, the files kept with their lengths, as one test.
+
+' Local Variables:
+' @local fileIdx - a planted file's entry in the file table
+
+    utils.startTest(@"V12: a data offset that skips more bytes than the chain holds, and one that skips all of them")
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @v12PastName, PLANT_ID_SECOND, SPEC_TYPE_HEAD_MORE, V12_PAST_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    buildBody(PLANT_ID_SECOND, SPEC_BODY_DATA + V12_TAIL_BYTES, SPEC_TYPE_BODY_LAST, V12_TAIL_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_THIRD, @v12AllName, PLANT_ID_FOURTH, SPEC_TYPE_HEAD_MORE, V12_ALL_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_THIRD, SPEC_LIFE_FIRST)
+    buildBody(PLANT_ID_FOURTH, SPEC_BODY_DATA + V12_TAIL_BYTES, SPEC_TYPE_BODY_LAST, V12_TAIL_BYTES)
+    plantImageAt(SLOT_FOURTH, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(V12_PLANTS)
+            expectViolation(fsck.V12_EMPTY_FILE, freeAddr[SLOT_TOP], PLANT_ID_FIRST, freeAddr[SLOT_TOP])
+            expectViolation(fsck.V12_EMPTY_FILE, freeAddr[SLOT_THIRD], PLANT_ID_THIRD, freeAddr[SLOT_THIRD])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): both files stay", BG_FILES + TWO_PLANTED_FILES)
+            fileIdx := fsck.find_file(@v12PastName)
+            utils.evaluateSubValue(fsck.file_length(fileIdx), @"the length of the file skipped past its chain", V12_CHAIN_BYTES - V12_PAST_OFFSET)
+            fileIdx := fsck.find_file(@v12AllName)
+            utils.evaluateSubValue(fsck.file_length(fileIdx), @"the length of the file whose chain is all skipped", V12_CHAIN_BYTES - V12_ALL_OFFSET)
+    erasePlants()
+
+PRI v6Step()
+' Plant two heads whose chains share one body block: V6 at the body block, under the later head, and both files kept; the blocks stay for the mount step, as one test.
+
+    utils.startTest(@"V6: two heads whose chains share one body block; reported at the body block under the later head")
+    bV6Planted := FALSE
+    beginPlants()
+    buildHead(PLANT_ID_FIRST, @v6FirstName, PLANT_ID_THIRD, SPEC_TYPE_HEAD_MORE, NO_DATA_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_THIRD, SPEC_LIFE_FIRST)
+    buildBody(PLANT_ID_THIRD, SPEC_BODY_DATA + PLANT_FILE_BYTES, SPEC_TYPE_BODY_LAST, PLANT_FILE_BYTES)
+    plantImageAt(SLOT_SECOND, SPEC_LIFE_FIRST)
+    buildHead(PLANT_ID_SECOND, @v6SecondName, PLANT_ID_THIRD, SPEC_TYPE_HEAD_MORE, NO_DATA_OFFSET, SPEC_HEAD_BYTES)
+    plantImageAt(SLOT_TOP, SPEC_LIFE_FIRST)
+    if plantsWritten()
+        if runCheck(FALSE)
+            expectViolationCount(ONE_VIOLATION)
+            expectViolation(fsck.V6_SHARED_BODY, freeAddr[SLOT_SECOND], PLANT_ID_THIRD, freeAddr[SLOT_TOP])
+            utils.evaluateSubValue(fsck.file_count(), @"file_count(): both files stay", BG_FILES + TWO_PLANTED_FILES)
+            utils.evaluateSubValue(fsck.file_length(fsck.find_file(@v6FirstName)), @"the first file's length", SPEC_HEAD_BYTES + PLANT_FILE_BYTES)
+            utils.evaluateSubValue(fsck.file_length(fsck.find_file(@v6SecondName)), @"the second file's length", SPEC_HEAD_BYTES + PLANT_FILE_BYTES)
+            bV6Planted := TRUE
+    ifnot bV6Planted
+        erasePlants()
+
+PRI v6MountStep() | digestBefore, bCanMount, canError, mountStatus, firstClass, bodyClass, secondClass, violationCnt, fileCnt, firstIdx, secondIdx
+' Call can_mount() on the two heads that share a body block and prove with flash_digest() that it changes no block; then mount() and record, through the checker, what it did, as one test.
+
+' Local Variables:
+' @local digestBefore - flash_digest() before can_mount()
+' @local bCanMount - what can_mount() returned
+' @local canError - error() after it
+' @local mountStatus - what mount() returned
+' @local firstClass - the first head's class after mount()
+' @local bodyClass - the shared body block's class after mount()
+' @local secondClass - the second head's class after mount()
+' @local violationCnt - violations found after mount()
+' @local fileCnt - files found after mount()
+' @local firstIdx - find_file() of the first name after mount()
+' @local secondIdx - find_file() of the second name after mount()
+
+    utils.startTest(@"two heads sharing a body block: can_mount() changes no block, and what mount() does is recorded")
+    utils.evaluateSubValue(bV6Planted, @"the shared body block case was planted", TRUE)
+    if bV6Planted
+        if runCheck(TRUE)
+            digestBefore := fsck.flash_digest()
+            bCanMount := flash.can_mount()
+            canError := flash.error()
+            if runCheck(TRUE)
+                utils.evaluateSubValue(fsck.flash_digest(), @"flash_digest() after can_mount() is the one before it", digestBefore)
+            mountStatus := flash.mount()
+            if runCheck(FALSE)
+                firstClass := fsck.block_class(freeAddr[SLOT_THIRD])
+                bodyClass := fsck.block_class(freeAddr[SLOT_SECOND])
+                secondClass := fsck.block_class(freeAddr[SLOT_TOP])
+                violationCnt := fsck.violation_count()
+                fileCnt := fsck.file_count()
+                firstIdx := fsck.find_file(@v6FirstName)
+                secondIdx := fsck.find_file(@v6SecondName)
+                ' what mount() does with a body block on two chains is not yet established: it is recorded, not checked
+                DEBUG("  can_mount(): ", sdec_(bCanMount), ", error(): ", sdec_(canError), ", mount(): ", sdec_(mountStatus))
+                DEBUG("  after mount(), classes: first head ", udec_(firstClass), ", shared body ", udec_(bodyClass), ", second head ", udec_(secondClass))
+                DEBUG("  after mount(): violations ", udec_(violationCnt), ", files ", udec_(fileCnt), ", find_file() first ", sdec_(firstIdx), ", second ", sdec_(secondIdx))
+        plantedCnt := 0                                 ' the filesystem may now be mounted: the next format() cancels these blocks
+
+PRI testFullFlash()
+' One file that takes every block: no violation, every block active, and the file decoded whole with a chain of BLOCKS blocks.
+
+    utils.startTestGroup(@"a full flash: one file whose chain holds every block")
+    if freshFlash()
+        fullFillStep()
+        fullCheckStep()
+
+PRI fullFillStep() | freeCnt, status
+' Make one file of every free block with create_file(), then unmount, as one test.
+
+' Local Variables:
+' @local freeCnt - free blocks, as stats() counts them
+' @local status - what create_file() and unmount() returned
+
+    utils.startTest(@"create_file() of one file that takes every block, then unmount")
+    _, freeCnt, _ := flash.stats()
+    utils.evaluateSubValue(freeCnt, @"every block is free after format()", flash.BLOCKS)
+    status := flash.create_file(@fullName, FULL_FILL, FULL_BYTES)
+    utils.evaluateSubStatus(status, @"create_file()", flash.SUCCESS)
+    _, freeCnt, _ := flash.stats()
+    utils.evaluateSubValue(freeCnt, @"no block is free", NO_BLOCKS)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+
+PRI fullCheckStep()
+' Check the full flash with check_full(): no violation, every block active, one file, decoded whole over BLOCKS blocks, as one test.
+
+    utils.startTest(@"check_full() of the full flash: no violation, every block active, and the file whole over BLOCKS blocks")
+    if runCheck(TRUE)
+        expectNoViolation()
+        utils.evaluateSubValue(countClass(fsck.CLASS_ACTIVE), @"every block is active", flash.BLOCKS)
+        utils.evaluateSubValue(fsck.file_count(), @"file_count(): one file", ONE_FILE)
+        expectFile(@fullName, FULL_BYTES, fillCrc(FULL_FILL, FULL_BYTES), flash.BLOCKS)
+
+PRI testFileTableBound()
+' One one-byte file in every block: the file table at its bound of BLOCKS entries, no violation, and every file decoded.
+
+    utils.startTestGroup(@"the file table at its bound: a one-byte file in every block")
+    if freshFlash()
+        tableFillStep()
+        tableCheckStep()
+
+PRI tableFillStep() | fileIdx, freeCnt, status
+' Make a one-byte file in every block with create_file(), each of its own name and fill byte, then unmount, as one test.
+
+' Local Variables:
+' @local fileIdx - the number of the file made
+' @local freeCnt - free blocks, as stats() counts them
+' @local status - what create_file() and unmount() returned
+
+    utils.startTest(@"create_file() of a one-byte file in every block, then unmount")
+    fileIdx := 0
+    status := flash.SUCCESS
+    repeat while fileIdx < flash.BLOCKS AND status == flash.SUCCESS     ' each pass makes one file, and a failure ends it
+        status := flash.create_file(setTableName(fileIdx), tableFill(fileIdx), ONE_BYTE)
+        fileIdx++
+    utils.evaluateSubStatus(status, @"create_file() of each file", flash.SUCCESS)
+    utils.evaluateSubValue(fileIdx, @"files made", flash.BLOCKS)
+    _, freeCnt, _ := flash.stats()
+    utils.evaluateSubValue(freeCnt, @"no block is free", NO_BLOCKS)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+
+PRI tableCheckStep() | fileIdx, entryIdx, decodedCnt
+' Check the flash with check_full(): no violation, every block active, BLOCKS files, and each found by its name with its
+' length and data CRC, as one test.
+
+' Local Variables:
+' @local fileIdx - the number of the file looked up
+' @local entryIdx - what find_file() returned for it
+' @local decodedCnt - files found with the length and data CRC they were made with
+
+    utils.startTest(@"check_full() at the bound: no violation, every block active, BLOCKS files, each decoded as made")
+    if runCheck(TRUE)
+        expectNoViolation()
+        utils.evaluateSubValue(countClass(fsck.CLASS_ACTIVE), @"every block is active", flash.BLOCKS)
+        utils.evaluateSubValue(fsck.file_count(), @"file_count(): one file for each block", flash.BLOCKS)
+        expectFile(setTableName(0), ONE_BYTE, fillCrc(tableFill(0), ONE_BYTE), ONE_BLOCK)
+        expectFile(setTableName(flash.BLOCKS - 1), ONE_BYTE, fillCrc(tableFill(flash.BLOCKS - 1), ONE_BYTE), ONE_BLOCK)
+        decodedCnt := 0
+        repeat flash.BLOCKS with fileIdx                ' each pass looks up one file
+            entryIdx := fsck.find_file(setTableName(fileIdx))
+            if entryIdx >= 0
+                if fsck.file_length(entryIdx) == ONE_BYTE AND fsck.file_data_crc(entryIdx) == fillCrc(tableFill(fileIdx), ONE_BYTE)
+                    decodedCnt++
+        utils.evaluateSubValue(decodedCnt, @"files found by find_file() with the length and data CRC made", flash.BLOCKS)
+
+PRI freshFlash() : bReady | status
+' Format the flash for a group, as one test: every active block is cancelled and the filesystem mounted with no file.
+
+' @returns bReady - TRUE when format() succeeded
+
+' Local Variables:
+' @local status - what format() returned
+
+    utils.startTest(@"format() for the group")
+    status := flash.format()
+    utils.evaluateSubStatus(status, @"format()", flash.SUCCESS)
+    bReady := status == flash.SUCCESS
+
+PRI runCheck(bFull) : bChecked | status
+' Run check() or check_full(), and record its status as a sub-check.
+
+' @param bFull - TRUE for check_full(), FALSE for check()
+' @returns bChecked - TRUE when the check read every block
+
+' Local Variables:
+' @local status - what the check returned
+
+    if bFull
+        status := fsck.check_full()
+    else
+        status := fsck.check()
+    utils.evaluateSubStatus(status, bFull ? @"check_full()" : @"check()", flash.SUCCESS)
+    bChecked := status == flash.SUCCESS
+
+PRI expectNoViolation()
+' Check the last check found no violation.
+
+    expectViolationCount(NO_VIOLATIONS)
+
+PRI expectViolationCount(violationCnt)
+' Check the last check found a number of violations, and show the ones it found when it did not.
+
+' @param violationCnt - the violations expected
+
+    utils.evaluateSubValue(fsck.violation_count(), @"violation_count()", violationCnt)
+    if fsck.violation_count() <> violationCnt
+        showViolations()
+
+PRI showViolations() | entryIdx, rule, blockAddr, blockId, groupAddr, pText
+' Show the first violations of the last check.
+
+' Local Variables:
+' @local entryIdx - the violation shown
+' @local rule - its rule
+' @local blockAddr - the block it names
+' @local blockId - that block's ThisID
+' @local groupAddr - the head it is grouped under
+' @local pText - address of its rule's text
+
+    repeat (fsck.violation_count() <# VIOLATIONS_SHOWN) with entryIdx
+        rule, blockAddr, blockId, groupAddr := fsck.violation(entryIdx)
+        pText := fsck.violation_text(rule)
+        DEBUG("  found V", udec_(rule), " at block ", uhex_word_(blockAddr), ", ID ", udec_(blockId), ", under head ", uhex_word_(groupAddr), ": ", zstr_(pText))
+
+PRI expectViolation(rule, blockAddr, blockId, groupAddr) | entryIdx, foundRule, foundAddr, foundId, foundGroup, bFound
+' Check the last check's violation list holds an entry of a rule at a block, with the block's ThisID and grouped under a head.
+
+' @param rule - the rule expected
+' @param blockAddr - the block it must name
+' @param blockId - that block's ThisID, as planted
+' @param groupAddr - the head it must be grouped under
+
+' Local Variables:
+' @local entryIdx - the violation compared
+' @local foundRule - its rule
+' @local foundAddr - the block it names
+' @local foundId - that block's ThisID, as the checker read it
+' @local foundGroup - the head it is grouped under
+' @local bFound - TRUE when an entry of the rule names the block
+
+    bFound := FALSE
+    repeat fsck.violation_count() with entryIdx
+        foundRule, foundAddr, foundId, foundGroup := fsck.violation(entryIdx)
+        if foundRule == rule AND foundAddr == blockAddr
+            bFound := TRUE
+            quit
+    utils.evaluateSubValue(bFound, fsck.violation_text(rule), TRUE)
+    if bFound
+        utils.evaluateSubValue(foundId, @"the ThisID of the block reported", blockId)
+        utils.evaluateSubValue(foundGroup, @"the head the violation is grouped under", groupAddr)
+
+PRI expectSuperseded(blockAddr, blockId, lifecycle) | entry
+' Check the superseded list holds one entry: a block, its ID and its lifecycle.
+
+' @param blockAddr - the block expected
+' @param blockId - its ID, as planted
+' @param lifecycle - its lifecycle, as planted
+
+' Local Variables:
+' @local entry - the list's entry
+
+    utils.evaluateSubValue(fsck.list_count(fsck.LIST_SUPERSEDED), @"one superseded copy", ONE_BLOCK)
+    entry := fsck.list_entry(fsck.LIST_SUPERSEDED, FIRST_ENTRY)
+    utils.evaluateSubValue(entry & fsck.COPY_ADDRESS_MASK, @"list_entry(): the superseded copy's address", blockAddr)
+    utils.evaluateSubValue((entry >> fsck.COPY_ID_SHIFT) & SPEC_FIELD_MASK, @"list_entry(): its ID", blockId)
+    utils.evaluateSubValue((entry >> fsck.COPY_LIFE_SHIFT) & SPEC_LIFE_MASK, @"list_entry(): its lifecycle", lifecycle)
+
+PRI expectHeadAt(pName, headAddr) | fileIdx
+' Check find_file() finds a name, and that its file's head is a block.
+
+' @param pName - address of zstring with the name
+' @param headAddr - the block its head must be
+
+' Local Variables:
+' @local fileIdx - what find_file() returned
+
+    fileIdx := fsck.find_file(pName)
+    utils.evaluateSubValue(fileIdx >= 0, @"find_file() finds the name", TRUE)
+    if fileIdx >= 0
+        utils.evaluateSubValue(fsck.file_block(fileIdx, HEAD_PLACE), @"its head is the block expected", headAddr)
+
+PRI expectFile(pName, byteCount, expectedCrc, blockCnt) : fileIdx
+' Check the last check decoded a file of a name with a length, a data CRC and a block count computed here.
+
+' @param pName - address of zstring with the file name
+' @param byteCount - its length
+' @param expectedCrc - data_crc() of its bytes, from EXPECTED_CRC_SEED
+' @param blockCnt - blocks of its chain
+' @returns fileIdx - its entry in the file table, or the code find_file() returned
+
+    DEBUG("  file ", zstr_(pName))
+    fileIdx := fsck.find_file(pName)
+    utils.evaluateSubValue(fileIdx >= 0, pName, TRUE)
+    if fileIdx >= 0
+        utils.evaluateSubValue(fsck.file_length(fileIdx), @"file_length()", byteCount)
+        utils.evaluateSubValue(fsck.file_data_crc(fileIdx), @"file_data_crc()", expectedCrc)
+        utils.evaluateSubValue(fsck.file_block(fileIdx, blockCnt - ONE_BLOCK) >= 0, @"file_block() of its last block", TRUE)
+        utils.evaluateSubValue(fsck.file_block(fileIdx, blockCnt), @"file_block() past its last block", flash.E_END_OF_FILE)
+
+PRI rawCopyCheck(blockAddr, blockId, lifecycle) | pBlock
+' Read a block raw and check it reads inactive, holds an ID, and has a block CRC that matches with a lifecycle, computed here.
+
+' @param blockAddr - the block
+' @param blockId - the ThisID it must hold
+' @param lifecycle - the lifecycle its CRC must match with
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+
+    pBlock := flash.raw_read_block(blockAddr)
+    utils.evaluateSubValue(pBlock >= 0, @"raw_read_block() of the inactive block", TRUE)
+    if pBlock >= 0
+        utils.evaluateSubValue(specLife(LONG[pBlock][0]), @"the block reads inactive", SPEC_LIFE_INACTIVE)
+        utils.evaluateSubValue(specId(LONG[pBlock][0]), @"the block's ThisID", blockId)
+        utils.evaluateSubValue(specCrcMatches(pBlock, lifecycle), @"its block CRC matches with the lifecycle", TRUE)
+
+PRI countFlagged(flagBit) : blockCnt | blockAddr
+' Count the blocks whose flags from the last check hold a bit.
+
+' @param flagBit - the flag bit
+' @returns blockCnt - blocks with it set
+
+' Local Variables:
+' @local blockAddr - the block taken
+
+    blockCnt := 0
+    repeat flash.BLOCKS with blockAddr
+        if fsck.block_flags(blockAddr) & flagBit
+            blockCnt++
+
+PRI countClass(blockClass) : blockCnt | blockAddr
+' Count the blocks the last check gave a class.
+
+' @param blockClass - the class
+' @returns blockCnt - blocks of that class
+
+' Local Variables:
+' @local blockAddr - the block taken
+
+    blockCnt := 0
+    repeat flash.BLOCKS with blockAddr
+        if fsck.block_class(blockAddr) == blockClass
+            blockCnt++
+
+PRI headFirstLong(pName) : firstLong | fileIdx
+' Read raw the first long of the head of a file the last check found.
+
+' @param pName - address of zstring with the file name
+' @returns firstLong - the long, or 0 when the file was not found or its head could not be read
+
+' Local Variables:
+' @local fileIdx - the file's entry in the file table
+
+    firstLong := 0
+    fileIdx := fsck.find_file(pName)
+    if fileIdx >= 0
+        firstLong := rawFirstLong(fsck.file_block(fileIdx, HEAD_PLACE))
+
+PRI rawFirstLong(blockAddr) : firstLong | pBlock
+' Read raw the first long of a block.
+
+' @param blockAddr - the block
+' @returns firstLong - the long, or 0 when it could not be read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+
+    firstLong := 0
+    pBlock := flash.raw_read_block(blockAddr)
+    if pBlock >= 0                                      ' a hub address is never negative: a negative value is the driver's code
+        firstLong := LONG[pBlock][0]
+
+PRI rawDataOffset(blockAddr) : dataOffset | pBlock
+' Read raw the data offset of a v2 head: bits 11..0 of its long at $004.
+
+' @param blockAddr - the head
+' @returns dataOffset - its data offset, or NO_DATA_READ when it could not be read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+
+    dataOffset := NO_DATA_READ
+    pBlock := flash.raw_read_block(blockAddr)
+    if pBlock >= 0
+        dataOffset := LONG[pBlock][SPEC_NAME_CRC_LONG] & SPEC_FIELD_MASK
+
+PRI pickFreeAddr(fromAddr) : blockAddr | scanAddr, pBlock
+' Find, read raw, the highest block at or below an address whose lifecycle is not active.
+
+' @param fromAddr - the address the scan starts at
+' @returns blockAddr - the block, or NO_BLOCK when there is none
+
+' Local Variables:
+' @local scanAddr - the block read
+' @local pBlock - the driver's raw buffer holding it, or its code
+
+    blockAddr := NO_BLOCK
+    if fromAddr >= 0
+        repeat scanAddr from fromAddr to 0
+            pBlock := flash.raw_read_block(scanAddr)
+            if pBlock >= 0
+                if isActiveLife(specLife(LONG[pBlock][0])) == FALSE
+                    blockAddr := scanAddr
+                    quit
+
+PRI scrubInactive() : status | blockAddr, pBlock, firstLong, scrubCnt
+' Erase every block whose lifecycle reads inactive but whose first long or CRC long does not read erased, so that no check finds a fork or a leftover an earlier program left; called while the filesystem is not mounted.
+
+' @returns status - SUCCESS, or the code of the read or erase that failed
+
+' Local Variables:
+' @local blockAddr - the block read
+' @local pBlock - the driver's raw buffer holding it, or its code
+' @local firstLong - its first long
+' @local scrubCnt - blocks erased
+
+    status := flash.SUCCESS
+    scrubCnt := 0
+    repeat flash.BLOCKS with blockAddr
+        pBlock := flash.raw_read_block(blockAddr)
+        if pBlock < 0
+            status := pBlock
+            quit
+        firstLong := LONG[pBlock][0]
+        if specLife(firstLong) == SPEC_LIFE_INACTIVE AND (firstLong <> SPEC_ERASED_LONG OR LONG[pBlock][SPEC_CRC_LONG] <> SPEC_ERASED_LONG)
+            status := eraseBlock(blockAddr)
+            if status <> flash.SUCCESS
+                quit
+            scrubCnt++
+    DEBUG("* inactive blocks erased before the run: ", udec_(scrubCnt))
+
+PRI eraseBlock(blockAddr) : status
+' Erase a block, by programming it with an image of erased bytes; called while the filesystem is not mounted.
+
+' @param blockAddr - the block
+' @returns status - what raw_write_block() returned
+
+    imageStart()
+    status := flash.raw_write_block(blockAddr, @plantImage)
+
+PRI beginPlants()
+' Start a plant case: no block planted, no plant refused.
+
+    plantErrors := NO_ERRORS
+    plantedCnt := 0
+
+PRI plantsWritten() : bWritten
+' Check every block planted since beginPlants() was written, as a sub-check.
+
+' @returns bWritten - TRUE when raw_write_block() refused none
+
+    utils.evaluateSubValue(plantErrors, @"every block planted with raw_write_block()", NO_ERRORS)
+    bWritten := plantErrors == NO_ERRORS
+
+PRI erasePlants() | recordIdx, eraseErrors
+' Erase every block planted since beginPlants(), as a sub-check.
+
+' Local Variables:
+' @local recordIdx - the planted block taken
+' @local eraseErrors - blocks that could not be erased
+
+    eraseErrors := NO_ERRORS
+    repeat plantedCnt with recordIdx
+        if eraseBlock(plantedAddrs[recordIdx]) <> flash.SUCCESS
+            eraseErrors++
+    plantedCnt := 0
+    utils.evaluateSubValue(eraseErrors, @"every planted block erased again", NO_ERRORS)
+
+PRI plantImageAt(slotIdx, lifecycle)
+' Seal the plant image with a lifecycle and plant it at a plant slot.
+
+' @param slotIdx - the plant slot
+' @param lifecycle - the active lifecycle its CRC is computed with and it holds
+
+    imageSeal(lifecycle)
+    plantAt(freeAddr[slotIdx])
+
+PRI plantAt(blockAddr) | status
+' Program a block with the plant image, counting a refusal, and record the block for erasePlants().
+
+' @param blockAddr - the block
+
+' Local Variables:
+' @local status - what raw_write_block() returned
+
+    status := flash.raw_write_block(blockAddr, @plantImage)
+    if status <> flash.SUCCESS
+        plantErrors++
+    if plantedCnt < PLANT_SLOTS
+        plantedAddrs[plantedCnt] := blockAddr
+        plantedCnt++
+
+PRI buildHead(blockId, pName, nextOrEnd, typeBits, dataOffset, dataBytes)
+' Build a v2 head in the plant image, not yet sealed: its first long, its filename CRC and data offset, its name and the $E5 filler, and data bytes of the pattern.
+
+' @param blockId - its ThisID
+' @param pName - address of zstring with its name
+' @param nextOrEnd - its NextID, or its EndPtr when it is a last block
+' @param typeBits - SPEC_TYPE_HEAD_LAST or SPEC_TYPE_HEAD_MORE
+' @param dataOffset - its data offset
+' @param dataBytes - data bytes of the pattern from its data start
+
+    imageStart()
+    imageFirstLong(nextOrEnd, blockId, typeBits)
+    imageV2Name(pName, dataOffset)
+    imageData(SPEC_HEAD_DATA, dataBytes, PLANT_SEED, FILE_START)
+
+PRI buildBody(blockId, nextOrEnd, typeBits, dataBytes)
+' Build a body block in the plant image, not yet sealed.
+
+' @param blockId - its ThisID
+' @param nextOrEnd - its NextID, or its EndPtr when it is a last block
+' @param typeBits - SPEC_TYPE_BODY_LAST or SPEC_TYPE_BODY_MORE
+' @param dataBytes - data bytes of the pattern from its data start
+
+    imageStart()
+    imageFirstLong(nextOrEnd, blockId, typeBits)
+    imageData(SPEC_BODY_DATA, dataBytes, PLANT_SEED, FILE_START)
+
+PRI imageStart()
+' Fill the plant image with erased bytes.
+
+    bytefill(@plantImage, SPEC_ERASED_BYTE, SPEC_BLOCK_BYTES)
+
+PRI imageFirstLong(nextOrEnd, blockId, typeBits)
+' Write the plant image's first long: its NextID or EndPtr, its ThisID, the inactive lifecycle, the reserved bits and its type.
+
+' @param nextOrEnd - the NextID, or the EndPtr of a last block
+' @param blockId - the ThisID
+' @param typeBits - one of the SPEC_TYPE_ values
+
+    plantImage[0] := ((nextOrEnd & SPEC_FIELD_MASK) << SPEC_NEXT_SHIFT) | ((blockId & SPEC_FIELD_MASK) << SPEC_ID_SHIFT) | (SPEC_LIFE_INACTIVE << SPEC_LIFE_SHIFT) | SPEC_RESERVED_BITS | typeBits
+
+PRI imageV2Name(pName, dataOffset)
+' Write a v2 head's long at $004, its filename CRC over the name and its data offset, then its name, its terminator and the $E5 filler.
+
+' @param pName - address of zstring with the name
+' @param dataOffset - the data offset
+
+    plantImage[SPEC_NAME_CRC_LONG] := (specNameCrc(pName) << SPEC_NAME_CRC_SHIFT) | (dataOffset & SPEC_FIELD_MASK)
+    bytefill(@plantImage + SPEC_NAME_OFFSET, SPEC_V2_FILLER, SPEC_NAME_AREA)
+    bytemove(@plantImage + SPEC_NAME_OFFSET, pName, strsize(pName) + TERMINATOR_BYTES)
+
+PRI imageV14Name(pName)
+' Write a v1.4 head's long at $004, the block CRC's GETCRC of the name and its terminator, then the name and its terminator; the $FF filler stays.
+
+' @param pName - address of zstring with the name
+
+    plantImage[SPEC_NAME_CRC_LONG] := getcrc(pName, SPEC_BLOCK_POLY, strsize(pName) + TERMINATOR_BYTES)
+    bytemove(@plantImage + SPEC_NAME_OFFSET, pName, strsize(pName) + TERMINATOR_BYTES)
+
+PRI imageData(dataStart, byteCount, seed, startOffset) | byteIdx
+' Write pattern bytes into the plant image.
+
+' @param dataStart - the image offset of the first byte
+' @param byteCount - bytes to write
+' @param seed - the pattern's seed
+' @param startOffset - the file offset of the first byte, which the pattern is generated from
+
+' Local Variables:
+' @local byteIdx - the byte written
+
+    repeat byteCount with byteIdx
+        BYTE[@plantImage][dataStart + byteIdx] := patternByte(startOffset + byteIdx, seed)
+
+PRI imageSeal(lifecycle)
+' Set the plant image's lifecycle bits and install its block CRC, computed with them over $000..$FFB.
+
+' @param lifecycle - the lifecycle
+
+    BYTE[@plantImage] := (BYTE[@plantImage] & !SPEC_LIFE_BYTE_MASK) | (lifecycle << SPEC_LIFE_SHIFT)
+    plantImage[SPEC_CRC_LONG] := getcrc(@plantImage, SPEC_BLOCK_POLY, SPEC_CRC_OFFSET)
+
+PRI specCrcMatches(pBlock, lifecycle) : bMatches
+' Tell whether a block's stored CRC equals its block CRC computed with a lifecycle, on a copy in the plant image.
+
+' @param pBlock - address of the block's 4,096 bytes
+' @param lifecycle - the lifecycle to compute with
+' @returns bMatches - TRUE when the CRCs are equal
+
+    bytemove(@plantImage, pBlock, SPEC_BLOCK_BYTES)
+    BYTE[@plantImage] := (BYTE[@plantImage] & !SPEC_LIFE_BYTE_MASK) | (lifecycle << SPEC_LIFE_SHIFT)
+    bMatches := getcrc(@plantImage, SPEC_BLOCK_POLY, SPEC_CRC_OFFSET) == plantImage[SPEC_CRC_LONG]
+
+PRI specNameCrc(pName) : nameCrc
+' Compute the filename CRC of a v2 head: GETCRC of the name without its terminator, with the 20-bit polynomial.
+
+' @param pName - address of zstring with the name
+' @returns nameCrc - the 20-bit CRC
+
+    nameCrc := getcrc(pName, SPEC_NAME_POLY, strsize(pName))
+
+PRI specLife(firstLong) : lifecycle
+' Return the lifecycle of a first long.
+
+' @param firstLong - a block's first long
+' @returns lifecycle - bits 7..5
+
+    lifecycle := (firstLong >> SPEC_LIFE_SHIFT) & SPEC_LIFE_MASK
+
+PRI specId(firstLong) : blockId
+' Return the ThisID of a first long.
+
+' @param firstLong - a block's first long
+' @returns blockId - bits 19..8
+
+    blockId := (firstLong >> SPEC_ID_SHIFT) & SPEC_FIELD_MASK
+
+PRI specNextLife(lifecycle) : nextLife
+' Return the lifecycle after an active one in the ring 011, 101, 110, 011.
+
+' @param lifecycle - an active lifecycle
+' @returns nextLife - the one after it
+
+    case lifecycle
+        SPEC_LIFE_FIRST: nextLife := SPEC_LIFE_SECOND
+        SPEC_LIFE_SECOND: nextLife := SPEC_LIFE_THIRD
+        other: nextLife := SPEC_LIFE_FIRST
+
+PRI isActiveLife(lifecycle) : bActive
+' Tell whether a lifecycle is active: three bits with one zero.
+
+' @param lifecycle - the lifecycle
+' @returns bActive - TRUE for 011, 101 and 110
+
+    bActive := (lifecycle & !SPEC_LIFE_MASK) == 0 AND ONES lifecycle == SPEC_ACTIVE_ONES
+
+PRI specBlockCount(byteCount) : blockCnt
+' Count the blocks a chain needs for its data: a head, then body blocks.
+
+' @param byteCount - data bytes of the chain
+' @returns blockCnt - its blocks
+
+    blockCnt := ONE_BLOCK
+    if byteCount > SPEC_HEAD_BYTES
+        blockCnt += (byteCount - SPEC_HEAD_BYTES + SPEC_BODY_BYTES - ONE_BYTE) / SPEC_BODY_BYTES
+
+PRI patternByte(offset, seed) : byteValue
+' Return the pattern byte at a file offset.
+
+' @param offset - the file offset
+' @param seed - the pattern's seed
+' @returns byteValue - the byte
+
+    byteValue := (offset + seed + (offset >> PATTERN_BLOCK_SHIFT) * PATTERN_MIX) & BYTE_VALUE_MASK
+
+PRI fillChunk(startOffset, byteCount, seed) | byteIdx
+' Fill the chunk buffer with pattern bytes.
+
+' @param startOffset - the file offset of the first byte
+' @param byteCount - bytes to fill, at most CHUNK_BYTES
+' @param seed - the pattern's seed
+
+' Local Variables:
+' @local byteIdx - the byte filled
+
+    repeat byteCount with byteIdx
+        chunkBuf[byteIdx] := patternByte(startOffset + byteIdx, seed)
+
+PRI patternCrc(crcIn, seed, startOffset, byteCount) : crcOut | doneCnt, chunkCnt
+' Continue a data CRC over pattern bytes generated again, with the checker's data_crc().
+
+' @param crcIn - the CRC so far: EXPECTED_CRC_SEED for a file's first byte
+' @param seed - the pattern's seed
+' @param startOffset - the file offset of the first byte
+' @param byteCount - bytes to take
+' @returns crcOut - the CRC after them
+
+' Local Variables:
+' @local doneCnt - bytes taken
+' @local chunkCnt - bytes of the chunk taken
+
+    crcOut := crcIn
+    doneCnt := 0
+    repeat while doneCnt < byteCount                    ' each pass takes one chunk
+        chunkCnt := (byteCount - doneCnt) <# CHUNK_BYTES
+        fillChunk(startOffset + doneCnt, chunkCnt, seed)
+        crcOut := fsck.data_crc(crcOut, @chunkBuf, chunkCnt)
+        doneCnt += chunkCnt
+
+PRI fillCrc(fillValue, byteCount) : crcOut | doneCnt, chunkCnt
+' Compute a file's data CRC over bytes that all hold one value, with the checker's data_crc().
+
+' @param fillValue - the byte value
+' @param byteCount - bytes of the file
+' @returns crcOut - the CRC
+
+' Local Variables:
+' @local doneCnt - bytes taken
+' @local chunkCnt - bytes of the chunk taken
+
+    crcOut := EXPECTED_CRC_SEED
+    bytefill(@chunkBuf, fillValue, byteCount <# CHUNK_BYTES)   ' only the bytes the first chunk hashes: a later chunk is no longer
+    doneCnt := 0
+    repeat while doneCnt < byteCount                    ' each pass takes one chunk
+        chunkCnt := (byteCount - doneCnt) <# CHUNK_BYTES
+        crcOut := fsck.data_crc(crcOut, @chunkBuf, chunkCnt)
+        doneCnt += chunkCnt
+
+PRI writePattern(handle, startOffset, byteCount, seed) : bWritten | doneCnt, chunkCnt, writeCount
+' Write pattern bytes to an open file, a chunk at a time.
+
+' @param handle - handle of the file
+' @param startOffset - the file offset of the first byte, which the pattern is generated from
+' @param byteCount - bytes to write
+' @param seed - the pattern's seed
+' @returns bWritten - TRUE when every byte was written
+
+' Local Variables:
+' @local doneCnt - bytes written
+' @local chunkCnt - bytes of the chunk written
+' @local writeCount - what write() returned
+
+    bWritten := TRUE
+    doneCnt := 0
+    repeat while doneCnt < byteCount AND bWritten       ' each pass writes one chunk, and a short write ends it
+        chunkCnt := (byteCount - doneCnt) <# CHUNK_BYTES
+        fillChunk(startOffset + doneCnt, chunkCnt, seed)
+        writeCount := flash.write(handle, @chunkBuf, chunkCnt)
+        bWritten := writeCount == chunkCnt
+        doneCnt += chunkCnt
+
+PRI writeFile(pName, byteCount, seed) : bWritten | handle, status
+' Write a file of pattern bytes with "w".
+
+' @param pName - address of zstring with the file name
+' @param byteCount - bytes to write
+' @param seed - the pattern's seed
+' @returns bWritten - TRUE when every byte was written and the close succeeded
+
+' Local Variables:
+' @local handle - handle of the file
+' @local status - what close() returned
+
+    bWritten := FALSE
+    handle := flash.open(pName, flash.FILEMODE_WRITE)
+    if isUsableHandle(handle)
+        bWritten := writePattern(handle, FILE_START, byteCount, seed)
+        status := utils.closeHandle(handle)
+        bWritten := bWritten AND status == flash.SUCCESS
+
+PRI writeCircular(pName, limitBytes, seed) : bWritten | handle, status
+' Write TRIM_TOTAL_BYTES pattern bytes to a new circular file with "a"; its close trims it to its limit.
+
+' @param pName - address of zstring with the file name
+' @param limitBytes - the file's size limit
+' @param seed - the pattern's seed
+' @returns bWritten - TRUE when every byte was written and the close succeeded
+
+' Local Variables:
+' @local handle - handle of the file
+' @local status - what close() returned
+
+    bWritten := FALSE
+    handle := flash.open_circular(pName, flash.FILEMODE_APPEND, limitBytes)
+    if isUsableHandle(handle)
+        bWritten := writePattern(handle, FILE_START, TRIM_TOTAL_BYTES, seed)
+        status := utils.closeHandle(handle)
+        bWritten := bWritten AND status == flash.SUCCESS
+
+PRI setTableName(fileIdx) : pName | digitIdx, numberLeft
+' Set the number of the bound group's file name to a file's number, in decimal.
+
+' @param fileIdx - the file's number, 0 to BLOCKS - 1
+' @returns pName - address of zstring with its name
+
+' Local Variables:
+' @local digitIdx - the digit set, from the last
+' @local numberLeft - the digits of the number not yet set
+
+    numberLeft := fileIdx
+    repeat digitIdx from TABLE_NAME_DIGITS - 1 to 0     ' each pass sets one digit, the lowest first
+        BYTE[@tableName][TABLE_DIGITS_AT + digitIdx] := "0" + numberLeft // utils.DECIMAL_BASE
+        numberLeft /= utils.DECIMAL_BASE
+    pName := @tableName
+
+PRI tableFill(fileIdx) : fillValue
+' Return the byte the bound group's file of a number is filled with.
+
+' @param fileIdx - the file's number
+' @returns fillValue - its fill byte
+
+    fillValue := fileIdx & BYTE_VALUE_MASK
+
+PRI isUsableHandle(handle) : bUsable
+' Tell whether a value is one of the handles open() hands out.
+
+' @param handle - value open() returned
+' @returns bUsable - TRUE when the value is inside the range of handles
+
+    bUsable := handle >= utils.FIRST_HANDLE AND handle < utils.FIRST_HANDLE + flash.MAX_FILES_OPEN
+
+PRI cleanName(fileIdx) : pName
+' Return the name of a clean file.
+
+' @param fileIdx - one of the CLEAN_ values
+' @returns pName - address of zstring with its name
+
+    pName := lookupz(fileIdx : @"fc_one_byte.bin", @"fc_small.bin", @"fc_head_full.bin", @"fc_two_blocks.bin", @"fc_many_blocks.bin", @"fc_dir/fc_in_folder.bin", @"fc_ring_once.bin", @"fc_ring_twice.bin", @"fc_ring_thrice.bin", @"fc_v14.bin")
+
+PRI cleanLength(fileIdx) : byteCount
+' Return the length of a clean file.
+
+' @param fileIdx - one of the CLEAN_ values
+' @returns byteCount - its length
+
+    byteCount := lookupz(fileIdx : ONE_BYTE, CLEAN_SMALL_BYTES, SPEC_HEAD_BYTES, CLEAN_TWO_BYTES, CLEAN_MANY_BYTES, CLEAN_FOLDER_BYTES, RING_BYTES, RING_BYTES, RING_BYTES, V14_BYTES)
+
+PRI cleanSeed(fileIdx) : seed
+' Return the pattern seed of a clean file.
+
+' @param fileIdx - one of the CLEAN_ values
+' @returns seed - its seed
+
+    seed := CLEAN_SEED_BASE + fileIdx
+
+PRI writerTitle(caseIdx) : pTitle
+' Return the title of a writer case's test.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns pTitle - address of zstring with the title
+
+    pTitle := lookupz(caseIdx : @"'w' of a new name, open: its inactive head is a fork with one body block, and nothing is a violation", {
+}                               @"'w' over a file, open: the fork has the old head's ID, the old file is whole, and nothing is a violation", {
+}                               @"'a' of a new name, open: its inactive head is a fork with one body block, and nothing is a violation", {
+}                               @"'a' over a file, open: the fork has the old last block's ID, the old file is whole, and nothing is a violation", {
+}                               @"'w+' of a new name, open after an edit: its head copy is a fork with two body blocks, and nothing is a violation", {
+}                               @"'w+' over a file, open after an edit: its head copy has an ID of its own, the old file is whole, and nothing is a violation")
+
+PRI writerName(caseIdx) : pName
+' Return the file name of a writer case.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns pName - address of zstring with the name
+
+    pName := lookupz(caseIdx : @"fw_w_new.bin", @"fw_w_old.bin", @"fw_a_new.bin", @"fw_a_old.bin", @"fw_wp_new.bin", @"fw_wp_old.bin")
+
+PRI writerMode(caseIdx) : openMode
+' Return the open() mode of a writer case.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns openMode - a FILEMODE_ value
+
+    openMode := lookupz(caseIdx : flash.FILEMODE_WRITE, flash.FILEMODE_WRITE, flash.FILEMODE_APPEND, flash.FILEMODE_APPEND, flash.FILEMODE_WRITE_EXTENDED, flash.FILEMODE_WRITE_EXTENDED)
+
+PRI isWriterOverOld(caseIdx) : bOverOld
+' Tell whether a writer case opens over a file that exists.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns bOverOld - TRUE for the cases over a file
+
+    bOverOld := lookupz(caseIdx : FALSE, TRUE, FALSE, TRUE, FALSE, TRUE)
+
+PRI writerForkBlocks(caseIdx) : blockCnt
+' Return the blocks a writer case's fork and its body blocks hold on the flash while it is open.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns blockCnt - the fork and its body blocks
+
+    blockCnt := lookupz(caseIdx : FORK_BLOCKS_WRITE, FORK_BLOCKS_WRITE, FORK_BLOCKS_WRITE, FORK_BLOCKS_WRITE, FORK_BLOCKS_WPLUS, FORK_BLOCKS_WPLUS)
+
+PRI writerSeed(caseIdx) : seed
+' Return the pattern seed of what a writer case writes.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns seed - its seed
+
+    seed := WRITER_SEED_BASE + caseIdx
+
+PRI oldSeed(caseIdx) : seed
+' Return the pattern seed of the file a writer case opens over; an append goes on with it.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns seed - its seed
+
+    seed := OLD_SEED_BASE + caseIdx
+
+PRI writerFinalBytes(caseIdx) : byteCount
+' Return the length of a writer case's file once it is committed.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns byteCount - its length
+
+    if caseIdx == WCASE_A_OLD
+        byteCount := OLD_BYTES + APPEND_BYTES
+    else
+        byteCount := NEW_BYTES
+
+PRI writerFinalCrc(caseIdx) : crcValue
+' Return the data CRC of a writer case's file once it is committed: the appended file one pattern, a "w+" file its edit then the rest of what it wrote.
+
+' @param caseIdx - one of the WCASE_ values
+' @returns crcValue - the CRC
+
+    case caseIdx
+        WCASE_A_OLD:
+            crcValue := patternCrc(EXPECTED_CRC_SEED, oldSeed(caseIdx), FILE_START, OLD_BYTES + APPEND_BYTES)
+        WCASE_WP_NEW, WCASE_WP_OLD:
+            crcValue := patternCrc(EXPECTED_CRC_SEED, EDIT_SEED, FILE_START, EDIT_BYTES)
+            crcValue := patternCrc(crcValue, writerSeed(caseIdx), EDIT_BYTES, NEW_BYTES - EDIT_BYTES)
+        other:
+            crcValue := patternCrc(EXPECTED_CRC_SEED, writerSeed(caseIdx), FILE_START, NEW_BYTES)
+
+CON { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
