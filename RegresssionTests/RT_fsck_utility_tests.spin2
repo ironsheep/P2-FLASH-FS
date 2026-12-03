@@ -39,7 +39,8 @@
   checker's contract states: that is the one hash the two share.  The checker's find_file() and
   file_block() are used only to find a block, whose bytes are then read raw and decoded here.
 
-  The checker reads every block raw, so each check takes some seconds.  Blocks are planted while the
+  check() reads two longs of every block raw and the blocks in use whole; check_full() reads every
+  block whole, so it takes some seconds.  Blocks are planted while the
   filesystem is not mounted, as raw_write_block() requires, and the flash is checked while it is
   mounted where a writer is open.  The run starts by erasing every inactive block an earlier program
   left, so that no fork or leftover this program did not make is found.
@@ -58,7 +59,11 @@
     must fail: an append one byte short, one block too many rewritten, a replacement declared as a
     new file (its head's lifecycle is not 011), a rename to another name, a remove of another
     file, a move not declared, one data byte different, and a file changed that no expectation
-    names; then auditGroupEnd().  Every allocation inside an audit takes a free block named for it
+    names; then the chain of audits, which scans the flash once for each audited operation: an
+    audit that begins from the last passing end's tables catches the operation (a wrong
+    expectation of it fails), a change made outside any audit shows at the next end as a block no
+    expectation accounts for, and after auditForget() the begin scans and the same change passes;
+    then auditGroupEnd().  Every allocation inside an audit takes a free block named for it
     with TEST_setTargetBlock(), so no allocation moves a block the test did not name, and each
     audit is the same on every run;
   - audited writers: "w", "a" and "w+" each on a new name and over a file, each audited while open
@@ -105,11 +110,13 @@
     and on that flash with an active body block no chain reaches (V7, the one violation the report
     counts): check_full() before, after the first and after the reads gives one flash_digest(), so the
     sequence changed no block, and the counts the report prints are the ones expected;
-  - raw refusals: on that flash, mounted and then unmounted, raw_read_block(), raw_write_block() and
-    raw_clear_bits() each given the address BLOCKS and the address -1, and raw_clear_bits() given an
-    offset of -1 and of 4,096 in a block of the file system, each of which returns E_TEST_BAD_BLOCK_ARG;
+  - raw refusals: on that flash, mounted and then unmounted, raw_read_block(), raw_read_longs(),
+    raw_write_block() and raw_clear_bits() each given the address BLOCKS and the address -1,
+    raw_clear_bits() given an offset of -1 and of 4,096, and raw_read_longs() an offset of -4, an
+    offset of 2, two longs from $FFC and a count of 0, each of which returns E_TEST_BAD_BLOCK_ARG;
     check_full() before and after gives one flash_digest(), so no refusal changed a block, and the
-    mounted state is as it was;
+    mounted state is as it was; then raw_read_longs() of a head's first long and its long at $FFC
+    gives what raw_read_block() gives at those offsets;
   - full: create_file() of one file that takes every block, checked with check_full(); then, each
     inside an audit, a create_file() the full flash refuses, which changes nothing, and the remove
     of the file, whose every block is cancelled; then auditGroupEnd();
@@ -316,6 +323,7 @@ CON ' ---- The Audit Harness ----
     HARNESS_TWIN_EDIT_BYTES = 10
     HARNESS_DIFF_OFFSET  = 1234                                     ' the file offset of the byte declared different
     HARNESS_ONE_MOVE     = 1                                        ' the moves of the move step
+    HARNESS_CHAIN_SEED   = $7B                                      ' the files the chain steps write
 
 CON ' ---- Audited Writers ----
 
@@ -333,6 +341,12 @@ CON ' ---- Raw Refusals ----
 
     NO_OFFSET            = -1                                       ' an offset no byte of a block has
     REFUSED_MASK         = $FF                                      ' the bits a refused raw_clear_bits() would have cleared
+    LONG_BYTES           = 4                                        ' bytes of a long: a raw_read_longs() offset is a multiple of it
+    FIRST_LONG_OFFSET    = 0                                        ' the offset of a block's first long
+    UNALIGNED_OFFSET     = 2                                        ' an offset inside a long, which raw_read_longs() refuses
+    ONE_LONG             = 1
+    TWO_LONGS            = 2                                        ' from the long at $FFC, a count that runs past the block's end
+    NO_LONGS             = 0
 
 CON ' ---- Full Flash ----
 
@@ -373,7 +387,11 @@ DAT ' ---- Names ----
     harnessDeclaredName BYTE "fh_declared.bin", 0                   ' the file declared beside a change no expectation names
     harnessMoveName BYTE    "fh_move.bin", 0                        ' the file whose write moves a block
     harnessMoveTwinName BYTE "fh_move_twin.bin", 0                  ' the file whose write moves a block no expectation declares
-    repairBgName    BYTE    "fr_background.bin", 0                  ' the file beside the repairs
+    harnessChainName BYTE   "fh_chain.bin", 0                       ' the file a chained begin catches
+    harnessChainTwinName BYTE "fh_chain_twin.bin", 0                ' the file declared one byte short after a chained begin
+    harnessOutsideName BYTE "fh_outside.bin", 0                     ' the file made outside any audit and not forgotten
+    harnessForgottenName BYTE "fh_forgotten.bin", 0                 ' the file made outside any audit and forgotten
+    repairBgName    BYTE    "fr_background.bin", 0                 ' the file beside the repairs
     repairV3Name    BYTE    "fr_v3_copies.bin", 0                   ' the head planted at two lifecycles
     fullRefusedName BYTE    "ff_refused.bin", 0                     ' the file the full flash refuses
     v8RenamedName   BYTE    "v8_same.bin~1", 0                      ' the name repair() gives a second file of v8Name..
@@ -635,6 +653,9 @@ PRI testAuditHarness()
         harnessRemoveStep(FALSE)
         harnessMoveStep(@harnessMoveName, HARNESS_MOVE_SEED, TRUE)
         harnessMoveStep(@harnessMoveTwinName, HARNESS_MOVE_TWIN_SEED, FALSE)
+        harnessChainCatchStep()
+        harnessChainOutsideStep()
+        harnessChainForgetStep()
         harnessGroupEndStep()
 
 PRI harnessNewFileStep() | status, bWritten
@@ -900,6 +921,72 @@ PRI harnessVerdict(bExact, pPassText, pFailText)
 ' @param pFailText - address of zstring naming the failing audit and the findings it shows
 
     utils.evaluateSubValue(audit.auditEnd(), bExact ? pPassText : pFailText, bExact)
+
+PRI harnessChainCatchStep() | status, bWritten
+' An audit that passes, then an audit that begins from its end's tables with no scan and catches a file written inside it: declared exactly it passes, declared one byte short it fails, as one test.
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local bWritten - TRUE when a file was written and closed
+
+    utils.startTest(@"a chained auditBegin() catches the operation: the file written passes expectNewFile(), one byte short fails it")
+    status := audit.auditBegin()
+    utils.evaluateSubStatus(status, @"auditBegin() of the audit before", flash.SUCCESS)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() of the audit before: no block changed", TRUE)
+    status := audit.auditBegin()                                                ' chained: the end above passed
+    utils.evaluateSubStatus(status, @"chained auditBegin()", flash.SUCCESS)
+    bWritten := audit.writeFile(@harnessChainName, HARNESS_EXTRA_BYTES, HARNESS_CHAIN_SEED, TRUE)
+    utils.evaluateSubValue(bWritten, @"the file is written", TRUE)
+    audit.expectNewFile(@harnessChainName, HARNESS_CHAIN_SEED, HARNESS_EXTRA_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() after a chained begin: the file, exactly and only", TRUE)
+    status := audit.auditBegin()                                                ' chained again
+    utils.evaluateSubStatus(status, @"chained auditBegin() again", flash.SUCCESS)
+    bWritten := audit.writeFile(@harnessChainTwinName, HARNESS_EXTRA_BYTES, HARNESS_CHAIN_SEED, TRUE)
+    utils.evaluateSubValue(bWritten, @"the second file is written", TRUE)
+    audit.expectNewFile(@harnessChainTwinName, HARNESS_CHAIN_SEED, HARNESS_EXTRA_BYTES - ONE_BYTE)
+    ' the audit must fail: the findings it shows above this verdict, the length and the one data byte past it, are expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() after a chained begin fails the length one byte short", FALSE)
+
+PRI harnessChainOutsideStep() | status, createStatus
+' An audit that passes, a file made with create_file() outside any audit and no auditForget(), then an audit that expects no change: auditEnd() fails on the file's blocks, as one test.
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local createStatus - what create_file() returned
+
+    utils.startTest(@"a change made outside any audit and not forgotten is reported by the next auditEnd()")
+    status := audit.auditBegin()
+    utils.evaluateSubStatus(status, @"auditBegin() of the audit before", flash.SUCCESS)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() of the audit before: no block changed", TRUE)
+    createStatus := flash.create_file(@harnessOutsideName, FULL_FILL, ONE_BYTE)        ' no audit is open, and no helper of the harness writes it
+    utils.evaluateSubStatus(createStatus, @"create_file() outside any audit", flash.SUCCESS)
+    status := audit.auditBegin()                                                ' chained: it does not see the file
+    utils.evaluateSubStatus(status, @"chained auditBegin()", flash.SUCCESS)
+    audit.expectNoChange()
+    ' the audit must fail: the findings it shows above this verdict, the new file's block and the note that the begin reused the last audit's tables, are expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the file made outside any audit", FALSE)
+
+PRI harnessChainForgetStep() | status, createStatus
+' An audit that passes, a file made with create_file() outside any audit, auditForget(), then an audit that expects no change: auditEnd() passes, as one test.
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local createStatus - what create_file() returned
+
+    utils.startTest(@"auditForget() makes the next auditBegin() scan: the same change outside any audit then passes")
+    status := audit.auditBegin()
+    utils.evaluateSubStatus(status, @"auditBegin() of the audit before", flash.SUCCESS)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() of the audit before: no block changed", TRUE)
+    createStatus := flash.create_file(@harnessForgottenName, FULL_FILL, ONE_BYTE)
+    utils.evaluateSubStatus(createStatus, @"create_file() outside any audit", flash.SUCCESS)
+    audit.auditForget()
+    status := audit.auditBegin()                                                ' scans: it sees the file
+    utils.evaluateSubStatus(status, @"auditBegin() after auditForget()", flash.SUCCESS)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() passes: the file is in the begin's tables", TRUE)
 
 PRI harnessGroupEndStep()
 ' End the harness group with auditGroupEnd(), which must pass on the flash the group wrote, as one test.
@@ -2275,11 +2362,41 @@ PRI readOnlyMountStep() | status
         utils.evaluateSubValue(fsck.file_count(), @"files", READ_ONLY_FILES)
 
 PRI testRawRefusals()
-' The three raw methods refuse an address outside the file system, mounted or not, and change no block.
+' The four raw methods refuse an address outside the file system, mounted or not, and change no block; then raw_read_longs() reads what raw_read_block() reads.
 
     utils.startTestGroup(@"raw block methods: an address outside the file system, and an offset outside a block, are refused and change nothing")
     refusalStep(TRUE)
     refusalStep(FALSE)
+    partialReadStep()
+
+PRI partialReadStep() | headAddr, pBlock, wholeFirst, wholeCrc, partFirst, partCrc, status
+' Read the first long and the long at $FFC of the background file's head with raw_read_longs(), as one test: each equals the long raw_read_block() gives at that offset.
+
+' Local Variables:
+' @local headAddr - the address of the background file's head
+' @local pBlock - the driver's raw buffer holding the head, or its code
+' @local wholeFirst - the first long, from raw_read_block()
+' @local wholeCrc - the long at $FFC, from raw_read_block()
+' @local partFirst - the first long, from raw_read_longs()
+' @local partCrc - the long at $FFC, from raw_read_longs()
+' @local status - what raw_read_longs() returned
+
+    utils.startTest(@"raw_read_longs(): the first long and the long at $FFC of a head are the longs raw_read_block() gives")
+    if runCheck(FALSE)
+        headAddr := fsck.file_block(fsck.find_file(@bgName), HEAD_PLACE)
+        utils.evaluateSubValue(headAddr >= 0, @"the background file's head is found", TRUE)
+        pBlock := flash.raw_read_block(headAddr)
+        utils.evaluateSubValue(pBlock >= 0, @"raw_read_block() of the head", TRUE)
+        if headAddr >= 0 and pBlock >= 0                ' a hub address is never negative: a negative value is the driver's code
+            wholeFirst := LONG[pBlock][0]
+            wholeCrc := LONG[pBlock][audit.FORMAT_CRC_LONG]
+            utils.evaluateSubValue(wholeFirst <> audit.FORMAT_ERASED_LONG, @"the head's first long is not erased", TRUE)
+            status := flash.raw_read_longs(headAddr, FIRST_LONG_OFFSET, @partFirst, ONE_LONG)
+            utils.evaluateSubStatus(status, @"raw_read_longs() of the first long", flash.SUCCESS)
+            utils.evaluateSubValue(partFirst, @"the first long is raw_read_block()'s", wholeFirst)
+            status := flash.raw_read_longs(headAddr, audit.FORMAT_CRC_OFFSET, @partCrc, ONE_LONG)
+            utils.evaluateSubStatus(status, @"raw_read_longs() of the long at $FFC", flash.SUCCESS)
+            utils.evaluateSubValue(partCrc, @"the long at $FFC is raw_read_block()'s", wholeCrc)
 
 PRI refusalStep(bMounted) | status, beforeDigest
 ' Check the flash, make every refusal, and check it again, as one test: flash_digest() is the same and the mounted state is as it was.
@@ -2317,6 +2434,12 @@ PRI refuseAll()
     utils.evaluateSubStatus(flash.raw_clear_bits(NO_BLOCK, FILE_START, REFUSED_MASK), @"raw_clear_bits(-1)", flash.E_TEST_BAD_BLOCK_ARG)
     utils.evaluateSubStatus(flash.raw_clear_bits(TOP_ADDR, NO_OFFSET, REFUSED_MASK), @"raw_clear_bits() at offset -1", flash.E_TEST_BAD_BLOCK_ARG)
     utils.evaluateSubStatus(flash.raw_clear_bits(TOP_ADDR, audit.FORMAT_BLOCK_BYTES, REFUSED_MASK), @"raw_clear_bits() at offset 4,096", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.raw_read_longs(flash.BLOCKS, FIRST_LONG_OFFSET, @plantImage, ONE_LONG), @"raw_read_longs(BLOCKS)", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.raw_read_longs(NO_BLOCK, FIRST_LONG_OFFSET, @plantImage, ONE_LONG), @"raw_read_longs(-1)", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.raw_read_longs(TOP_ADDR, -LONG_BYTES, @plantImage, ONE_LONG), @"raw_read_longs() at offset -4", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.raw_read_longs(TOP_ADDR, UNALIGNED_OFFSET, @plantImage, ONE_LONG), @"raw_read_longs() at offset 2, inside a long", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.raw_read_longs(TOP_ADDR, audit.FORMAT_CRC_OFFSET, @plantImage, TWO_LONGS), @"raw_read_longs() of two longs at $FFC, past the block's end", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.raw_read_longs(TOP_ADDR, FIRST_LONG_OFFSET, @plantImage, NO_LONGS), @"raw_read_longs() of no long", flash.E_TEST_BAD_BLOCK_ARG)
 
 PRI auditSequence() : bDone | beforeDigest
 ' Do what flash_fs_audit does with the filesystem unmounted: check_full(), then every read of its report. A check_full() before it, one as it runs it and one after its reads give one flash_digest(), so it changed no block.
@@ -2420,6 +2543,7 @@ PRI fullFillStep() | freeCnt, status
     _, freeCnt, _ := flash.stats()
     utils.evaluateSubValue(freeCnt, @"every block is free after format()", flash.BLOCKS)
     status := flash.create_file(@fullName, FULL_FILL, FULL_BYTES)
+    audit.auditForget()                                                         ' the file was made outside any audit
     utils.evaluateSubStatus(status, @"create_file()", flash.SUCCESS)
     _, freeCnt, _ := flash.stats()
     utils.evaluateSubValue(freeCnt, @"no block is free", NO_BLOCKS)
@@ -2525,7 +2649,8 @@ PRI freshFlash() : bReady | status
     status := flash.format()
     utils.evaluateSubStatus(status, @"format()", flash.SUCCESS)
     bReady := status == flash.SUCCESS
-    audit.steerReset()                                                          ' the blocks named inside the group's audits start at the top
+    audit.auditForget()                                                         ' format() changed every block outside any audit
+    audit.steerReset()                                                         ' the blocks named inside the group's audits start at the top
 
 PRI runCheck(bFull) : bChecked | status
 ' Run check() or check_full(), and record its status as a sub-check.

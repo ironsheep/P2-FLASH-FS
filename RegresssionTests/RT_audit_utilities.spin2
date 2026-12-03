@@ -24,7 +24,7 @@
 ''       fsck  : "flash_fs_fsck_utility" | MAX_FLASH_BUFFERS = FILES
 ''       audit : "RT_audit_utilities" | AUDIT_FILES_OPEN = FILES
 '' Around each operation that changes the flash:
-''   audit.auditBegin()                     ' check() and a snapshot of the checker's tables
+''   audit.auditBegin()                     ' the checker's tables as the last audit left them, or check() and a snapshot
 ''   ... the operation ...
 ''   audit.expectNewFile(@"name", seed, byteCount)    ' one call for each change it should make
 ''   utils.evaluateSubValue(audit.auditEnd(), @"the operation changed exactly that", TRUE)
@@ -39,6 +39,16 @@
 '' -- a flash planted with faults is audited across the mount() that repairs it: auditBeginFaulted()
 ''    with the filesystem not mounted, one expectRepair() for each violation it shows, mount(), then
 ''    auditEnd()
+'' -- one flash scan for each audited operation: a passing auditEnd() takes the snapshot of the tables
+''    of the check it has just made, and so does a passing auditGroupEnd() from its last check_full(),
+''    and the next auditBegin() keeps that snapshot instead of scanning (the chain). The chain holds
+''    only while the flash is as that end left it, so a program calls auditForget() after it changes
+''    the flash outside any audit by anything but this object's write helpers (setup writes it does
+''    not audit, raw plants, format(), a mount() that repairs); the next auditBegin() then scans.
+''    The write helpers and snapshotBuffer() drop the chain themselves when no audit is open. A first
+''    audit, one after a failing end and auditBeginFaulted() have no chain and scan. A change made
+''    outside any audit and not forgotten shows at the next auditEnd() as a block no expectation
+''    accounts for, with a note that the begin was chained
 '' -- every finding is shown as one line: "audit finding [<rule or expectation>] <what> | block
 ''    <address> | file <name>", with the values found and expected on the line after it
 '' -- each expectation is shown as it is declared, with its seed, so a run can be repeated
@@ -363,6 +373,9 @@ DAT ' ---- Audit State ----
     bAuditOpen          LONG    FALSE                               ' TRUE from auditBegin() to auditEnd()
     bFaulted            LONG    FALSE                               ' TRUE when the audit began with auditBeginFaulted()
     beginStatus         LONG    0                                   ' what the begin's check() and snapshot() returned
+    bChainValid         LONG    FALSE                               ' TRUE when snapshotImage holds the tables of the last passing auditEnd() or auditGroupEnd() and the flash has not been changed outside an audit since
+    bBeginChained       LONG    FALSE                               ' TRUE when the audit running began from that snapshot, with no scan
+    chainFileCount      LONG    0                                   ' files the check behind the chain's snapshot found
     beginViolations     LONG    0                                   ' violations the begin's check() found
     beginFileCount      LONG    0                                   ' files the begin's check() found: the entries of the snapshot's file table
     expectCount         LONG    0                                   ' expectations declared since the begin, those held and any beyond
@@ -414,8 +427,9 @@ PUB null()
 ''  (a test program declares this object and calls auditBegin() and auditEnd() around an operation)
 
 PUB auditBegin() : status
-'' Start an audit: check the flash with check() and snapshot the checker's tables, and forget every
-'' expectation and run. A flash that breaks a rule here is shown now, and makes auditEnd() fail
+'' Start an audit and forget every expectation and run: with a chain (see the header) keep the
+'' snapshot the last passing end took and scan nothing; otherwise check the flash with check() and
+'' snapshot the checker's tables. A flash that breaks a rule here is shown now, and makes auditEnd() fail
 ''
 '' @returns status - SUCCESS, or what check() or snapshot() returned when it failed (auditEnd() then fails)
 
@@ -596,7 +610,11 @@ PUB auditEnd() : bPassed | status
             reportUnaccounted()
     bPassed := findingCount == 0
     showVerdict(@"auditEnd()", bPassed)
+    bChainValid := FALSE
+    if bPassed
+        makeChain()                                     ' the tables of the check just made: the flash as the operation left it
     bAuditOpen := FALSE
+    bBeginChained := FALSE
     bFaulted := FALSE
     expectCount := 0
     runTotal := 0
@@ -617,6 +635,7 @@ PUB auditGroupEnd() : bPassed | status, digestBefore, bCanMount
 ' @local bCanMount - what can_mount() returned
 
     findingCount := 0
+    bChainValid := FALSE
     contextText := @"auditGroupEnd()"
     if bAuditOpen
         noteFinding(@"called with an audit open: auditEnd() comes first", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
@@ -649,15 +668,25 @@ PUB auditGroupEnd() : bPassed | status, digestBefore, bCanMount
                     compareDriverTables()
     bPassed := findingCount == 0
     showVerdict(@"auditGroupEnd()", bPassed)
+    if bPassed
+        makeChain()                                     ' the tables of the last check_full(), after the remount
 
 PUB snapshotBuffer() : pSnapshot
 '' Return the address of this object's snapshot buffer, fsck.SNAPSHOT_SIZE bytes, so that a program
 '' needs no buffer of its own for a snapshot() it takes outside an audit. A begin and
-'' auditGroupEnd() overwrite it
+'' auditGroupEnd() overwrite it, and with no audit open the call drops the chain, as auditForget()
 ''
 '' @returns pSnapshot - the buffer's address
 
+    dropChainOutsideAudit()
     pSnapshot := @snapshotImage
+
+PUB auditForget()
+'' Drop the chain, so that the next auditBegin() scans the flash. A program calls it after it changes
+'' the flash outside any audit by anything but this object's write helpers: setup writes it does not
+'' audit, raw plants, format(), a mount() that repairs
+
+    bChainValid := FALSE
 
 PUB patternByte(offset, seed) : byteValue
 '' Return the byte the suite's generator gives at a file offset for a seed: every write the audit
@@ -798,9 +827,10 @@ PUB writePattern(handle, startOffset, byteCount, seed, bSteer) : bWritten | done
 ' @local chunkCnt - bytes of the chunk written
 ' @local writeCount - what write() returned
 
+    dropChainOutsideAudit()
     bWritten := TRUE
     doneCnt := 0
-    repeat while doneCnt < byteCount and bWritten       ' each pass writes one chunk, and a short write ends it
+    repeat while doneCnt < byteCount and bWritten      ' each pass writes one chunk, and a short write ends it
         chunkCnt := (byteCount - doneCnt) <# FORMAT_BLOCK_BYTES
         patternFill(@blockImage, startOffset + doneCnt, chunkCnt, seed)
         if bSteer
@@ -818,6 +848,7 @@ PUB closeFile(handle, bSteer) : status
 '' @param bSteer - TRUE to name a free block for the close
 '' @returns status - what close() returned
 
+    dropChainOutsideAudit()
     if bSteer
         steer()
     status := flash.close(handle)
@@ -839,6 +870,7 @@ PUB writeAndClose(handle, startOffset, byteCount, seed, bSteer) : bWritten | sta
 ' Local Variables:
 ' @local status - what close() returned
 
+    dropChainOutsideAudit()
     bWritten := FALSE
     if isOpenHandle(handle)
         bWritten := writePattern(handle, startOffset, byteCount, seed, bSteer)
@@ -854,6 +886,7 @@ PUB writeFile(pName, byteCount, seed, bSteer) : bWritten
 '' @param bSteer - TRUE to name a free block before each allocation
 '' @returns bWritten - TRUE when every byte was written and the close succeeded
 
+    dropChainOutsideAudit()
     bWritten := writeAndClose(flash.open(pName, flash.FILEMODE_WRITE), 0, byteCount, seed, bSteer)
 
 PUB appendFile(pName, startOffset, byteCount, seed, bSteer) : bWritten
@@ -866,6 +899,7 @@ PUB appendFile(pName, startOffset, byteCount, seed, bSteer) : bWritten
 '' @param bSteer - TRUE to name a free block before each allocation
 '' @returns bWritten - TRUE when every byte was written and the close succeeded
 
+    dropChainOutsideAudit()
     bWritten := writeAndClose(flash.open(pName, flash.FILEMODE_APPEND), startOffset, byteCount, seed, bSteer)
 
 PUB rewriteAt(handle, position, byteCount, seed) : bWritten | endPosition
@@ -881,12 +915,13 @@ PUB rewriteAt(handle, position, byteCount, seed) : bWritten | endPosition
 ' Local Variables:
 ' @local endPosition - what seek() returned
 
+    dropChainOutsideAudit()
     steer()
     endPosition := flash.seek(handle, position, flash.SK_FILE_START)
     bWritten := endPosition == position and writePattern(handle, position, byteCount, seed, TRUE)
 
 PRI beginAudit(bFaultedMode) : status
-' Start an audit: check() and snapshot(), forgetting every expectation, run and fault; a faulted begin records each violation found.
+' Start an audit, forgetting every expectation, run and fault: a chained begin keeps the snapshot of the last passing end and scans nothing; any other begin runs check() and snapshot(), and a faulted begin records each violation found.
 
 ' @param bFaultedMode - TRUE for auditBeginFaulted()
 ' @returns status - SUCCESS, or what check() or snapshot() returned
@@ -900,18 +935,36 @@ PRI beginAudit(bFaultedMode) : status
     bFaulted := bFaultedMode
     beginViolations := AUDIT_NO_VIOLATIONS
     beginFileCount := 0
-    status := fsck.check()
-    if status == flash.SUCCESS
-        beginViolations := fsck.violation_count()
-        beginFileCount := fsck.file_count()
-        if bFaultedMode
-            recordFaults()
-        elseif beginViolations <> AUDIT_NO_VIOLATIONS
-            contextText := @"auditBegin()"
-            reportViolations()
-        status := fsck.snapshot(@snapshotImage)
+    bBeginChained := bChainValid and bFaultedMode == FALSE and bAuditOpen == FALSE
+    if bBeginChained
+        beginFileCount := chainFileCount                ' the end that made the chain passed: it found no violation
+        status := flash.SUCCESS
+    else
+        status := fsck.check()
+        if status == flash.SUCCESS
+            beginViolations := fsck.violation_count()
+            beginFileCount := fsck.file_count()
+            if bFaultedMode
+                recordFaults()
+            elseif beginViolations <> AUDIT_NO_VIOLATIONS
+                contextText := @"auditBegin()"
+                reportViolations()
+            status := fsck.snapshot(@snapshotImage)
+    bChainValid := FALSE                                ' the audit now open takes the chain; its passing end makes the next
     beginStatus := status
     bAuditOpen := TRUE
+
+PRI makeChain()
+' Keep the tables of the check just made as the snapshot the next audit begins from.
+
+    bChainValid := fsck.snapshot(@snapshotImage) == flash.SUCCESS
+    chainFileCount := fsck.file_count()
+
+PRI dropChainOutsideAudit()
+' A helper that changes the flash calls this: with no audit open, the next begin must scan.
+
+    if bAuditOpen == FALSE
+        bChainValid := FALSE
 
 PRI recordFaults() | entryIdx, rule, blockAddr, blockId, groupAddr
 ' Record and show each violation the faulted begin's check() found, for expectRepair() to declare.
@@ -2360,6 +2413,8 @@ PRI reportUnaccounted() | blockAddr
         if accountedMarks[blockAddr] == AUDIT_MARK_NONE
             if fsck.block_differs(@snapshotImage, blockAddr)
                 noteChange(@"a block changed that no expectation accounts for", blockAddr)
+                if bBeginChained and findingCount <= AUDIT_FINDINGS_SHOWN
+                    DEBUG("    note: the begin reused the last audit's tables, so a change made outside any audit also shows here")
 
 PRI reportMountChanges() | blockAddr
 ' Show each block whose checker table entry, digest included, differs from the snapshot taken before the unmount.

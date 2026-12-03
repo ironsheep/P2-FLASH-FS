@@ -13,8 +13,8 @@
 ''
 '' Using the object
 '' ----------------
-'' This object reads the flash only through the driver's raw_read_block(), which the driver
-'' compiles only when FLASH_FS_INCLUDE_TEST is defined (pnut-ts -D FLASH_FS_INCLUDE_TEST, FlexSpin
+'' This object reads the flash only through the driver's raw_read_block() and raw_read_longs(), which
+'' the driver compiles only when FLASH_FS_INCLUDE_TEST is defined (pnut-ts -D FLASH_FS_INCLUDE_TEST, FlexSpin
 '' -DFLASH_FS_INCLUDE_TEST). It decodes each block from the format as THEOPSv2.md "Checking a flash
 '' [V]" states it, and computes every CRC itself: it calls no driver method that decodes a block.
 '' A program declares both objects and gives them the same values from shared constants:
@@ -24,8 +24,20 @@
 '' The two declarations of flash_fs, the program's and this object's own, are then one driver: one
 '' copy of its code, its tables, its raw block buffer and its lock. One value that differs builds a
 '' second driver over the one flash chip, and the compiler gives no warning.
-'' -- check() reads every block and builds the tables; check_full() does the same, and also proves
-''    each erased block all $FF, digests every block and computes every file's data CRC
+'' -- two tiers build the same tables and apply the same rules, V1 to V10 and V12:
+''    check(), the fast tier, reads the first long and the long at $FFC of every block, and reads a
+''    block whole only when those two class it active, or inactive (lifecycle 111) and not erased. Those
+''    are the blocks whose body a rule or a class reads: the CRC and the fields of V1 and V2, a head's
+''    name and data offset, an inactive block's CRC matched with 011, 101 and 110. A block whose two
+''    longs read $FFFF_FFFF is classed erased, and a cancelled block cancelled, from the two longs alone:
+''    nothing in either body decides a rule or a class of this tier.
+''    check_full(), the full tier, reads every block whole, and also proves each erased block all $FF
+''    (a block with any other byte is inactive, part written or whole), digests every block, cancelled
+''    and erased ones too, into its entry and flash_digest(), and computes every file's data CRC
+'' -- what only check_full() finds: a block whose first long and long at $FFC read $FFFF_FFFF but whose
+''    body holds another byte, which check() classes erased and check_full() inactive; and a change to
+''    the body of an erased or a cancelled block, which only the digest shows. An inactive block is
+''    free, so neither is a violation of any rule
 '' -- violation_count(), violation() and violation_text() give what the check found, in the order
 ''    the rules are applied: V1 and V2 for each block, then V3 and V4, then the chains (V5, V6, V12,
 ''    V7), then the names (V8, V9, V10). A block set aside by an earlier rule is not reported by a later
@@ -268,6 +280,7 @@ CON ' ---- Engine ----
     NO_TERMINATOR          = -1                                     ' name_length() of a head with no zero byte in $008..$087
     CHAIN_END              = -1                                     ' next_in_chain() of a last block
     CHAIN_MISSING          = -2                                     ' next_in_chain() of a NextID that names no indexed copy
+    FAST_READ_LONGS        = 1                                      ' longs the fast tier reads at each end of a block: its first long, its long at $FFC
     ONE_COPY               = 1                                      ' the copy count of an ID's first copy
     TWO_COPIES             = 2                                      ' the copy count of an ID held twice
     INDEX_COPIES_MAX       = 15                                     ' the largest copy count bits 15..12 hold
@@ -355,8 +368,10 @@ DAT ' ---- Repair State ----
 CON ' ---- Check Methods ----
 
 PUB check() : status
-'' Read every block of the file system raw and apply the rules V1 to V10 and V12, building the block table,
-'' the ID index, the copy lists, the file table and the violation list from the start
+'' The fast tier: read the first long and the long at $FFC of every block of the file system raw, and the
+'' whole of each block those two class active, or inactive and not erased, and apply the rules V1 to V10
+'' and V12, building the block table, the ID index, the copy lists, the file table and the violation list
+'' from the start. An erased or a cancelled block is classed from its two longs alone
 ''
 '' @returns status - SUCCESS, or the driver's code for a block that could not be read. The block table
 '' .. then holds the blocks read before it (every later block reads CLASS_UNREAD), the file table is
@@ -365,8 +380,9 @@ PUB check() : status
     status := run_check(FALSE)
 
 PUB check_full() : status
-'' Do what check() does, and also prove each erased block all $FF, digest every block into its block
-'' table entry and into flash_digest(), and compute the data CRC of every file
+'' The full tier: do what check() does with every block read whole, and also prove each erased block all
+'' $FF, digest every block into its block table entry and into flash_digest(), and compute the data CRC
+'' of every file
 ''
 '' @returns status - SUCCESS, or the driver's code for a block that could not be read (as check())
 
@@ -787,33 +803,67 @@ PRI load_block(blockAddr) : status | pBlock
 
 CON ' ---- Scan: V1 and V2 ----
 
-PRI scan_blocks(bFull) : status | blockAddr
-' Read each block of the file system in address order, and class and test it
+PRI scan_blocks(bFull) : status | blockAddr, firstLong, storedCrc
+' Read each block of the file system in address order, and class and test it. The full tier reads every
+' block whole. The fast tier reads each block's first long and its long at $FFC, and reads the block whole
+' only when those two class it active or inactive and not erased (needs_whole_read()): an erased or a
+' cancelled block is classed from its two longs alone
 '
 ' @param bFull - TRUE for the full tier
 ' @returns status - SUCCESS, or the driver's code for the block that could not be read
 
 ' Local Variables:
 ' @local blockAddr - the address of the block being read
+' @local firstLong - the block's first long
+' @local storedCrc - the block's long at $FFC
 
     status := flash.SUCCESS
     repeat flash.BLOCKS with blockAddr
-        status := load_block(blockAddr)
+        if bFull
+            status := load_block(blockAddr)
+            firstLong := readBuffer[0]
+            storedCrc := readBuffer[FMT_CRC_LONG]
+        else
+            status := flash.raw_read_longs(blockAddr, FMT_FIRST_BYTE, @firstLong, FAST_READ_LONGS)
+            if status == flash.SUCCESS
+                status := flash.raw_read_longs(blockAddr, FMT_CRC_OFFSET, @storedCrc, FAST_READ_LONGS)
+            if status == flash.SUCCESS and needs_whole_read(firstLong, storedCrc)
+                status := load_block(blockAddr)
         if status <> flash.SUCCESS
             quit
-        class_block(blockAddr, bFull)
+        class_block(blockAddr, firstLong, storedCrc, bFull)
 
-PRI class_block(blockAddr, bFull) | firstLong, storedCrc, lifecycle, flagBits, matchedLife, bInRange, bV14Head, entryBase, blockCrc, bErased
-' Class the block in readBuffer by the table of THEOPSv2.md "The classes of a block", apply V1 and V2
-' to an active block, keep a provisional file entry for an active head that passes both, and write
-' its block table entry
+PRI needs_whole_read(firstLong, storedCrc) : bWhole | lifecycle
+' Tell whether the fast tier reads a block whole: whether its first long and its long at $FFC class it
+' active (lifecycle 011, 101 or 110), or inactive (111) and not erased. Its CRC, its fields and its name
+' are then read from its body. An erased block (111, and both longs $FFFF_FFFF) and a cancelled block
+' (000, 001, 010 or 100) are not read whole: nothing in the body of either decides a check of the fast tier
+'
+' @param firstLong - the block's first long
+' @param storedCrc - the block's long at $FFC
+' @returns bWhole - TRUE when the block is to be read whole
+
+' Local Variables:
+' @local lifecycle - bits 7..5 of the first long
+
+    lifecycle := (firstLong >> FMT_LIFE_SHIFT) & FMT_LIFE_MASK
+    if lifecycle == FMT_LIFE_INACTIVE
+        bWhole := firstLong <> FMT_ERASED_LONG or storedCrc <> FMT_ERASED_LONG
+    else
+        bWhole := ONES lifecycle == FMT_ACTIVE_ONES
+
+PRI class_block(blockAddr, firstLong, storedCrc, bFull) | lifecycle, flagBits, matchedLife, bInRange, bV14Head, entryBase, blockCrc, bErased
+' Class a block by the table of THEOPSv2.md "The classes of a block", apply V1 and V2 to an active block,
+' keep a provisional file entry for an active head that passes both, and write its block table entry.
+' readBuffer holds the block whole when it is active or inactive and not erased, and in the full tier;
+' an erased or a cancelled block of the fast tier is classed from its first long and its long at $FFC alone
 '
 ' @param blockAddr - the block's address in the file system
+' @param firstLong - the block's first long
+' @param storedCrc - the block's long at $FFC
 ' @param bFull - TRUE for the full tier: prove an erased block and digest the block
 
 ' Local Variables:
-' @local firstLong - the block's first long
-' @local storedCrc - the block's long at $FFC
 ' @local lifecycle - bits 7..5 of the first long
 ' @local flagBits - the flags long being built
 ' @local matchedLife - the lifecycle an inactive block's CRC matched with, or NO_LIFECYCLE
@@ -823,8 +873,6 @@ PRI class_block(blockAddr, bFull) | firstLong, storedCrc, lifecycle, flagBits, m
 ' @local blockCrc - the block CRC's GETCRC of all 4,096 bytes, as read (full tier)
 ' @local bErased - TRUE when the block is classed erased
 
-    firstLong := readBuffer[0]
-    storedCrc := readBuffer[FMT_CRC_LONG]
     lifecycle := (firstLong >> FMT_LIFE_SHIFT) & FMT_LIFE_MASK
     flagBits := 0
 
@@ -833,7 +881,7 @@ PRI class_block(blockAddr, bFull) | firstLong, storedCrc, lifecycle, flagBits, m
         if bFull
             bErased := all_erased()                                             ' a block holding any other byte is inactive
         else
-            bErased := TRUE
+            bErased := TRUE                                                     ' the fast tier read only its two longs: check_full() proves the body
 
     if bErased
         flagBits := CLASS_ERASED
@@ -868,7 +916,7 @@ PRI class_block(blockAddr, bFull) | firstLong, storedCrc, lifecycle, flagBits, m
                 flagBits |= FLAG_SET_ASIDE | FLAG_REPORTED
 
     else
-        flagBits := CLASS_CANCELLED                                             ' free: nothing in it is checked
+        flagBits := CLASS_CANCELLED                                             ' free: nothing in it is checked, and the fast tier read only its two longs
 
     if bFull
         blockCrc := getcrc(@readBuffer, FMT_BLOCK_CRC_POLY, FMT_BLOCK_BYTES)
