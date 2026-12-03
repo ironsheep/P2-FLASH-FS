@@ -15,6 +15,11 @@ Files:
                                 and error code
   flash_fs.spin2                the Flash FS driver, version 2.2.0
   flash_fs.txt                  the driver's interface
+  flash_fs_audit.spin2          the audit: reads every block and reports what the flash holds
+                                and any rule it breaks, never writes
+  flash_fs_fsck.spin2           the FSCK: audits, repairs what mount() and the FSCK can repair
+                                without deleting a user's data, then audits again
+  flash_fs_fsck_utility.spin2   the checker engine the audit and the FSCK both use
   CHANGELOG.md                  what changed in each release
   copyright                     where this came from, its authors and its copyright
   LICENSE                       the MIT License it is released under
@@ -37,6 +42,11 @@ Type "help" for the commands, "mount" to mount the flash, then "demo" to write a
 tree of folders and files. It has the commands of the flash-only demo, and cd, pwd, tree,
 write and unmount. Its mv renames a file, or moves it to another folder or into a folder.
 The prompt shows the current folder.
+
+To run the audit or the FSCK, compile flash_fs_audit.spin2 or flash_fs_fsck.spin2 with
+debug and open the debug terminal, where each prints its report. Build them with pnut-ts
+or FlexSpin only: each defines FLASH_FS_INCLUDE_TEST for the driver itself, which PNut
+and the Propeller Tool cannot do.
 
 A short example program, examples/flash_fs_folders_example.spin2, is in the repository,
 not in this zip.

@@ -24,6 +24,9 @@
 #                                packages/flash_fs_folders/*, flash_fs.spin2, flash_fs.txt,
 #                                flash_fs_folders.spin2, flash_fs_folders.txt,
 #                                flash_fs_folders_demo.spin2
+#                              each also with the audit and FSCK utilities, from the root:
+#                                flash_fs_fsck_utility.spin2, flash_fs_audit.spin2,
+#                                flash_fs_fsck.spin2
 #                              each with CHANGELOG.md, copyright and LICENSE, under a folder
 #                              of the zip's name
 #   stage/                     the folders the zips were built from
@@ -46,10 +49,11 @@ PACKAGES="$ROOT/packages"
 # Each zip: its name, then the tree files it takes beside packages/<name>/*, paths from the root
 PAPERS=(CHANGELOG.md copyright LICENSE)
 FLASH_ZIP=cgsm_flash_file_demo
-FLASH_FILES=(flash_fs.spin2 flash_fs.txt "${PAPERS[@]}")
+UTILITIES=(flash_fs_fsck_utility.spin2 flash_fs_audit.spin2 flash_fs_fsck.spin2)
+FLASH_FILES=(flash_fs.spin2 flash_fs.txt "${UTILITIES[@]}" "${PAPERS[@]}")
 FOLDER_ZIP=flash_fs_folders
 FOLDER_FILES=(flash_fs.spin2 flash_fs.txt flash_fs_folders.spin2 flash_fs_folders.txt
-              flash_fs_folders_demo.spin2 "${PAPERS[@]}")
+              flash_fs_folders_demo.spin2 "${UTILITIES[@]}" "${PAPERS[@]}")
 OUT="$ROOT/dist"
 TAG=""
 
