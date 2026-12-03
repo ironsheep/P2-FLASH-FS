@@ -277,6 +277,7 @@ if [[ "$MODE" == prebuilt ]]; then
             die 2 "manifest lines come from different builds (drivertag/settag differ at $pr)"
         fi
     done
+    echo "manifest checked: ${#MP_PROG[@]} images, each md5 and size as listed"
 fi
 
 # ---- validate the --set overrides ---------------------------------------------------

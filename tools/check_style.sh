@@ -17,6 +17,12 @@
 # every git-tracked *.md file. The source-annotation check (guide section 4.11)
 # runs over the repository as the guide's "The gate" section shows.
 #
+# One rule is the project's own, not the guide's: L1 fails any `REPEAT <count> WITH <var>`
+# whose count is not a constant (numeric literals, UPPERCASE names, object.UPPERCASE names,
+# arithmetic operators and parentheses). The WITH form requires a count above zero
+# (p2kb p2kbSpin2KwWITH) and a count of 0 ran the body once on the chip. Use
+# `var := -1` then `repeat while ++var < count`, which skips the body at 0.
+#
 # Usage: tools/check_style.sh [--root DIR]
 #   --root DIR   audit the git repository at DIR instead of this script's parent
 #   STYLE_MAX=N  show at most N findings per rule (default 40, 0 = all)
@@ -32,7 +38,7 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 ]] || { echo "check_style: --root needs a directory" >&2; exit 2; }
             ROOT="$2"; shift 2 ;;
         -h|--help)
-            sed -n '2,25p' "${BASH_SOURCE[0]}" | cut -c3-
+            sed -n '2,30p' "${BASH_SOURCE[0]}" | cut -c3-
             exit 0 ;;
         *)
             echo "check_style: unknown argument: $1 (try --help)" >&2
@@ -52,8 +58,13 @@ DASH=$'\xe2\x80\x94'
 fails=0
 
 # Rules this script checks, with the scope each check covers.
-IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3)
+IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3 L1)
+
+# Project rules: not headings of the central guide, so they are not parsed from it.
+# L1 is documented here and in the header above.
+LOCAL_RULES=(L1)
 declare -A SCOPE=(
+    [L1]="a REPEAT count WITH var whose count is not a constant (numeric literals, UPPERCASE names, object.UPPERCASE names, + - * / ( ) and shifts only); p2kb p2kbSpin2KwWITH: the count must be above zero, and a count of 0 ran the body once on the chip"
     [1.1]="every codepoint above 127 outside U+2500-U+259F, anywhere in a .spin2 file, comments included; in md fences, string literals"
     [1.4]="duplicate PUB/PRI method names within one file, compared case-insensitively"
     [1.8]="the literal @\"\" in code (md fences included)"
@@ -137,8 +148,14 @@ for t in T0 T1 T1+T2 T2 T3; do
 done
 echo ""
 
+for id in "${LOCAL_RULES[@]}"; do
+    TIER[$id]="local"
+    TITLE[$id]="REPEAT WITH needs a constant count above zero"
+done
+
 for id in "${IMPLEMENTED[@]}"; do
     case "${TIER[$id]:-none}" in
+        local) ;;
         T1|T1+T2) ;;
         *) echo "FAIL  registry drift: rule $id is implemented here but is not a T1 or T1+T2 heading in the guide"
            fails=$((fails + 1)) ;;
@@ -340,6 +357,21 @@ sub check_spin2 {
     # 1.8
     for my $i (0 .. $last) {
         emit('1.8', $f, $i + 1, 'empty string literal @""') if index($code[$i], '@""') >= 0;
+    }
+
+    # L1: the count of REPEAT count WITH var is a constant. A count of 0 runs the body once
+    for my $i (0 .. $last) {
+        next unless $code[$i] =~ /^\s*repeat(?!\w)/i;
+        my ($l, $j) = ($code[$i], $i);
+        while ($l =~ s/\.\.\.\s*$// && $j < $last) { $j++; $l .= ' ' . $code[$j] }
+        next unless $l =~ /^\s*repeat\s+(.*?)\s*(?<![\w.])with\s+[A-Za-z_]\w*/i;
+        my $count = $1;
+        (my $rest = $count) =~ s/[A-Za-z_]\w*\.[A-Z_][A-Z0-9_]*(?![\w(])//g;   # object.CONSTANT
+        $rest =~ s/\$[0-9A-Fa-f_]+|%%[0-3_]+|%[01_]+//g;                         # $hex, %%quaternary, %binary
+        $rest =~ s/(?<![\w.])\d[\d_]*(?![\w.(])//g;                              # decimal
+        $rest =~ s/(?<![\w.])[A-Z_][A-Z0-9_]*(?![\w(])//g;                       # CONSTANT
+        next if $rest =~ /^[\s+\-*\/()<>]*$/;
+        emit('L1', $f, $i + 1,"REPEAT count '$count' WITH is not a constant (0 runs the body once)");
     }
 
     # methods
