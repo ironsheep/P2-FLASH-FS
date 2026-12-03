@@ -8,7 +8,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 This page applies to v2 and above. For earlier versions see [Theory of Operation v1.x.x](./THEOPSv1.md)
 
-On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) of a Parallax Propeller 2 [P2 or P2X8C4M64P]: block formats, life cycles, the mount process, how blocks are chosen, locking and device faults.
+On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) of a Parallax Propeller 2 [P2 or P2X8C4M64P]: block formats, life cycles, the mount process, how blocks are chosen, locking and device faults, and the rules a program uses to check a flash.
 
 ## Table of Contents
 
@@ -34,6 +34,15 @@ On this Page:
 - [Locking: how cogs share the filesystem [K]](#locking-how-cogs-share-the-filesystem-k) - one hub lock, held for each call
 - [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
 - [Damaged blocks [C]](#damaged-blocks-c) - the CRC checked each time a block is loaded
+- [Checking a flash [V]](#checking-a-flash-v) - the on-flash format as rules V1 to V11 that a program can check
+  - [The two CRCs](#the-two-crcs) - polynomial, start value, the bytes covered and where each is stored
+  - [The lifecycle inside a block's CRC](#the-lifecycle-inside-a-blocks-crc) - active, inactive and cancelled blocks
+  - [The v1.4 head block](#the-v14-head-block) - the old head format beside the v2 one
+  - [The length of a file](#the-length-of-a-file) - data areas, EndPtr and the data offset
+  - [The classes of a block](#the-classes-of-a-block) - erased, inactive, active and cancelled, and which are free
+  - [What a correct flash holds](#what-a-correct-flash-holds) - files, uncommitted forks, inactive leftovers and cut copies
+  - [The rules V1 to V11](#the-rules-v1-to-v11) - each rule and the driver method that makes it true
+  - [What mount() repairs](#what-mount-repairs) - which rules mount() repairs and which only a checker reports
 - [Something missing?](#something-missing) - tell us what else you would like explained
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
 
@@ -148,14 +157,14 @@ Blocks written to our flash filesystem are of the following formats:
 | **Head/Last block**
 | 000..003 | long {EndPtr[11:0], ThisID[11:0], %vvv11100} | vvv = lifecycle, 00 = head/last
 | 004..007 | long {DataOffset[11:0]} | offset to data in block (in bytes[4:5])
-| 004..007 | long {FilenameCRC19[31:12]} | crc19 of filename + terminator (in bytes[5:7])
+| 004..007 | long {FilenameCRC19[31:12]} | 20-bit CRC of the filename, without its terminator (in bytes[5:7]); see [The two CRCs](#the-two-crcs)
 | 008..087 | byte filename[127+1] | filename + terminator
 | 088..FFB | byte data[3956] | data
 | FFC..FFF | long crc32 | crc32 of 000..FFB
 | **Head/More block** |
 | 000..003 | long {NextID[11:0], ThisID[11:0], %vvv11101} | vvv = lifecycle, 01 = head/more
 | 004..007 | long {DataOffset[11:0]} | offset to data in block (in bytes[4:5])
-| 004..007 | long {FilenameCRC19[31:12]} | crc19 of filename + terminator (in bytes[5:7])
+| 004..007 | long {FilenameCRC19[31:12]} | 20-bit CRC of the filename, without its terminator (in bytes[5:7]); see [The two CRCs](#the-two-crcs)
 | 008..087 | byte filename[127+1] | filename + terminator
 | 088..FFB | byte data[3956] | data
 | FFC..FFF | long crc32 | crc32 of 000..FFB
@@ -507,6 +516,136 @@ Every block carries a CRC32 of its first 4,092 bytes. mount() checks it on every
 - the wear-leveling move leaves a failing block where it is, as described under [L].
 
 A damaged block is never copied or rewritten, so it stays detectable: the next mount() cancels it, removes the file that holds it, and returns `E_BAD_BLOCKS_REMOVED`. A call that reads only part of a block (a name lookup, a file size, a listing) does not check the CRC.
+
+## Checking a flash [V]
+
+This section states the on-flash format as rules that a program can check on a flash it reads raw, using nothing but this page. Each rule has a number, V1 to V11, which is the code a checker reports when a block breaks it. The rules come from what the driver writes, call by call. The last table shows which of them mount() repairs and which only a checker reports.
+
+`BLOCKS` below is the number of blocks in the filesystem, `LAST_BLOCK - FIRST_BLOCK + 1` (3,968 by default). A block address runs from 0 to `BLOCKS - 1`, and the block starts at byte `(FIRST_BLOCK + address) x 4096` of the flash chip. Every long is stored low byte first, as the P2 holds it in hub RAM, so bits 7..5 of a block's first long are bits 7..5 of its first byte.
+
+### The two CRCs
+
+Both CRCs are computed with the Spin2 `GETCRC(address, polynomial, count)`. Its CRC register starts at all ones across the polynomial's width and shifts right at each step: the reflected form. The driver passes each polynomial bit-reversed with `REV`, so the value `GETCRC` receives is the reflected polynomial. What `GETCRC` returns is stored as it is: there is no final inversion, and `GETCRC` of zero bytes returns the start value.
+
+| | Block CRC | Filename CRC |
+| --- | --- | --- |
+| Driver method | `block_crc()` | `filename_crc()` |
+| Call | `GETCRC(p, $AD0424F3 REV 31, BLOCK_SIZE - 4)` | `GETCRC(p, $B5827 REV 19, strsize(p))` |
+| Polynomial as `GETCRC` receives it | `$CF2420B5` | `$E41AD` |
+| Width and start value | 32 bits, `$FFFF_FFFF` | 20 bits, `$F_FFFF` |
+| Bytes covered | `$000..$FFB`: the whole block but its CRC, with the lifecycle bits set as the next section says | the filename's characters, **without** its zero terminator |
+| Where it is stored | the long at `$FFC` | bits 31..12 of the long at `$004` of a head block |
+
+The driver's comments call the filename CRC "CRC19", but it is 20 bits wide. A head block written by v1.4 holds a different filename CRC: the block CRC's polynomial over the filename **and** its terminator, `GETCRC(p, $AD0424F3 REV 31, strsize(p) + 1)` (`filename_crc32()`), filling the whole long at `$004`.
+
+**NOTE:** *A checker that runs on the P2 calls `GETCRC` with these arguments and gets the driver's values. This page does not state the order in which `GETCRC` takes the bits of each byte, so a checker that runs on another machine must first be shown to match `GETCRC`.*
+
+### The lifecycle inside a block's CRC
+
+The CRC covers the first byte, so it covers the lifecycle bits, and those bits change after the CRC is stored. `flash_program_block()` puts the lifecycle the block is to take into bits 7..5, computes the CRC, and then programs the block with those bits at %111, inactive. `flash_activate_block()` later clears one bit, which leaves exactly the lifecycle the CRC was computed with. To check a block's CRC, set bits 7..5 of a copy of its first byte to:
+
+| The block reads | Lifecycle to compute its CRC with |
+| --- | --- |
+| Active (011, 101 or 110) | the lifecycle as read |
+| Inactive (111) | the lifecycle it was programmed for, which the flash does not hold: try 011, 101 and 110. The block is whole when one of them matches |
+| Cancelled (000, 001, 010 or 100) | the lifecycle it had, which the cancel removed. A cancelled block is free, and nothing in it is checked |
+
+An inactive block was programmed for 011 when it is the first block of a new file (the head copy of a "w+" file is one) or a new body block. It was programmed for the next lifecycle of the block it replaces when it is the copy made by a rewrite, a block move, a rename or a trim, the first block that "w" or "a" writes over a file that exists, or the head that the commit of a "w+" file writes over a file that exists. Nothing in the block says which, so a checker tries all three. mount() never checks the CRC of an inactive block.
+
+### The v1.4 head block
+
+The body blocks of v1.4 and v2 are the same. Their head blocks differ in the long at `$004` and in the filler after the name:
+
+| byte offset (hex) | v2 head block | v1.4 head block |
+| --- | --- | --- |
+| 000..003 | {EndPtr or NextID, ThisID, %vvv111tt} | the same |
+| 004..007 | bits 31..12: filename CRC (20 bits)<br>bits 11..0: data offset | the 32-bit filename CRC of the name and its terminator; there is no data offset |
+| 008..087 | filename, its zero terminator, then $E5 to the end | filename, its zero terminator, then $FF to the end |
+| 088..FFB | data; the first data-offset bytes are not part of the file | data, all of it part of the file |
+| FFC..FFF | block CRC | block CRC |
+
+A head block is v1.4 when its long at `$004` equals the 32-bit filename CRC of its name; otherwise it is v2. This is the test the driver makes in `find_name()`, `head_data_start()` and `block_fields_in_range()`. The name is the bytes from `$008` up to the first zero byte. The filler after it is not part of the name, and a checker does not read it. The v1.4 driver also made a head block out of a body block when it trimmed a circular file, and it wrote that head in the same v1.4 format.
+
+### The length of a file
+
+A file's bytes are the data of its chain, in chain order, less its data offset:
+
+- A head block's data area is `$088..$FFB` (3,956 bytes), and a body block's is `$004..$FFB` (4,088 bytes).
+- A block with a next block gives its whole data area. The last block gives the bytes from the start of its data area up to, and not including, its EndPtr.
+- The data offset `d` is bits 11..0 of the long at `$004` of a v2 head, and 0 for a v1.4 head. A new head has 0, and the trim of a circular file sets it (`froncate_file()`). It counts the bytes at the start of the chain's data that are not part of the file. A `d` of 3,956 or less skips the first `d` data bytes of the head. A larger `d`, up to 4,088, is found only in a head with a next block: the file then starts at data byte `d - 3,956` of the next block, and none of the head's own data bytes belong to it.
+
+So the length is the sum of what each block gives, less `d`. Every file the driver writes holds at least one byte: a file with no contents is not kept on the flash.
+
+### The classes of a block
+
+| Class | Lifecycle bits | And | Free |
+| --- | --- | --- | --- |
+| Erased | 111 | all 4,096 bytes are $FF | yes |
+| Inactive, whole | 111 | not erased; its CRC matches with one of 011, 101 and 110 | yes |
+| Inactive, part written | 111 | not erased; its CRC matches with none of them | yes |
+| Active | 011, 101 or 110 | checked by V1 to V7 | no |
+| Cancelled | 000, 001, 010 or 100 | anything | yes |
+
+The driver programs a block's 16 pages in order, and the CRC is in the last page, so a program cut short by a power loss or a flash fault leaves an inactive block whose CRC matches nothing. A block whose first long reads `$FFFF_FFFF` but which holds any other byte is inactive too. mount() reads only the first byte of an inactive or cancelled block and treats it as free, format() leaves it as it is, and the next program of the block erases it first. No free block is ever a violation.
+
+An active block that breaks V1 or V2 is a bad block. A checker reports it, and from then on treats it as mount() does, as if it were cancelled: it holds no ID, and no chain reaches it.
+
+### What a correct flash holds
+
+Besides free blocks, a flash the driver wrote holds files. It can also hold the three states below, while a file is open for writing or after a power loss.
+
+**A file** is an active head block, v2 or v1.4, and the body blocks its chain of NextIDs names. Each block's lifecycle is any of the three active values: a block takes the next one each time it is rewritten or moved, whatever the other blocks of its file hold.
+
+**An uncommitted fork** is an inactive, whole block from which a chain of active body blocks hangs that no file's head reaches. "w" and "a" write the first block of their chain inactive and every block after it active (`write_block()`), and close() or flush() commits the file by activating that first block (`close_no_lock()`). A "w+" file keeps its head as an inactive copy until it is committed (`rewrite_block()`, `commit_new_chain()`).
+
+- "w" or "a" on a file that exists: the fork has the ID of the block it replaces (the head for "w", the last block for "a"), and that block is still active beside it.
+- "w" or "a" of a new file, and every "w+" file: the fork is a head with an ID of its own, programmed for 011, and no active block has its ID. A "w+" file that replaces another takes the other file's head ID only at its commit.
+- The chain from a "w" or "a" fork can end at a NextID that no active block holds: the block still in the writer's buffer.
+- A checker follows a NextID out of an inactive block only when the block is whole and its fields pass the ranges of V1.
+- A checker does not compare the lifecycle a fork's CRC matched with that of the block beside it: a block move can advance that block while the file is open.
+
+A fork is legal while its writer is open. With no writer open it is what a power loss or a flash fault left in the middle of a write, or of create_file(), which also writes its head inactive and activates it last. mount() cancels its body blocks as blocks no file reaches. That loses no committed data: nothing in the fork was ever committed, and a file it was to replace is still whole. A checker can tell the two cases apart only when it is told which files are open for writing.
+
+**An inactive leftover** is an inactive, whole block that is not a fork: every block its NextID leads to is on a file's chain, or there is none. A power loss or a flash fault between a block's program and its activation leaves one, programmed for the lifecycle it was to take, in a block move, a rewrite, a rename, a trim, or the commit of a file. The commit of a "w+" file also leaves its earlier inactive head copy when it is cut after the new head is activated. A leftover is free, and it is never a violation.
+
+**Two active copies one generation apart** are what a power loss or a flash fault leaves between the activation of a new copy and the cancel of the old one, in a rewrite, a block move, a rename, a trim or the commit of a "w", "a" or "w+" file. This is V3: mount() keeps the copy the lifecycle ring names newer (the table under [File System Block Types](#file-system-block-types-and-formats-of-these-blocks)) and cancels the other.
+
+### The rules V1 to V11
+
+A checker applies the rules in this order: V1 and V2 to each active block, then V3 and V4 to the blocks that pass, then the chains, then the names. A block set aside by an earlier rule is not reported again by a later one, and under V5 the head and every block its chain reached are reported together, as the file mount() removes.
+
+| | The rule | What makes it true |
+| --- | --- | --- |
+| V1 | Every active block's fields are in range: its ThisID is 0 to `BLOCKS - 1`; a block with a next block has a NextID of 0 to `BLOCKS - 1` and, when it is a v2 head, a data offset of at most 4,088; a last block's EndPtr is at least its data start (`$088` in a head, `$004` in a body) plus its data offset, and at most `$FFC`. | The first long of a block is built only by `create_file()`, `write_block()`, `wr_bytes_no_locks()`, `froncate_file()` and the open calls, with IDs that `next_available_block_id()` hands out. mount() makes the same test in `block_fields_in_range()`. |
+| V2 | Every active block's long at `$FFC` equals its block CRC, computed with its lifecycle as read. | `flash_program_block()` computes the CRC with the lifecycle that `flash_activate_block()` then sets. |
+| V3 | No block ID is held by two active blocks with different lifecycles. Where one is, the copy the lifecycle ring names newer is the block of that ID for every rule after this one. | Every call that makes a new copy of a block activates it and cancels the old copy before it returns: `rewrite_block()`, the move in `next_block_address()`, `rename()`, `froncate_file()`, `close_no_lock()` and `commit_new_chain()`. |
+| V4 | No block ID is held by two active blocks with one lifecycle, or by three or more. Where one is, the block of that ID is the copy mount() keeps: taking the copies in address order, the first is kept, and a later copy replaces it only when the ring names it newer. | The same calls: none leaves more than one active copy of an ID. A power loss can leave two with one lifecycle when the block a rewrite or commit replaces was moved while its file was open. |
+| V5 | Every chain from a head reaches a last block with at most `BLOCKS` blocks in it, and each NextID on the way names an ID whose active block is a body block. So a chain never names a missing ID, never reaches a head, and never comes back to a block it has passed. | Each NextID is a new ID, taken from `next_available_block_id()` for the block written after it (`write_block()`, `create_file()`, `wr_bytes_no_locks()`). mount() traces each chain in `trace_file_set_flags()`. |
+| V6 | No body block is on the chains of two heads. | Each body block takes a new ID, and only the block written before it names that ID; a copy keeps the ID of the block it replaces. |
+| V7 | Every active block is a head, a block on a head's chain, or a body block of an uncommitted fork whose writer is open. | close() and flush() activate a fork only after its last block is written, and `cancel_uncommitted()` cancels what a writer gives up. |
+| V8 | No two files have one name. | Every call that makes a name looks it up first (`find_name()`). "w" and "w+" over a file that exists give the new file the old head's ID, so the commit replaces the old head. |
+| V9 | No file's name is a folder of another file's name: no name begins with another file's name, a "/" and a character other than "/". | `name_clash()` and `find_name()`, for every call that makes a name (see [Names and folders [N]](#names-and-folders-n)). |
+| V10 | Every file's head holds a name of 1 to 127 characters with its zero terminator inside `$008..$087`, and a filename CRC that matches that name: bits 31..12 of `$004` in a v2 head, the whole long in a v1.4 head. | `build_head_block()` and `rename()` write the name and its CRC together. |
+| V11 | No block outside the filesystem changes: below `FIRST_BLOCK`, and above `LAST_BLOCK` when it is set below `$FFF`. A checker proves it by comparing what it reads there before and after. | `flash_program_block()` and `flash_program_bit()`, the only methods that send an erase or a program, refuse any address outside 0 to `BLOCKS - 1` before a command reaches the chip. |
+
+A flash written by v2.1 or earlier can break V9, which those versions did not check.
+
+### What mount() repairs
+
+Each row is for a flash that breaks that one rule.
+
+| Rule | mount() | can_mount() |
+| --- | --- | --- |
+| V1, V2 | cancels the block, and a file that used it is then removed under V5 or V7; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
+| V3 | cancels the older copy; `SUCCESS` | `FALSE`, error() `SUCCESS` |
+| V4 | keeps the copy named under V4 and cancels the others; `SUCCESS`. The copy kept is decided by the addresses, not by which was written last | `FALSE`, error() `SUCCESS` |
+| V5 | removes the file: cancels its head and every block its chain reached; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
+| V6 | not yet established | not yet established |
+| V7 | cancels the block; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
+| V8, V9, V10, V11 | nothing: only a checker reports these. Under V10 the file stays on the flash, and no call finds it by name | `TRUE` |
+| An uncommitted fork with no writer open | cancels its body blocks; `E_BAD_BLOCKS_REMOVED` (a fork with no body blocks is left as it is, like any inactive block) | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
+
+What mount() does with a body block on two chains is not yet established.
 
 ## Something missing?
 
