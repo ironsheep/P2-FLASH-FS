@@ -34,14 +34,14 @@ On this Page:
 - [Locking: how cogs share the filesystem [K]](#locking-how-cogs-share-the-filesystem-k) - one hub lock, held for each call
 - [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
 - [Damaged blocks [C]](#damaged-blocks-c) - the CRC checked each time a block is loaded
-- [Checking a flash [V]](#checking-a-flash-v) - the on-flash format as rules V1 to V11 that a program can check
+- [Checking a flash [V]](#checking-a-flash-v) - the on-flash format as rules V1 to V12 that a program can check
   - [The two CRCs](#the-two-crcs) - polynomial, start value, the bytes covered and where each is stored
   - [The lifecycle inside a block's CRC](#the-lifecycle-inside-a-blocks-crc) - active, inactive and cancelled blocks
   - [The v1.4 head block](#the-v14-head-block) - the old head format beside the v2 one
   - [The length of a file](#the-length-of-a-file) - data areas, EndPtr and the data offset
   - [The classes of a block](#the-classes-of-a-block) - erased, inactive, active and cancelled, and which are free
   - [What a correct flash holds](#what-a-correct-flash-holds) - files, uncommitted forks, inactive leftovers and cut copies
-  - [The rules V1 to V11](#the-rules-v1-to-v11) - each rule and the driver method that makes it true
+  - [The rules V1 to V12](#the-rules-v1-to-v12) - each rule and the driver method that makes it true
   - [What mount() repairs](#what-mount-repairs) - which rules mount() repairs and which only a checker reports
 - [Something missing?](#something-missing) - tell us what else you would like explained
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
@@ -519,7 +519,7 @@ A damaged block is never copied or rewritten, so it stays detectable: the next m
 
 ## Checking a flash [V]
 
-This section states the on-flash format as rules that a program can check on a flash it reads raw, using nothing but this page. Each rule has a number, V1 to V11, which is the code a checker reports when a block breaks it. The rules come from what the driver writes, call by call. The last table shows which of them mount() repairs and which only a checker reports.
+This section states the on-flash format as rules that a program can check on a flash it reads raw, using nothing but this page. Each rule has a number, V1 to V12, which is the code a checker reports when a block breaks it. The rules come from what the driver writes, call by call. The last table shows which of them mount() repairs and which only a checker reports.
 
 `BLOCKS` below is the number of blocks in the filesystem, `LAST_BLOCK - FIRST_BLOCK + 1` (3,968 by default). A block address runs from 0 to `BLOCKS - 1`, and the block starts at byte `(FIRST_BLOCK + address) x 4096` of the flash chip. Every long is stored low byte first, as the P2 holds it in hub RAM, so bits 7..5 of a block's first long are bits 7..5 of its first byte.
 
@@ -564,7 +564,7 @@ The body blocks of v1.4 and v2 are the same. Their head blocks differ in the lon
 | 088..FFB | data; the first data-offset bytes are not part of the file | data, all of it part of the file |
 | FFC..FFF | block CRC | block CRC |
 
-A head block is v1.4 when its long at `$004` equals the 32-bit filename CRC of its name; otherwise it is v2. This is the test the driver makes in `find_name()`, `head_data_start()` and `block_fields_in_range()`. The name is the bytes from `$008` up to the first zero byte. The filler after it is not part of the name, and a checker does not read it. The v1.4 driver also made a head block out of a body block when it trimmed a circular file, and it wrote that head in the same v1.4 format.
+A head block is v1.4 when its long at `$004` equals the 32-bit filename CRC of its name; otherwise it is v2. This is the test the driver makes in `find_name()`, `head_data_start()` and `block_fields_in_range()`. The name is the bytes from `$008` up to the first zero byte. A head with no zero byte in `$008..$087` has no name: it is not v1.4, its data offset is read as in a v2 head, and it breaks V10. The filler after the name is not part of the name, and a checker does not read it. The v1.4 driver also made a head block out of a body block when it trimmed a circular file, and it wrote that head in the same v1.4 format.
 
 ### The length of a file
 
@@ -610,7 +610,7 @@ A fork is legal while its writer is open. With no writer open it is what a power
 
 **Two active copies one generation apart** are what a power loss or a flash fault leaves between the activation of a new copy and the cancel of the old one, in a rewrite, a block move, a rename, a trim or the commit of a "w", "a" or "w+" file. This is V3: mount() keeps the copy the lifecycle ring names newer (the table under [File System Block Types](#file-system-block-types-and-formats-of-these-blocks)) and cancels the other.
 
-### The rules V1 to V11
+### The rules V1 to V12
 
 A checker applies the rules in this order: V1 and V2 to each active block, then V3 and V4 to the blocks that pass, then the chains, then the names. A block set aside by an earlier rule is not reported again by a later one, and under V5 the head and every block its chain reached are reported together, as the file mount() removes.
 
@@ -627,6 +627,7 @@ A checker applies the rules in this order: V1 and V2 to each active block, then 
 | V9 | No file's name is a folder of another file's name: no name begins with another file's name, a "/" and a character other than "/". | `name_clash()` and `find_name()`, for every call that makes a name (see [Names and folders [N]](#names-and-folders-n)). |
 | V10 | Every file's head holds a name of 1 to 127 characters with its zero terminator inside `$008..$087`, and a filename CRC that matches that name: bits 31..12 of `$004` in a v2 head, the whole long in a v1.4 head. | `build_head_block()` and `rename()` write the name and its CRC together. |
 | V11 | No block outside the filesystem changes: below `FIRST_BLOCK`, and above `LAST_BLOCK` when it is set below `$FFF`. A checker proves it by comparing what it reads there before and after. | `flash_program_block()` and `flash_program_bit()`, the only methods that send an erase or a program, refuse any address outside 0 to `BLOCKS - 1` before a command reaches the chip. |
+| V12 | Every file holds at least one byte: its length, by [The length of a file](#the-length-of-a-file), is 1 or more. A head with a next block whose data offset skips more bytes than the chain holds breaks it, though each block passes V1. | The driver keeps no file with no contents: `close()` deletes a file nothing was written to (`open()`), and every block it writes takes the data written to it. mount() checks each block's fields, not a file's length. |
 
 A flash written by v2.1 or earlier can break V9, which those versions did not check.
 
@@ -642,7 +643,7 @@ Each row is for a flash that breaks that one rule.
 | V5 | removes the file: cancels its head and every block its chain reached; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
 | V6 | not yet established | not yet established |
 | V7 | cancels the block; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
-| V8, V9, V10, V11 | nothing: only a checker reports these. Under V10 the file stays on the flash, and no call finds it by name | `TRUE` |
+| V8, V9, V10, V11, V12 | nothing: only a checker reports these. Under V10 the file stays on the flash, and no call finds it by name | `TRUE` |
 | An uncommitted fork with no writer open | cancels its body blocks; `E_BAD_BLOCKS_REMOVED` (a fork with no body blocks is left as it is, like any inactive block) | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
 
 What mount() does with a body block on two chains is not yet established.

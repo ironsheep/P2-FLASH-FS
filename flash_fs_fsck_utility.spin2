@@ -1,0 +1,1629 @@
+'' =================================================================================================
+''
+''   File....... flash_fs_fsck_utility.spin2
+''   Purpose.... Check a flash written by the flash_fs driver against the format rules V1 to V12:
+''               every block read raw and decoded from the format specification alone
+''   Authors.... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 03 DEC 2026
+''
+'' =================================================================================================
+''
+'' Using the object
+'' ----------------
+'' This object reads the flash only through the driver's raw_read_block(), which the driver
+'' compiles only when FLASH_FS_INCLUDE_TEST is defined (pnut-ts -D FLASH_FS_INCLUDE_TEST, FlexSpin
+'' -DFLASH_FS_INCLUDE_TEST). It decodes each block from the format as THEOPSv2.md "Checking a flash
+'' [V]" states it, and computes every CRC itself: it calls no driver method that decodes a block.
+'' A program declares both objects and gives them the same values from shared constants:
+''   CON FILES = 4
+''   OBJ fsck  : "flash_fs_fsck_utility" | MAX_FLASH_BUFFERS = FILES
+''       flash : "flash_fs" | MAX_FILES_OPEN = FILES
+'' The two declarations of flash_fs, the program's and this object's own, are then one driver: one
+'' copy of its code, its tables, its raw block buffer and its lock. One value that differs builds a
+'' second driver over the one flash chip, and the compiler gives no warning.
+'' -- check() reads every block and builds the tables; check_full() does the same, and also proves
+''    each erased block all $FF, digests every block and computes every file's data CRC
+'' -- violation_count(), violation() and violation_text() give what the check found, in the order
+''    the rules are applied: V1 and V2 for each block, then V3 and V4, then the chains (V5, V6, V12,
+''    V7), then the names (V8, V9, V10). A block set aside by an earlier rule is not reported by a later
+''    one. A file that breaks V12, V8, V9 or V10 stays in the file table, as mount() keeps it
+'' -- file_count(), find_file(), file_length(), file_data_crc() and file_block() read the file
+''    table; block_class(), block_flags() and block_first_long() the block table
+'' -- snapshot() and diff() compare the block table of two checks
+'' -- the engine does not read outside the file system, so it never reports V11: a program proves
+''    V11 by comparing what it reads there before and after
+'' -- the tables are in DAT: every declaration of this object with the same overrides shares one
+''    copy of them, so a check made through one declaration is read through any other
+'' -- one cog at a time: the driver's raw block buffer and these tables have one copy, and a check
+''    reads a flash that no call changes while it runs
+''
+'' Configuring the object
+'' ----------------------
+'' A program overrides these constants on its OBJ line, with the values its own flash_fs takes:
+'' -- MAX_FLASH_BUFFERS: the driver's MAX_FILES_OPEN (default 2)
+'' -- FS_FIRST_BLOCK and FS_LAST_BLOCK: the driver's FIRST_BLOCK and LAST_BLOCK (defaults $080 and $FFF)
+'' -- FS_HANDLE_BASE: the driver's HANDLE_BASE (default 0)
+'' The block table and the file table are sized from the driver's BLOCKS, so they grow with a wider
+'' block range.
+'' -------------------------------------------------------------------------------------------------
+
+CON ' ---- Configuration ----
+  {Spin2_Doc_CON}
+    ' Constants a program overrides on its OBJ line; each is forwarded to the driver this object declares
+    MAX_FLASH_BUFFERS  = 2                                          ' the driver's MAX_FILES_OPEN, at the driver's default
+    FS_FIRST_BLOCK     = $080                                       ' the driver's FIRST_BLOCK: first 4KB block of the file system
+    FS_LAST_BLOCK      = $FFF                                       ' the driver's LAST_BLOCK: last 4KB block of the file system
+    FS_HANDLE_BASE     = 0                                          ' the driver's HANDLE_BASE: the first file handle, 0 or 1
+
+CON ' ---- Rules ----
+  {Spin2_Doc_CON}
+    ' The rule a violation breaks, numbered as the format specification numbers them:
+    '  NO_RULE              - no violation: the rule of an entry past the list
+    '  V1_FIELD_RANGE       - an active block's ThisID, NextID, EndPtr or data offset is out of range
+    '  V2_BLOCK_CRC         - an active block's stored CRC does not match its block CRC
+    '  V3_TWO_GENERATIONS   - an ID is held by two active blocks with different lifecycles
+    '  V4_UNORDERED_COPIES  - an ID is held by two active blocks with one lifecycle, or by three or more
+    '  V5_BROKEN_CHAIN      - a chain from a head does not reach a last block through body blocks
+    '  V6_SHARED_BODY       - a body block is on the chains of two heads
+    '  V7_UNREACHED_BLOCK   - an active block that no head's chain and no uncommitted fork reaches
+    '  V8_DUPLICATE_NAME    - two files have one name
+    '  V9_FILE_IS_FOLDER    - a file's name is a folder of another file's name
+    '  V10_NAME_CRC         - a head's name is not 1 to 127 characters, or its filename CRC does not match it
+    '  V11_OUTSIDE_CHANGED  - a block outside the file system changed (reported by a program, never by this object)
+    '  V12_EMPTY_FILE       - a file's length is below 1: its data offset skips more bytes than its chain holds
+    #0, NO_RULE, V1_FIELD_RANGE, V2_BLOCK_CRC, V3_TWO_GENERATIONS, V4_UNORDERED_COPIES, V5_BROKEN_CHAIN
+    V6_SHARED_BODY, V7_UNREACHED_BLOCK, V8_DUPLICATE_NAME, V9_FILE_IS_FOLDER, V10_NAME_CRC, V11_OUTSIDE_CHANGED
+    V12_EMPTY_FILE
+    LAST_RULE = V12_EMPTY_FILE                                      ' the highest rule number
+    MIN_FILE_LENGTH = 1                                             ' V12: every file holds at least one byte
+
+CON ' ---- Block Classes ----
+  {Spin2_Doc_CON}
+    ' The class of a block, as block_class() returns it:
+    '  CLASS_UNREAD          - no check has read the block
+    '  CLASS_ERASED          - lifecycle 111, and its first long and its CRC long both read $FFFF_FFFF (check_full():
+    '                          and every byte $FF)
+    '  CLASS_INACTIVE_WHOLE  - lifecycle 111, not erased, and its CRC matches with one of 011, 101 and 110
+    '  CLASS_INACTIVE_PART   - lifecycle 111, not erased, and its CRC matches with none of them: part written
+    '  CLASS_ACTIVE          - lifecycle 011, 101 or 110
+    '  CLASS_CANCELLED       - lifecycle 000, 001, 010 or 100
+    #0, CLASS_UNREAD, CLASS_ERASED, CLASS_INACTIVE_WHOLE, CLASS_INACTIVE_PART, CLASS_ACTIVE, CLASS_CANCELLED
+
+CON ' ---- Table Layout ----
+  {Spin2_Doc_CON}
+    ' The block table: three longs for each block address, in address order
+    BLOCK_ENTRY_LONGS      = 3                                      ' longs of one block's entry
+    ENTRY_FIRST_LONG       = 0                                      ' the block's first long, as read
+    ENTRY_STORED_CRC       = 1                                      ' the block's long at $FFC, as read
+    ENTRY_FLAGS            = 2                                      ' the block's class and verdicts, the FLAG_ bits below
+
+    ' The flags long of a block's entry, as block_flags() returns it
+    FLAG_CLASS_MASK        = %111                                   ' bits 2..0: the block's CLASS_ value
+    FLAG_CRC_MATCH         = %1 << 3                                ' its block CRC matches: as read (active) or with FLAG_MATCHED_MASK (inactive)
+    FLAG_FIELDS_OK         = %1 << 4                                ' its fields pass the ranges of V1
+    FLAG_MATCHED_SHIFT     = 5                                      ' bits 7..5: the lifecycle an inactive block's CRC matched with
+    FLAG_MATCHED_MASK      = %111 << FLAG_MATCHED_SHIFT
+    FLAG_ERASED_PROVEN     = %1 << 8                                ' an erased block read whole by check_full(), every byte $FF
+    FLAG_SET_ASIDE         = %1 << 9                                ' an active block treated as cancelled after the rule that reported it
+    FLAG_INDEXED           = %1 << 10                               ' the copy the ID index holds for the block's ID
+    FLAG_REACHED_FILE      = %1 << 11                               ' a file's head, or a block on a file's chain
+    FLAG_REACHED_FORK      = %1 << 12                               ' an uncommitted fork with body blocks, or a body block on a fork's chain
+    FLAG_IN_WALK           = %1 << 13                               ' on the chain being walked: clear once a check returns
+    FLAG_REPORTED          = %1 << 14                               ' a violation names the block
+    FLAG_FULL_READ         = %1 << 15                               ' read by check_full(): bits 31..16 hold its digest
+    FLAG_DIGEST_SHIFT      = 16                                     ' bits 31..16: the top 16 bits of the block CRC's GETCRC of all 4,096 bytes
+    FLAG_DIGEST_MASK       = $FFFF << FLAG_DIGEST_SHIFT
+    FULL_TIER_FLAGS        = FLAG_FULL_READ | FLAG_ERASED_PROVEN | FLAG_DIGEST_MASK  ' the bits only check_full() sets
+
+    ' The ID index: one word for each 12-bit block ID
+    ID_COUNT               = 4096                                   ' IDs a 12-bit field can hold
+    INDEX_ADDRESS_MASK     = $0FFF                                  ' bits 11..0: the address of the ID's indexed copy
+    INDEX_COPIES_SHIFT     = 12                                     ' bits 15..12: active copies of the ID found, 0 for none
+
+    ' The two copy lists: one long for each block, as list_entry() returns it
+    '  LIST_INACTIVE   - inactive, whole blocks: uncommitted forks and inactive leftovers
+    '  LIST_SUPERSEDED - active copies of an ID that the ID index does not hold, reported under V3 or V4
+    #0, LIST_INACTIVE, LIST_SUPERSEDED
+    COPY_LIST_ENTRIES      = 64                                     ' blocks each list holds; any more are counted
+    COPY_ADDRESS_MASK      = $0FFF                                  ' bits 11..0: the block address
+    COPY_ID_SHIFT          = 12                                     ' bits 23..12: its ID
+    COPY_LIFE_SHIFT        = 24                                     ' bits 26..24: the lifecycle its CRC matched with (inactive) or it holds (active)
+
+    ' The file table: four longs for each file, sorted by filename CRC and then by head address
+    FILE_ENTRY_LONGS       = 4                                      ' longs of one file's entry
+    FILE_PLACE_LONG        = 0                                      ' bits 15..0 the head address, 31..16 the block count
+    FILE_LENGTH_LONG       = 1                                      ' the file's length in bytes
+    FILE_CRC_LONG          = 2                                      ' data_crc() of the file's bytes, once FILE_CRC_DONE is set
+    FILE_NAME_LONG         = 3                                      ' bits 19..0 the filename CRC of its name, computed here; the FILE_ bits
+    FILE_COUNT_SHIFT       = 16
+    FILE_HALF_MASK         = $FFFF
+    FILE_NAME_CRC_MASK     = $F_FFFF                                ' bits 19..0 of the name long
+    FILE_V9_DONE           = %1 << 26                               ' reported under V9
+    FILE_CRC_DONE          = %1 << 27                               ' the data CRC has been computed
+    FILE_NAME_NONE         = %1 << 28                               ' no name: no zero byte in $008..$087, or an empty name
+    FILE_NAME_BAD          = %1 << 29                               ' the head breaks V10
+    FILE_HAS_FOLDER        = %1 << 30                               ' the name holds a "/"
+    FILE_V14               = %1 << 31                               ' a head in the v1.4 format
+
+    ' The violation list: two longs for each violation
+    VIOLATION_ENTRIES      = 256                                    ' violations the list holds; any more are counted
+    VIOLATION_ENTRY_LONGS  = 2                                      ' longs of one violation
+    VIOL_RULE              = 0                                      ' bits 7..0 the rule, 19..8 the head address of the file it belongs to
+    VIOL_PLACE             = 1                                      ' bits 15..0 the block address, 31..16 its ID
+    VIOL_RULE_MASK         = $FF
+    VIOL_GROUP_SHIFT       = 8
+    VIOL_ID_SHIFT          = 16
+    VIOL_HALF_MASK         = $FFFF
+
+    ' data_crc(): the seed of a file's data CRC
+    DATA_CRC_SEED          = $FFFF_FFFF
+
+CON ' ---- Table Sizes ----
+  {Spin2_Doc_CON}
+    ' Bytes of each table, from its declaration
+    BLOCK_TABLE_SIZE       = flash.BLOCKS * BLOCK_ENTRY_LONGS * 4
+    ID_INDEX_SIZE          = ID_COUNT * 2
+    COPY_LIST_COUNT        = 2                                      ' the inactive list and the superseded list
+    COPY_LISTS_SIZE        = COPY_LIST_COUNT * COPY_LIST_ENTRIES * 4
+    FILE_TABLE_SIZE        = flash.BLOCKS * FILE_ENTRY_LONGS * 4
+    VIOLATION_LIST_SIZE    = VIOLATION_ENTRIES * VIOLATION_ENTRY_LONGS * 4
+    READ_BUFFER_SIZE       = FMT_BLOCK_BYTES
+    ' A snapshot holds the block table and the file table, in that order
+    SNAPSHOT_SIZE          = BLOCK_TABLE_SIZE + FILE_TABLE_SIZE
+
+CON ' ---- Block Format ----
+    ' The block format, as THEOPSv2.md "Checking a flash [V]" and the block tables before it state it
+    FMT_BLOCK_BYTES        = 4096                                   ' bytes of a block
+    FMT_BLOCK_LONGS        = FMT_BLOCK_BYTES / 4
+    FMT_CRC_OFFSET         = $FFC                                   ' the block CRC, over the bytes before it; also the end of the data area
+    FMT_CRC_LONG           = FMT_CRC_OFFSET / 4
+    FMT_NAME_CRC_LONG      = $004 / 4                               ' a head's long at $004: filename CRC and data offset, or a v1.4 CRC32
+    FMT_NAME_OFFSET        = $008                                   ' a head's first filename byte
+    FMT_HEAD_DATA          = $088                                   ' a head's data start
+    FMT_BODY_DATA          = $004                                   ' a body's data start
+    FMT_NAME_AREA          = FMT_HEAD_DATA - FMT_NAME_OFFSET        ' bytes of a head that hold its name and terminator
+    FMT_MAX_DATA_OFFSET    = 4088                                   ' the largest data offset of a v2 head with a next block
+    FMT_PATH_SEPARATOR     = "/"                                    ' separates the folders of a name
+
+    ' Fields of a block's first long
+    FMT_NEXT_SHIFT         = 20                                     ' bits 31..20: NextID, or EndPtr in a last block
+    FMT_ID_SHIFT           = 8                                      ' bits 19..8: ThisID
+    FMT_FIELD_MASK         = $FFF                                   ' a 12-bit field; also bits 11..0 of a v2 head's long at $004, its data offset
+    FMT_LIFE_SHIFT         = 5                                      ' bits 7..5: the lifecycle
+    FMT_LIFE_MASK          = %111
+    FMT_LIFE_BYTE_MASK     = FMT_LIFE_MASK << FMT_LIFE_SHIFT        ' the lifecycle bits of the first byte
+    FMT_TYPE_BODY          = %10                                    ' bit 1 set: a body block; clear: a head block
+    FMT_TYPE_MORE          = %01                                    ' bit 0 set: a block with a next block; clear: a last block
+
+    ' Lifecycles
+    FMT_LIFE_INACTIVE      = %111                                   ' no zero: inactive
+    FMT_ACTIVE_ONES        = 2                                      ' one zero, so two ones: active (011, 101, 110); fewer ones: cancelled
+    FMT_LIFE_FIRST         = %011                                   ' the ring of active lifecycles, in order
+    FMT_LIFE_SECOND        = %101
+    FMT_LIFE_THIRD         = %110
+    FMT_RING_SIZE          = 3
+    NO_LIFECYCLE           = %000                                   ' no lifecycle matched: a cancelled value, never one tried
+
+    FMT_ERASED_LONG        = $FFFF_FFFF                             ' a long as an erase leaves it
+
+    ' The two CRCs: GETCRC with each polynomial bit-reversed, as THEOPSv2.md "The two CRCs" gives the call
+    FMT_BLOCK_CRC_POLY     = $AD0424F3 REV 31                       ' the block CRC, and a v1.4 filename CRC over the name and its terminator
+    FMT_NAME_CRC_POLY      = $B5827 REV 19                          ' the filename CRC of a v2 head, over the name without its terminator
+    FMT_NAME_CRC_SHIFT     = 12                                     ' a v2 head holds its filename CRC in bits 31..12 of $004
+
+CON ' ---- Engine ----
+    NO_TERMINATOR          = -1                                     ' name_length() of a head with no zero byte in $008..$087
+    CHAIN_END              = -1                                     ' next_in_chain() of a last block
+    CHAIN_MISSING          = -2                                     ' next_in_chain() of a NextID that names no indexed copy
+    ONE_COPY               = 1                                      ' the copy count of an ID's first copy
+    TWO_COPIES             = 2                                      ' the copy count of an ID held twice
+    INDEX_COPIES_MAX       = 15                                     ' the largest copy count bits 15..12 hold
+    CRC_BYTES_PER_LONG     = 4                                      ' bytes data_crc() folds from one block's digest into the flash digest
+    HEAP_CHILD_STEP        = 2                                      ' the children of heap entry n are 2n + 1 and 2n + 2
+    SEARCH_HALVES          = 2                                      ' a binary search splits its span in two
+
+OBJ
+    flash : "flash_fs" | MAX_FILES_OPEN = MAX_FLASH_BUFFERS, FIRST_BLOCK = FS_FIRST_BLOCK, LAST_BLOCK = FS_LAST_BLOCK, HANDLE_BASE = FS_HANDLE_BASE
+
+DAT ' ---- Violation Texts ----
+
+    ' One text for each rule, indexed by rule number; the last entry is the text of a number that is no rule
+    violationTexts      LONG    @textNoRule, @textV1, @textV2, @textV3, @textV4, @textV5, @textV6, @textV7
+                        LONG    @textV8, @textV9, @textV10, @textV11, @textV12, @textNotRule
+
+    textNoRule          BYTE    "no violation", 0
+    textV1              BYTE    "an active block's fields are out of range", 0
+    textV2              BYTE    "an active block's CRC does not match", 0
+    textV3              BYTE    "an ID is held by two active blocks with different lifecycles", 0
+    textV4              BYTE    "an ID is held by copies the lifecycle ring cannot order", 0
+    textV5              BYTE    "a file's chain is broken", 0
+    textV6              BYTE    "a body block is on the chains of two files", 0
+    textV7              BYTE    "an active block that no file reaches", 0
+    textV8              BYTE    "two files have one name", 0
+    textV9              BYTE    "a file's name is a folder of another file's name", 0
+    textV10             BYTE    "a head's name or its filename CRC is not valid", 0
+    textV11             BYTE    "a block outside the file system changed", 0
+    textV12             BYTE    "a file holds no byte: its data offset skips its whole chain", 0
+    textNotRule         BYTE    "not a rule number", 0
+
+DAT ' ---- Check State ----
+
+                        ALIGNL
+    fileCount           LONG    0                                   ' files in the file table
+    inactiveTotal       LONG    0                                   ' inactive, whole blocks found, the list's and any beyond it
+    supersededTotal     LONG    0                                   ' superseded copies found, the list's and any beyond it
+    violationTotal      LONG    0                                   ' violations found, the list's and any beyond it
+    flashDigest         LONG    0                                   ' data_crc() of the digests of every block, in address order
+    bFullCheck          LONG    0                                   ' TRUE when the last check was check_full() and it read every block
+
+    ' The block table, then the file table: adjacent, so a snapshot is one copy of SNAPSHOT_SIZE bytes
+    blockTable          LONG    0[flash.BLOCKS * BLOCK_ENTRY_LONGS]
+    fileTable           LONG    0[flash.BLOCKS * FILE_ENTRY_LONGS]
+
+    inactiveList        LONG    0[COPY_LIST_ENTRIES]                ' inactive, whole blocks: uncommitted forks and inactive leftovers
+    supersededList      LONG    0[COPY_LIST_ENTRIES]                ' active copies the ID index does not hold
+    violationList       LONG    0[VIOLATION_ENTRIES * VIOLATION_ENTRY_LONGS]
+    readBuffer          LONG    0[FMT_BLOCK_LONGS]                  ' the block being decoded: a copy of the driver's raw buffer
+    nameBuffer          BYTE    0[FMT_NAME_AREA]                    ' a name held while another head is read into readBuffer
+
+                        ALIGNL
+    idIndex             WORD    0[ID_COUNT]                         ' for each ID, its indexed copy and the count of its copies
+
+CON ' ---- Check Methods ----
+
+PUB check() : status
+'' Read every block of the file system raw and apply the rules V1 to V10 and V12, building the block table,
+'' the ID index, the copy lists, the file table and the violation list from the start
+''
+'' @returns status - SUCCESS, or the driver's code for a block that could not be read. The block table
+'' .. then holds the blocks read before it (every later block reads CLASS_UNREAD), the file table is
+'' .. empty and the violation list holds only V1 and V2
+
+    status := run_check(FALSE)
+
+PUB check_full() : status
+'' Do what check() does, and also prove each erased block all $FF, digest every block into its block
+'' table entry and into flash_digest(), and compute the data CRC of every file
+''
+'' @returns status - SUCCESS, or the driver's code for a block that could not be read (as check())
+
+    status := run_check(TRUE)
+
+CON ' ---- Violation Methods ----
+
+PUB violation_count() : violationCnt
+'' Return the number of violations the last check found, those in the list and any beyond it
+''
+'' @returns violationCnt - violations found; the list holds the first VIOLATION_ENTRIES of them
+
+    violationCnt := violationTotal
+
+PUB violation(entryIdx) : rule, blockAddr, blockId, groupAddr | entryBase
+'' Return one violation of the list
+''
+'' @param entryIdx - the violation's position in the list, 0 to the lesser of violation_count() and
+'' .. VIOLATION_ENTRIES, less 1
+'' @returns rule - the rule it breaks, V1_FIELD_RANGE to V10_NAME_CRC or V12_EMPTY_FILE, or NO_RULE when entryIdx
+'' .. is not in the list
+'' @returns blockAddr - the address of the block it names
+'' @returns blockId - the block's ThisID, as read
+'' @returns groupAddr - the address of the head of the file the violation belongs to (the V5 entries
+'' .. of one file share it), or blockAddr when it belongs to no file
+
+' Local Variables:
+' @local entryBase - index of the violation's first long
+
+    rule := NO_RULE
+    blockAddr := 0
+    blockId := 0
+    groupAddr := 0
+    if entryIdx >= 0 and entryIdx < violationTotal and entryIdx < VIOLATION_ENTRIES
+        entryBase := entryIdx * VIOLATION_ENTRY_LONGS
+        rule := violationList[entryBase + VIOL_RULE] & VIOL_RULE_MASK
+        groupAddr := (violationList[entryBase + VIOL_RULE] >> VIOL_GROUP_SHIFT) & FMT_FIELD_MASK
+        blockAddr := violationList[entryBase + VIOL_PLACE] & VIOL_HALF_MASK
+        blockId := (violationList[entryBase + VIOL_PLACE] >> VIOL_ID_SHIFT) & VIOL_HALF_MASK
+
+PUB violation_text(rule) : pText
+'' Return the text of a rule
+''
+'' @param rule - a rule number, NO_RULE to V12_EMPTY_FILE
+'' @returns pText - address of the rule's text, or of a text that says it is not a rule number
+
+    if rule >= NO_RULE and rule <= LAST_RULE
+        pText := @@LONG[@violationTexts][rule]
+    else
+        pText := @@LONG[@violationTexts][LAST_RULE + 1]
+
+CON ' ---- File Methods ----
+
+PUB file_count() : fileCnt
+'' Return the number of files the last check found: the heads whose chains pass V5
+''
+'' @returns fileCnt - entries of the file table; a file index is 0 to fileCnt - 1
+
+    fileCnt := fileCount
+
+PUB find_file(p_filename) : fileIdx | nameLen, nameCrc, scanIdx, status
+'' Find a file by its name. The file table is searched for the filename CRC computed from the name in
+'' each head, v2 and v1.4 alike, and only the heads whose CRC matches are read and compared byte by
+'' byte, so a head whose stored filename CRC breaks V10 is found too
+''
+'' @param p_filename - address of the zero-terminated name
+'' @returns fileIdx - the file's index in the file table (valid until the next check), or the driver's
+'' .. E_FILE_NOT_FOUND, E_BAD_FILENAME for a null address or a name not of 1 to 127 characters, or
+'' .. the driver's code for a head that could not be read
+
+' Local Variables:
+' @local nameLen - characters of the name
+' @local nameCrc - the filename CRC of the name
+' @local scanIdx - the file table entry compared
+' @local status - SUCCESS, or the code of a head that could not be read
+
+    fileIdx := flash.E_FILE_NOT_FOUND
+    nameLen := 0
+    if p_filename <> 0
+        nameLen := strsize(p_filename)
+    if nameLen < 1 or nameLen > FMT_NAME_AREA - 1
+        fileIdx := flash.E_BAD_FILENAME
+    else
+        nameCrc := getcrc(p_filename, FMT_NAME_CRC_POLY, nameLen)
+        bytemove(@nameBuffer, p_filename, nameLen)
+        scanIdx := first_file_at(nameCrc)
+        repeat while scanIdx < fileCount and name_crc_of(scanIdx) == nameCrc
+            if (fileTable[scanIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_NAME_NONE) == 0
+                status := load_block(head_of(scanIdx))
+                if status <> flash.SUCCESS
+                    fileIdx := status
+                    quit
+                if name_equals(nameLen)
+                    fileIdx := scanIdx
+                    quit
+            scanIdx++
+
+PUB file_length(fileIdx) : byteCount
+'' Return the length of a file of the file table: the data of its chain, less its data offset
+''
+'' @param fileIdx - the file's entry, 0 to file_count() - 1
+'' @returns byteCount - its length in bytes, or the driver's E_FILE_NOT_FOUND for an index outside the table.
+'' .. A length below 1 is that of a file reported under V12
+
+    byteCount := flash.E_FILE_NOT_FOUND
+    if fileIdx >= 0 and fileIdx < fileCount
+        byteCount := fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_LENGTH_LONG]
+
+PUB file_data_crc(fileIdx) : dataCrc
+'' Return the data CRC of a file: data_crc() over the file's bytes in file order, from DATA_CRC_SEED.
+'' check_full() computes it for every file; after check() it is computed here, by reading the file's
+'' blocks, the first time it is asked for, and kept until the next check
+''
+'' @param fileIdx - the file's entry, 0 to file_count() - 1
+'' @returns dataCrc - the CRC, or 0 for an index outside the table or a file whose blocks could not be read
+
+    dataCrc := 0
+    if fileIdx >= 0 and fileIdx < fileCount
+        if (fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_CRC_DONE) == 0
+            compute_file_crc(fileIdx)
+        if fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_CRC_DONE
+            dataCrc := fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_CRC_LONG]
+
+PUB file_block(fileIdx, blockIdx) : blockAddr | stepCnt
+'' Return the address of one block of a file, counted along its chain from its head through the ID index
+''
+'' @param fileIdx - the file's entry, 0 to file_count() - 1
+'' @param blockIdx - the block's place on the chain, 0 for the head
+'' @returns blockAddr - the block's address, the driver's E_FILE_NOT_FOUND for an index outside the
+'' .. table, or the driver's E_END_OF_FILE for a place past the file's last block
+
+' Local Variables:
+' @local stepCnt - links followed
+
+    blockAddr := flash.E_FILE_NOT_FOUND
+    if fileIdx >= 0 and fileIdx < fileCount
+        if blockIdx < 0 or blockIdx >= block_count_of(fileIdx)
+            blockAddr := flash.E_END_OF_FILE
+        else
+            blockAddr := head_of(fileIdx)
+            repeat blockIdx with stepCnt                                        ' fewer than the file's block count, at most BLOCKS
+                blockAddr := next_in_chain(blockAddr)
+                if blockAddr < 0                                                ' a block set aside after the file was built
+                    blockAddr := flash.E_END_OF_FILE
+                    quit
+
+CON ' ---- Block Methods ----
+
+PUB block_class(blockAddr) : blockClass
+'' Return the class the last check gave a block
+''
+'' @param blockAddr - the block's address in the file system, 0 to BLOCKS - 1
+'' @returns blockClass - a CLASS_ value, or the driver's E_TEST_BAD_BLOCK_ARG for an address outside the file system
+
+    blockClass := flash.E_TEST_BAD_BLOCK_ARG
+    if blockAddr >= 0 and blockAddr < flash.BLOCKS
+        blockClass := flags_of(blockAddr) & FLAG_CLASS_MASK
+
+PUB block_flags(blockAddr) : flagBits
+'' Return the flags long the last check wrote for a block: its class and the FLAG_ bits
+''
+'' @param blockAddr - the block's address in the file system, 0 to BLOCKS - 1
+'' @returns flagBits - the flags long, or 0 (CLASS_UNREAD) for an address outside the file system
+
+    flagBits := 0
+    if blockAddr >= 0 and blockAddr < flash.BLOCKS
+        flagBits := flags_of(blockAddr)
+
+PUB block_first_long(blockAddr) : firstLong
+'' Return the first long of a block, as the last check read it
+''
+'' @param blockAddr - the block's address in the file system, 0 to BLOCKS - 1
+'' @returns firstLong - the long, or 0 for an address outside the file system or a block not read
+
+    firstLong := 0
+    if blockAddr >= 0 and blockAddr < flash.BLOCKS
+        firstLong := first_long_of(blockAddr)
+
+PUB list_count(listId) : blockCnt
+'' Return the number of blocks the last check put on a copy list, those in it and any beyond it
+''
+'' @param listId - LIST_INACTIVE or LIST_SUPERSEDED
+'' @returns blockCnt - blocks found; the list holds the first COPY_LIST_ENTRIES of them, and 0 for another listId
+
+    blockCnt := 0
+    if listId == LIST_INACTIVE
+        blockCnt := inactiveTotal
+    elseif listId == LIST_SUPERSEDED
+        blockCnt := supersededTotal
+
+PUB list_entry(listId, entryIdx) : copyEntry
+'' Return one entry of a copy list: bits 11..0 the block address, 23..12 its ID, 26..24 its lifecycle
+''
+'' @param listId - LIST_INACTIVE or LIST_SUPERSEDED
+'' @param entryIdx - the entry, 0 to the lesser of list_count(listId) and COPY_LIST_ENTRIES, less 1
+'' @returns copyEntry - the entry, or -1 for an entry not in the list
+
+    copyEntry := -1
+    if entryIdx >= 0 and entryIdx < COPY_LIST_ENTRIES
+        if listId == LIST_INACTIVE and entryIdx < inactiveTotal
+            copyEntry := inactiveList[entryIdx]
+        elseif listId == LIST_SUPERSEDED and entryIdx < supersededTotal
+            copyEntry := supersededList[entryIdx]
+
+CON ' ---- Snapshot Methods ----
+
+PUB snapshot(p_snapshot) : status
+'' Copy the block table and then the file table to a buffer of SNAPSHOT_SIZE bytes; the ID index is
+'' not copied, as a check builds it again
+''
+'' @param p_snapshot - address of the buffer
+'' @returns status - SUCCESS, or the driver's E_BAD_HANDLE for a null address
+
+    status := flash.E_BAD_HANDLE
+    if p_snapshot <> 0
+        longmove(p_snapshot, @blockTable, SNAPSHOT_SIZE / 4)
+        status := flash.SUCCESS
+
+PUB diff(p_before) : changedCnt | blockAddr
+'' Count the blocks whose block table entry differs from a snapshot. The bits only check_full() sets
+'' (FULL_TIER_FLAGS) are compared only when both checks read the block in full; block_differs() tells
+'' which blocks differ, and the file tables are compared by the caller from the snapshot's layout
+''
+'' @param p_before - address of a buffer snapshot() filled
+'' @returns changedCnt - blocks that differ, or the driver's E_BAD_HANDLE for a null address
+
+' Local Variables:
+' @local blockAddr - the block compared
+
+    changedCnt := flash.E_BAD_HANDLE
+    if p_before <> 0
+        changedCnt := 0
+        repeat flash.BLOCKS with blockAddr
+            if block_differs(p_before, blockAddr)
+                changedCnt++
+
+PUB block_differs(p_before, blockAddr) : bDiffers | entryBase, beforeFlags, nowFlags
+'' Tell whether a block's block table entry differs from its entry in a snapshot
+''
+'' @param p_before - address of a buffer snapshot() filled
+'' @param blockAddr - the block's address in the file system, 0 to BLOCKS - 1
+'' @returns bDiffers - TRUE when its first long, its stored CRC or its flags differ; FALSE when they
+'' .. agree, and for a null address or an address outside the file system
+
+' Local Variables:
+' @local entryBase - index of the block's first long in either table
+' @local beforeFlags - the flags long in the snapshot
+' @local nowFlags - the flags long now
+
+    bDiffers := FALSE
+    if p_before <> 0 and blockAddr >= 0 and blockAddr < flash.BLOCKS
+        entryBase := blockAddr * BLOCK_ENTRY_LONGS
+        beforeFlags := LONG[p_before][entryBase + ENTRY_FLAGS]
+        nowFlags := blockTable[entryBase + ENTRY_FLAGS]
+        if (beforeFlags & nowFlags & FLAG_FULL_READ) == 0                      ' one of the two checks was check()
+            beforeFlags &= !FULL_TIER_FLAGS
+            nowFlags &= !FULL_TIER_FLAGS
+        if LONG[p_before][entryBase + ENTRY_FIRST_LONG] <> blockTable[entryBase + ENTRY_FIRST_LONG]
+            bDiffers := TRUE
+        elseif LONG[p_before][entryBase + ENTRY_STORED_CRC] <> blockTable[entryBase + ENTRY_STORED_CRC]
+            bDiffers := TRUE
+        elseif beforeFlags <> nowFlags
+            bDiffers := TRUE
+
+PUB flash_digest() : digestValue
+'' Return the digest of the whole file system that the last check_full() computed: data_crc() from
+'' DATA_CRC_SEED over the block CRC's GETCRC of all 4,096 bytes of each block, in address order
+''
+'' @returns digestValue - the digest; 0 when the last check was check(), or a check_full() that could not read every block
+
+    digestValue := 0
+    if bFullCheck
+        digestValue := flashDigest
+
+CON ' ---- Data CRC ----
+
+PUB data_crc(seed, p_bytes, count) : crcValue | byteValue, polyValue
+'' Continue a CRC over bytes in hub RAM, with the block CRC's polynomial ($AD0424F3 REV 31): each
+'' byte is fed to CRCNIB from its most significant bit down. It is not GETCRC's value. A file's data
+'' CRC is data_crc() over the file's bytes in file order, starting from DATA_CRC_SEED and passing each
+'' result as the seed of the next run, so a program checks a file by running data_crc() the same way
+'' over the bytes it wrote, in runs of any length
+''
+'' @param seed - the CRC so far: DATA_CRC_SEED for the first run
+'' @param p_bytes - address of the first byte
+'' @param count - bytes to take; 0 or less returns the seed
+'' @returns crcValue - the CRC after the bytes
+
+' Local Variables:
+' @local byteValue - the byte being fed, moved to bits 31..24 for SETQ
+' @local polyValue - the polynomial, in a register for CRCNIB
+
+    crcValue := seed
+    polyValue := FMT_BLOCK_CRC_POLY
+    if count > 0
+        org
+                rep     #6, count                                               ' the six instructions below, once for each byte
+                rdbyte  byteValue, p_bytes
+                add     p_bytes, #1
+                shl     byteValue, #24                                          ' the byte in Q[31:24]: Q[31:28] goes first
+                setq    byteValue
+                crcnib  crcValue, polyValue                                     ' bits 7..4
+                crcnib  crcValue, polyValue                                     ' bits 3..0
+        end
+
+CON ' ---- Check ----
+
+PRI run_check(bFull) : status
+' Build every table from the flash, applying the rules in their order
+'
+' @param bFull - TRUE for the full tier
+' @returns status - SUCCESS, or the driver's code for a block that could not be read
+
+    reset_tables()
+    flashDigest := DATA_CRC_SEED
+    status := scan_blocks(bFull)                                                ' V1, V2, and a provisional entry for each head
+    if status == flash.SUCCESS
+        index_copies()                                                          ' V3, V4
+        build_files()                                                           ' V5, V6, V12
+        mark_forks()
+        report_unreached()                                                      ' V7
+        sort_files()
+        status := report_duplicates()                                           ' V8
+    else
+        fileCount := 0                                                          ' the provisional heads are not files
+    if status == flash.SUCCESS
+        status := report_folders()                                              ' V9
+    if status == flash.SUCCESS
+        report_bad_names()                                                      ' V10
+    if status == flash.SUCCESS and bFull
+        status := crc_all_files()
+    bFullCheck := bFull and status == flash.SUCCESS
+
+PRI reset_tables()
+' Empty every table and count, so that a check builds them from the start
+
+    longfill(@blockTable, 0, flash.BLOCKS * BLOCK_ENTRY_LONGS)
+    longfill(@fileTable, 0, flash.BLOCKS * FILE_ENTRY_LONGS)
+    longfill(@inactiveList, 0, COPY_LIST_ENTRIES)
+    longfill(@supersededList, 0, COPY_LIST_ENTRIES)
+    longfill(@violationList, 0, VIOLATION_ENTRIES * VIOLATION_ENTRY_LONGS)
+    wordfill(@idIndex, 0, ID_COUNT)
+    fileCount := 0
+    inactiveTotal := 0
+    supersededTotal := 0
+    violationTotal := 0
+    bFullCheck := FALSE
+
+PRI load_block(blockAddr) : status | pBlock
+' Read one block raw into readBuffer
+'
+' @param blockAddr - the block's address in the file system
+' @returns status - SUCCESS, or the driver's code
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or the driver's code
+
+    pBlock := flash.raw_read_block(blockAddr)
+    if pBlock < 0                                                               ' a hub address is never negative: this is a code
+        status := pBlock
+    else
+        bytemove(@readBuffer, pBlock, FMT_BLOCK_BYTES)                          ' the driver's buffer is valid only until its next raw call
+        status := flash.SUCCESS
+
+CON ' ---- Scan: V1 and V2 ----
+
+PRI scan_blocks(bFull) : status | blockAddr
+' Read each block of the file system in address order, and class and test it
+'
+' @param bFull - TRUE for the full tier
+' @returns status - SUCCESS, or the driver's code for the block that could not be read
+
+' Local Variables:
+' @local blockAddr - the address of the block being read
+
+    status := flash.SUCCESS
+    repeat flash.BLOCKS with blockAddr
+        status := load_block(blockAddr)
+        if status <> flash.SUCCESS
+            quit
+        class_block(blockAddr, bFull)
+
+PRI class_block(blockAddr, bFull) | firstLong, storedCrc, lifecycle, flagBits, matchedLife, bInRange, bV14Head, entryBase, blockCrc, bErased
+' Class the block in readBuffer by the table of THEOPSv2.md "The classes of a block", apply V1 and V2
+' to an active block, keep a provisional file entry for an active head that passes both, and write
+' its block table entry
+'
+' @param blockAddr - the block's address in the file system
+' @param bFull - TRUE for the full tier: prove an erased block and digest the block
+
+' Local Variables:
+' @local firstLong - the block's first long
+' @local storedCrc - the block's long at $FFC
+' @local lifecycle - bits 7..5 of the first long
+' @local flagBits - the flags long being built
+' @local matchedLife - the lifecycle an inactive block's CRC matched with, or NO_LIFECYCLE
+' @local bInRange - TRUE when the block's fields pass the ranges of V1
+' @local bV14Head - TRUE when the block is a head in the v1.4 format
+' @local entryBase - index of the block's first long in the block table
+' @local blockCrc - the block CRC's GETCRC of all 4,096 bytes, as read (full tier)
+' @local bErased - TRUE when the block is classed erased
+
+    firstLong := readBuffer[0]
+    storedCrc := readBuffer[FMT_CRC_LONG]
+    lifecycle := (firstLong >> FMT_LIFE_SHIFT) & FMT_LIFE_MASK
+    flagBits := 0
+
+    bErased := FALSE
+    if lifecycle == FMT_LIFE_INACTIVE and firstLong == FMT_ERASED_LONG and storedCrc == FMT_ERASED_LONG
+        if bFull
+            bErased := all_erased()                                             ' a block holding any other byte is inactive
+        else
+            bErased := TRUE
+
+    if bErased
+        flagBits := CLASS_ERASED
+        if bFull
+            flagBits |= FLAG_ERASED_PROVEN
+
+    elseif lifecycle == FMT_LIFE_INACTIVE
+        matchedLife := matched_lifecycle(storedCrc)
+        if matchedLife == NO_LIFECYCLE
+            flagBits := CLASS_INACTIVE_PART                                     ' free, and never a violation
+        else
+            flagBits := CLASS_INACTIVE_WHOLE | FLAG_CRC_MATCH | (matchedLife << FLAG_MATCHED_SHIFT)
+            bInRange, bV14Head := fields_in_range(firstLong)                    ' a fork's NextID is followed only when they pass
+            if bInRange
+                flagBits |= FLAG_FIELDS_OK
+            add_copy(LIST_INACTIVE, blockAddr, firstLong, matchedLife)
+
+    elseif ONES lifecycle == FMT_ACTIVE_ONES
+        flagBits := CLASS_ACTIVE
+        bInRange, bV14Head := fields_in_range(firstLong)
+        if bInRange == FALSE                                                    ' V1
+            add_violation(V1_FIELD_RANGE, blockAddr, id_in(firstLong), blockAddr)
+            flagBits |= FLAG_SET_ASIDE | FLAG_REPORTED
+        else
+            flagBits |= FLAG_FIELDS_OK
+            if block_crc_as(lifecycle) == storedCrc                             ' V2: the long at $FFC equals the block CRC with the lifecycle as read
+                flagBits |= FLAG_CRC_MATCH
+                if (firstLong & FMT_TYPE_BODY) == 0
+                    add_head(blockAddr, bV14Head)
+            else
+                add_violation(V2_BLOCK_CRC, blockAddr, id_in(firstLong), blockAddr)
+                flagBits |= FLAG_SET_ASIDE | FLAG_REPORTED
+
+    else
+        flagBits := CLASS_CANCELLED                                             ' free: nothing in it is checked
+
+    if bFull
+        blockCrc := getcrc(@readBuffer, FMT_BLOCK_CRC_POLY, FMT_BLOCK_BYTES)
+        flagBits |= FLAG_FULL_READ | (blockCrc & FLAG_DIGEST_MASK)
+        flashDigest := data_crc(flashDigest, @blockCrc, CRC_BYTES_PER_LONG)
+
+    entryBase := blockAddr * BLOCK_ENTRY_LONGS
+    blockTable[entryBase + ENTRY_FIRST_LONG] := firstLong
+    blockTable[entryBase + ENTRY_STORED_CRC] := storedCrc
+    blockTable[entryBase + ENTRY_FLAGS] := flagBits
+
+PRI fields_in_range(firstLong) : bInRange, bV14Head | nextOrEnd, dataStart, dataOffset
+' Test the fields of the block in readBuffer against the ranges of V1, one test for each clause:
+' "its ThisID is 0 to BLOCKS - 1; a block with a next block has a NextID of 0 to BLOCKS - 1 and,
+' when it is a v2 head, a data offset of at most 4,088; a last block's EndPtr is at least its data
+' start ($088 in a head, $004 in a body) plus its data offset, and at most $FFC."
+'
+' @param firstLong - the block's first long
+' @returns bInRange - TRUE when every field is in range
+' @returns bV14Head - TRUE when the block is a head in the v1.4 format, which has no data offset
+
+' Local Variables:
+' @local nextOrEnd - bits 31..20: the NextID of a block with a next block, the EndPtr of a last block
+' @local dataStart - the block's data start: FMT_HEAD_DATA in a head, FMT_BODY_DATA in a body
+' @local dataOffset - the data offset: bits 11..0 of $004 in a v2 head, 0 in a v1.4 head and in a body
+
+    bInRange := TRUE
+    bV14Head := FALSE
+    nextOrEnd := (firstLong >> FMT_NEXT_SHIFT) & FMT_FIELD_MASK
+    dataOffset := 0
+
+    if id_in(firstLong) > flash.BLOCKS - 1                                      ' its ThisID is 0 to BLOCKS - 1
+        bInRange := FALSE
+
+    if firstLong & FMT_TYPE_BODY
+        dataStart := FMT_BODY_DATA
+    else
+        dataStart := FMT_HEAD_DATA
+        bV14Head := is_v14_head()
+        if bV14Head == FALSE
+            dataOffset := readBuffer[FMT_NAME_CRC_LONG] & FMT_FIELD_MASK
+
+    if firstLong & FMT_TYPE_MORE
+        if nextOrEnd > flash.BLOCKS - 1                                         ' a block with a next block has a NextID of 0 to BLOCKS - 1
+            bInRange := FALSE
+        if dataOffset > FMT_MAX_DATA_OFFSET                                     ' and, when it is a v2 head, a data offset of at most 4,088
+            bInRange := FALSE
+    else
+        if nextOrEnd < dataStart + dataOffset                                   ' a last block's EndPtr is at least its data start plus its data offset
+            bInRange := FALSE
+        if nextOrEnd > FMT_CRC_OFFSET                                           ' and at most $FFC
+            bInRange := FALSE
+
+PRI is_v14_head() : bV14Head | nameLen
+' Tell whether the head block in readBuffer is in the v1.4 format: its long at $004 equals the block
+' CRC's GETCRC of its name and the name's zero terminator. A head with no zero byte in $008..$087
+' has no name, and is not v1.4
+'
+' @returns bV14Head - TRUE for a v1.4 head; FALSE for a v2 head, and for a head with no name
+
+' Local Variables:
+' @local nameLen - characters of the name, or NO_TERMINATOR
+
+    bV14Head := FALSE
+    nameLen := name_length()
+    if nameLen <> NO_TERMINATOR
+        bV14Head := readBuffer[FMT_NAME_CRC_LONG] == getcrc(@readBuffer + FMT_NAME_OFFSET, FMT_BLOCK_CRC_POLY, nameLen + 1)
+
+PRI name_length() : nameLen | byteIdx
+' Count the characters of the name of the head block in readBuffer: the bytes from $008 up to the
+' first zero byte, looked for in $008..$087 only
+'
+' @returns nameLen - characters before the first zero byte, or NO_TERMINATOR when $008..$087 holds none
+
+' Local Variables:
+' @local byteIdx - offset of the byte tested, from $008
+
+    nameLen := NO_TERMINATOR
+    repeat FMT_NAME_AREA with byteIdx
+        if BYTE[@readBuffer][FMT_NAME_OFFSET + byteIdx] == 0
+            nameLen := byteIdx
+            quit
+
+PRI name_equals(nameLen) : bEqual | byteIdx
+' Tell whether the name of the head block in readBuffer is the first nameLen bytes of nameBuffer
+'
+' @param nameLen - characters of the name in nameBuffer
+' @returns bEqual - TRUE when the head's name has nameLen characters and each equals nameBuffer's
+
+' Local Variables:
+' @local byteIdx - the character compared
+
+    bEqual := name_length() == nameLen
+    if bEqual
+        repeat nameLen with byteIdx
+            if BYTE[@readBuffer][FMT_NAME_OFFSET + byteIdx] <> nameBuffer[byteIdx]
+                bEqual := FALSE
+                quit
+
+PRI has_separator(nameLen) : bFound | byteIdx
+' Tell whether the name of the head block in readBuffer holds a "/"
+'
+' @param nameLen - characters of the name
+' @returns bFound - TRUE when one of its characters is a "/"
+
+' Local Variables:
+' @local byteIdx - the character tested
+
+    bFound := FALSE
+    repeat nameLen with byteIdx
+        if BYTE[@readBuffer][FMT_NAME_OFFSET + byteIdx] == FMT_PATH_SEPARATOR
+            bFound := TRUE
+            quit
+
+PRI matched_lifecycle(storedCrc) : matchedLife | ringIdx, candidateLife
+' Find the lifecycle an inactive block in readBuffer was programmed for: the one of 011, 101 and 110
+' whose block CRC equals its stored CRC
+'
+' @param storedCrc - the block's long at $FFC
+' @returns matchedLife - the lifecycle that matched, or NO_LIFECYCLE when none did
+
+' Local Variables:
+' @local ringIdx - the place in the ring of the lifecycle tried
+' @local candidateLife - the lifecycle tried
+
+    matchedLife := NO_LIFECYCLE
+    repeat FMT_RING_SIZE with ringIdx
+        candidateLife := lookupz(ringIdx : FMT_LIFE_FIRST, FMT_LIFE_SECOND, FMT_LIFE_THIRD)
+        if block_crc_as(candidateLife) == storedCrc
+            matchedLife := candidateLife
+            quit
+
+PRI block_crc_as(lifecycle) : crcValue | firstByte
+' Compute the block CRC of the block in readBuffer with bits 7..5 of its first byte set to a lifecycle,
+' leaving the buffer as it was
+'
+' @param lifecycle - the lifecycle to compute the CRC with
+' @returns crcValue - GETCRC of bytes $000..$FFB with the block CRC's polynomial
+
+' Local Variables:
+' @local firstByte - the block's first byte, as read
+
+    firstByte := BYTE[@readBuffer]
+    BYTE[@readBuffer] := (firstByte & !FMT_LIFE_BYTE_MASK) | (lifecycle << FMT_LIFE_SHIFT)
+    crcValue := getcrc(@readBuffer, FMT_BLOCK_CRC_POLY, FMT_CRC_OFFSET)
+    BYTE[@readBuffer] := firstByte
+
+PRI all_erased() : bErased | longIdx
+' Tell whether every byte of the block in readBuffer is $FF
+'
+' @returns bErased - TRUE when every long reads $FFFF_FFFF
+
+' Local Variables:
+' @local longIdx - the long tested
+
+    bErased := TRUE
+    repeat FMT_BLOCK_LONGS with longIdx
+        if readBuffer[longIdx] <> FMT_ERASED_LONG
+            bErased := FALSE
+            quit
+
+PRI add_head(blockAddr, bV14Head) | nameLen, nameCrc, nameBits, dataOffset, entryBase
+' Keep a provisional file table entry for the active head in readBuffer, which passed V1 and V2: its
+' address, its data offset in the length long, and its name long. V10 is decided here: a name of 1 to
+' 127 characters with its zero terminator inside $008..$087, and a filename CRC that matches it, bits
+' 31..12 of $004 in a v2 head and the whole long in a v1.4 head (which is what makes a head v1.4)
+'
+' @param blockAddr - the head's address in the file system
+' @param bV14Head - TRUE for a head in the v1.4 format
+
+' Local Variables:
+' @local nameLen - characters of the name, or NO_TERMINATOR
+' @local nameCrc - the filename CRC computed from the name
+' @local nameBits - the FILE_ bits of the name long
+' @local dataOffset - bits 11..0 of $004 in a v2 head (and in a head with no name), 0 in a v1.4 head
+' @local entryBase - index of the entry's first long
+
+    nameLen := name_length()
+    nameBits := 0
+    dataOffset := 0
+    if bV14Head
+        nameBits |= FILE_V14
+    else
+        dataOffset := readBuffer[FMT_NAME_CRC_LONG] & FMT_FIELD_MASK
+    if nameLen == NO_TERMINATOR or nameLen == 0                                 ' V10: a name of 1 to 127 characters, its terminator inside $008..$087
+        nameCrc := 0
+        nameBits |= FILE_NAME_NONE | FILE_NAME_BAD
+    else
+        nameCrc := getcrc(@readBuffer + FMT_NAME_OFFSET, FMT_NAME_CRC_POLY, nameLen)
+        if bV14Head == FALSE and (readBuffer[FMT_NAME_CRC_LONG] >> FMT_NAME_CRC_SHIFT) <> nameCrc
+            nameBits |= FILE_NAME_BAD                                           ' V10: bits 31..12 of $004 match the name in a v2 head
+        if has_separator(nameLen)
+            nameBits |= FILE_HAS_FOLDER
+    entryBase := fileCount * FILE_ENTRY_LONGS
+    fileTable[entryBase + FILE_PLACE_LONG] := blockAddr
+    fileTable[entryBase + FILE_LENGTH_LONG] := dataOffset
+    fileTable[entryBase + FILE_CRC_LONG] := 0
+    fileTable[entryBase + FILE_NAME_LONG] := nameCrc | nameBits
+    fileCount++
+
+CON ' ---- V3 and V4 ----
+
+PRI index_copies() | blockAddr, blockId, indexEntry, copyCnt, keptAddr, rule
+' Build the ID index from the active blocks not set aside, taking them in address order: the first copy
+' of an ID is kept, and a later copy replaces it only when the lifecycle ring names it newer. Then
+' report each copy not kept: V3 when its ID has two copies with different lifecycles, V4 otherwise
+
+' Local Variables:
+' @local blockAddr - the block taken
+' @local blockId - its ThisID
+' @local indexEntry - the ID's index word
+' @local copyCnt - copies of the ID found
+' @local keptAddr - the address of the copy kept
+' @local rule - V3_TWO_GENERATIONS or V4_UNORDERED_COPIES
+
+    repeat flash.BLOCKS with blockAddr
+        if is_live(blockAddr)
+            blockId := id_in(first_long_of(blockAddr))
+            indexEntry := idIndex[blockId]
+            copyCnt := indexEntry >> INDEX_COPIES_SHIFT
+            if copyCnt == 0
+                idIndex[blockId] := blockAddr | (ONE_COPY << INDEX_COPIES_SHIFT)
+            else
+                keptAddr := indexEntry & INDEX_ADDRESS_MASK
+                if copyCnt < INDEX_COPIES_MAX
+                    copyCnt++
+                if ring_newer(life_of(blockAddr), life_of(keptAddr))         ' a later copy replaces it only when the ring names it newer
+                    keptAddr := blockAddr
+                idIndex[blockId] := keptAddr | (copyCnt << INDEX_COPIES_SHIFT)
+
+    repeat flash.BLOCKS with blockAddr
+        if is_live(blockAddr)
+            blockId := id_in(first_long_of(blockAddr))
+            indexEntry := idIndex[blockId]
+            keptAddr := indexEntry & INDEX_ADDRESS_MASK
+            if keptAddr == blockAddr
+                add_flags(blockAddr, FLAG_INDEXED)
+            else
+                copyCnt := indexEntry >> INDEX_COPIES_SHIFT
+                if copyCnt == TWO_COPIES and life_of(blockAddr) <> life_of(keptAddr)
+                    rule := V3_TWO_GENERATIONS                                  ' two active blocks with different lifecycles
+                else
+                    rule := V4_UNORDERED_COPIES                                 ' two with one lifecycle, or three or more
+                add_violation(rule, blockAddr, blockId, blockAddr)
+                add_copy(LIST_SUPERSEDED, blockAddr, first_long_of(blockAddr), life_of(blockAddr))
+                add_flags(blockAddr, FLAG_SET_ASIDE | FLAG_REPORTED)
+
+PRI ring_newer(newLife, oldLife) : bNewer
+' Tell whether one active lifecycle comes after another in the ring 011, 101, 110, 011, ...
+'
+' @param newLife - the lifecycle of the later copy
+' @param oldLife - the lifecycle of the copy kept so far
+' @returns bNewer - TRUE when newLife is the one after oldLife
+
+    bNewer := (newLife == FMT_LIFE_SECOND and oldLife == FMT_LIFE_FIRST) or (newLife == FMT_LIFE_THIRD and oldLife == FMT_LIFE_SECOND) or (newLife == FMT_LIFE_FIRST and oldLife == FMT_LIFE_THIRD)
+
+CON ' ---- Chains: V5, V6 and V7 ----
+
+PRI build_files() | headCnt, headIdx, headAddr, dataOffset, nameLong, blockCnt, byteCnt, bWhole, entryBase
+' Walk the chain of each provisional head the ID index holds (V5, V6), and keep as files the heads
+' whose chains are whole, compacting the file table in place. Then V12: "Every file holds at least one
+' byte: its length, by The length of a file, is 1 or more." A file that breaks it is reported at its
+' head and kept
+
+' Local Variables:
+' @local headCnt - provisional heads the scan kept
+' @local headIdx - the provisional entry taken
+' @local headAddr - its head's address
+' @local dataOffset - the head's data offset, kept in the provisional length long
+' @local nameLong - the head's name long
+' @local blockCnt - blocks of its chain
+' @local byteCnt - data bytes of its chain
+' @local bWhole - TRUE when its chain passes V5
+' @local entryBase - index of an entry's first long
+
+    headCnt := fileCount
+    fileCount := 0
+    repeat headCnt with headIdx
+        entryBase := headIdx * FILE_ENTRY_LONGS
+        headAddr := fileTable[entryBase + FILE_PLACE_LONG] & FILE_HALF_MASK
+        dataOffset := fileTable[entryBase + FILE_LENGTH_LONG]
+        nameLong := fileTable[entryBase + FILE_NAME_LONG]
+        if flags_of(headAddr) & FLAG_INDEXED                                    ' a superseded head is no file
+            bWhole, blockCnt := trace_chain(headAddr)
+            byteCnt := settle_chain(headAddr, bWhole)
+            if bWhole
+                entryBase := fileCount * FILE_ENTRY_LONGS                       ' never past headIdx: the table is compacted in place
+                fileTable[entryBase + FILE_PLACE_LONG] := headAddr | (blockCnt << FILE_COUNT_SHIFT)
+                fileTable[entryBase + FILE_LENGTH_LONG] := byteCnt - dataOffset ' the data of the chain, less its data offset
+                fileTable[entryBase + FILE_CRC_LONG] := 0
+                fileTable[entryBase + FILE_NAME_LONG] := nameLong
+                if byteCnt - dataOffset < MIN_FILE_LENGTH                       ' V12: its length is 1 or more
+                    report_file(V12_EMPTY_FILE, fileCount)                      ' the file stays: mount() keeps it
+                fileCount++
+    longfill(@fileTable + fileCount * FILE_ENTRY_LONGS * 4, 0, (headCnt - fileCount) * FILE_ENTRY_LONGS)
+
+PRI trace_chain(headAddr) : bWhole, blockCnt | blockAddr, nextAddr
+' Follow a chain from a head, marking each block it reaches FLAG_IN_WALK, and decide V5: "Every chain
+' from a head reaches a last block with at most BLOCKS blocks in it, and each NextID on the way names
+' an ID whose active block is a body block. So a chain never names a missing ID, never reaches a head,
+' and never comes back to a block it has passed."
+'
+' @param headAddr - the head's address
+' @returns bWhole - TRUE when the chain passes V5
+' @returns blockCnt - blocks the chain reached, the head included
+
+' Local Variables:
+' @local blockAddr - the block reached last
+' @local nextAddr - the block its NextID names, CHAIN_END or CHAIN_MISSING
+
+    bWhole := TRUE
+    blockCnt := 1
+    blockAddr := headAddr
+    add_flags(headAddr, FLAG_IN_WALK)
+    repeat                                                                      ' blockCnt grows each pass and ends the walk at BLOCKS
+        nextAddr := next_in_chain(blockAddr)
+        if nextAddr == CHAIN_END                                                ' reaches a last block
+            quit
+        if nextAddr == CHAIN_MISSING                                            ' never names a missing ID
+            bWhole := FALSE
+            quit
+        if blockCnt >= flash.BLOCKS                                             ' at most BLOCKS blocks in it
+            bWhole := FALSE
+            quit
+        if (first_long_of(nextAddr) & FMT_TYPE_BODY) == 0                       ' names an ID whose active block is a body block: never reaches a head
+            bWhole := FALSE
+            quit
+        if flags_of(nextAddr) & FLAG_IN_WALK                                    ' never comes back to a block it has passed
+            bWhole := FALSE
+            quit
+        add_flags(nextAddr, FLAG_IN_WALK)
+        blockCnt++
+        blockAddr := nextAddr
+
+PRI settle_chain(headAddr, bWhole) : byteCnt | blockAddr, nextAddr, flagBits
+' Walk again the blocks trace_chain() marked, clearing FLAG_IN_WALK. Of a whole chain, mark each block
+' FLAG_REACHED_FILE, report V6 for a body block an earlier chain reached, and count the data bytes. Of a
+' broken chain, report the head and every block it reached under V5, together, and set them aside
+'
+' @param headAddr - the head's address
+' @param bWhole - TRUE when the chain passed V5
+' @returns byteCnt - the data bytes of a whole chain, before its data offset; 0 for a broken one
+
+' Local Variables:
+' @local blockAddr - the block settled
+' @local nextAddr - the block its NextID names, CHAIN_END or CHAIN_MISSING
+' @local flagBits - the block's flags
+
+    byteCnt := 0
+    blockAddr := headAddr
+    repeat flash.BLOCKS                                                         ' trace_chain() marked at most BLOCKS blocks
+        flagBits := flags_of(blockAddr)
+        set_flags(blockAddr, flagBits & !FLAG_IN_WALK)
+        if bWhole
+            if flagBits & FLAG_REACHED_FILE                                     ' V6: no body block is on the chains of two heads
+                add_violation(V6_SHARED_BODY, blockAddr, id_in(first_long_of(blockAddr)), headAddr)
+                add_flags(blockAddr, FLAG_REPORTED)
+            add_flags(blockAddr, FLAG_REACHED_FILE)
+            byteCnt += data_bytes(blockAddr)
+        else
+            add_violation(V5_BROKEN_CHAIN, blockAddr, id_in(first_long_of(blockAddr)), headAddr)
+            add_flags(blockAddr, FLAG_SET_ASIDE | FLAG_REPORTED)
+        nextAddr := next_in_chain(blockAddr)
+        if nextAddr < 0
+            quit
+        if (flags_of(nextAddr) & FLAG_IN_WALK) == 0                             ' the block the trace stopped at is not on the chain
+            quit
+        blockAddr := nextAddr
+
+PRI next_in_chain(blockAddr) : nextAddr | firstLong, indexEntry
+' Find the block a block's NextID names: the indexed copy of the ID, through the ID index
+'
+' @param blockAddr - the block's address
+' @returns nextAddr - the address, CHAIN_END for a last block, or CHAIN_MISSING when the ID has no
+' .. indexed copy or its copy was set aside
+
+' Local Variables:
+' @local firstLong - the block's first long
+' @local indexEntry - the NextID's index word
+
+    nextAddr := CHAIN_END
+    firstLong := first_long_of(blockAddr)
+    if firstLong & FMT_TYPE_MORE
+        nextAddr := CHAIN_MISSING
+        indexEntry := idIndex[(firstLong >> FMT_NEXT_SHIFT) & FMT_FIELD_MASK]
+        if (indexEntry >> INDEX_COPIES_SHIFT) <> 0
+            if (flags_of(indexEntry & INDEX_ADDRESS_MASK) & FLAG_SET_ASIDE) == 0
+                nextAddr := indexEntry & INDEX_ADDRESS_MASK
+
+PRI data_bytes(blockAddr) : byteCnt | firstLong, dataStart, dataEnd
+' Count what a block gives to its file: its whole data area when it has a next block, the bytes from
+' its data start up to its EndPtr when it is a last block
+'
+' @param blockAddr - the block's address
+' @returns byteCnt - the data bytes
+
+' Local Variables:
+' @local firstLong - the block's first long
+' @local dataStart - $088 in a head, $004 in a body
+' @local dataEnd - $FFC, or the EndPtr of a last block
+
+    firstLong := first_long_of(blockAddr)
+    dataStart, dataEnd := data_span(firstLong)
+    byteCnt := dataEnd - dataStart
+
+PRI data_span(firstLong) : dataStart, dataEnd
+' Give the data area a block's first long describes
+'
+' @param firstLong - the block's first long
+' @returns dataStart - $088 in a head, $004 in a body
+' @returns dataEnd - $FFC when the block has a next block, its EndPtr when it is a last block
+
+    if firstLong & FMT_TYPE_BODY
+        dataStart := FMT_BODY_DATA
+    else
+        dataStart := FMT_HEAD_DATA
+    if firstLong & FMT_TYPE_MORE
+        dataEnd := FMT_CRC_OFFSET
+    else
+        dataEnd := (firstLong >> FMT_NEXT_SHIFT) & FMT_FIELD_MASK
+
+PRI mark_forks() | blockAddr, flagBits
+' Mark each uncommitted fork: an inactive, whole block whose fields pass V1 and from which a chain of
+' active body blocks hangs that no file's chain reaches. The fork and its body blocks are marked
+' FLAG_REACHED_FORK; an inactive block whose chain reaches no such block is an inactive leftover
+
+' Local Variables:
+' @local blockAddr - the block taken
+' @local flagBits - its flags
+
+    repeat flash.BLOCKS with blockAddr
+        flagBits := flags_of(blockAddr)
+        if (flagBits & FLAG_CLASS_MASK) == CLASS_INACTIVE_WHOLE and (flagBits & FLAG_FIELDS_OK) <> 0
+            if walk_fork(blockAddr) > 0
+                add_flags(blockAddr, FLAG_REACHED_FORK)
+
+PRI walk_fork(forkAddr) : bodyCnt | blockAddr, nextAddr
+' Follow the chain from an inactive block through body blocks no file and no earlier fork reached,
+' marking each FLAG_REACHED_FORK. The chain may end at a NextID no active block holds: the block still
+' in a writer's buffer
+'
+' @param forkAddr - the inactive block's address
+' @returns bodyCnt - body blocks marked
+
+' Local Variables:
+' @local blockAddr - the block reached last
+' @local nextAddr - the block its NextID names, CHAIN_END or CHAIN_MISSING
+
+    bodyCnt := 0
+    blockAddr := forkAddr
+    repeat flash.BLOCKS                                                         ' each pass marks a new block: at most BLOCKS
+        nextAddr := next_in_chain(blockAddr)
+        if nextAddr < 0
+            quit
+        if (first_long_of(nextAddr) & FMT_TYPE_BODY) == 0
+            quit
+        if flags_of(nextAddr) & (FLAG_REACHED_FILE | FLAG_REACHED_FORK)
+            quit
+        add_flags(nextAddr, FLAG_REACHED_FORK)
+        bodyCnt++
+        blockAddr := nextAddr
+
+PRI report_unreached() | blockAddr
+' Report V7: "Every active block is a head, a block on a head's chain, or a body block of an uncommitted
+' fork whose writer is open." This object cannot know which writers are open, so a fork's body blocks
+' are marked FLAG_REACHED_FORK and not reported: the program that knows decides
+
+' Local Variables:
+' @local blockAddr - the block taken
+
+    repeat flash.BLOCKS with blockAddr
+        if is_live(blockAddr)
+            if (flags_of(blockAddr) & (FLAG_REACHED_FILE | FLAG_REACHED_FORK)) == 0
+                add_violation(V7_UNREACHED_BLOCK, blockAddr, id_in(first_long_of(blockAddr)), blockAddr)
+                add_flags(blockAddr, FLAG_REPORTED)
+
+CON ' ---- File Table ----
+
+PRI sort_files() | rootIdx, heapEnd
+' Sort the file table by filename CRC, then by head address (a heap sort, in place)
+
+' Local Variables:
+' @local rootIdx - the heap entry sifted while the heap is built
+' @local heapEnd - the last entry of the heap while it is emptied
+
+    if fileCount > 1
+        repeat rootIdx from fileCount / HEAP_CHILD_STEP - 1 to 0
+            sift_down(rootIdx, fileCount)
+        repeat heapEnd from fileCount - 1 to 1
+            swap_files(0, heapEnd)
+            sift_down(0, heapEnd)
+
+PRI sift_down(rootIdx, heapSize) | childIdx
+' Move a heap entry down until neither of its children sorts after it
+'
+' @param rootIdx - the entry moved
+' @param heapSize - entries in the heap
+
+' Local Variables:
+' @local childIdx - the child that sorts later
+
+    repeat                                                                      ' rootIdx grows each pass, and the loop ends past heapSize
+        childIdx := rootIdx * HEAP_CHILD_STEP + 1
+        if childIdx >= heapSize
+            quit
+        if childIdx + 1 < heapSize and file_before(childIdx, childIdx + 1)
+            childIdx++
+        if file_before(rootIdx, childIdx) == FALSE
+            quit
+        swap_files(rootIdx, childIdx)
+        rootIdx := childIdx
+
+PRI file_before(firstIdx, secondIdx) : bBefore | firstCrc, secondCrc
+' Tell whether one file sorts before another: by filename CRC, then by head address
+'
+' @param firstIdx - one file's entry
+' @param secondIdx - the other file's entry
+' @returns bBefore - TRUE when the first sorts before the second
+
+' Local Variables:
+' @local firstCrc - the first file's filename CRC
+' @local secondCrc - the second file's filename CRC
+
+    firstCrc := name_crc_of(firstIdx)
+    secondCrc := name_crc_of(secondIdx)
+    if firstCrc == secondCrc
+        bBefore := head_of(firstIdx) < head_of(secondIdx)
+    else
+        bBefore := firstCrc < secondCrc
+
+PRI swap_files(firstIdx, secondIdx) | firstBase, secondBase, longIdx, heldLong
+' Exchange two entries of the file table
+'
+' @param firstIdx - one entry
+' @param secondIdx - the other entry
+
+' Local Variables:
+' @local firstBase - index of the first entry's first long
+' @local secondBase - index of the second entry's first long
+' @local longIdx - the long exchanged
+' @local heldLong - the first entry's long while it is exchanged
+
+    firstBase := firstIdx * FILE_ENTRY_LONGS
+    secondBase := secondIdx * FILE_ENTRY_LONGS
+    repeat FILE_ENTRY_LONGS with longIdx
+        heldLong := fileTable[firstBase + longIdx]
+        fileTable[firstBase + longIdx] := fileTable[secondBase + longIdx]
+        fileTable[secondBase + longIdx] := heldLong
+
+PRI first_file_at(nameCrc) : fileIdx | lowIdx, highIdx, midIdx
+' Find the first entry of the sorted file table whose filename CRC is nameCrc or more (a binary search)
+'
+' @param nameCrc - the filename CRC looked for
+' @returns fileIdx - the entry, or file_count() when every CRC is less
+
+' Local Variables:
+' @local lowIdx - the first entry that may be the answer
+' @local highIdx - one past the last entry that may be the answer
+' @local midIdx - the entry compared
+
+    lowIdx := 0
+    highIdx := fileCount
+    repeat while lowIdx < highIdx                                               ' the span halves each pass
+        midIdx := (lowIdx + highIdx) / SEARCH_HALVES
+        if name_crc_of(midIdx) < nameCrc
+            lowIdx := midIdx + 1
+        else
+            highIdx := midIdx
+    fileIdx := lowIdx
+
+PRI compute_file_crc(fileIdx) : status | blockAddr, skipCnt, dataStart, dataEnd, runningCrc, entryBase, bFirst
+' Compute a file's data CRC by reading its blocks in chain order: data_crc() from DATA_CRC_SEED over the
+' data of each block, the first data-offset bytes of the chain skipped, and keep it in the file table
+'
+' @param fileIdx - the file's entry
+' @returns status - SUCCESS, or the driver's code for a block that could not be read (nothing is kept)
+
+' Local Variables:
+' @local blockAddr - the block read
+' @local skipCnt - data-offset bytes still to skip
+' @local dataStart - the first byte of the block taken
+' @local dataEnd - one past the last byte of the block taken
+' @local runningCrc - the CRC so far
+' @local entryBase - index of the entry's first long
+' @local bFirst - TRUE while the head is read
+
+    status := flash.SUCCESS
+    entryBase := fileIdx * FILE_ENTRY_LONGS
+    runningCrc := DATA_CRC_SEED
+    skipCnt := 0
+    bFirst := TRUE
+    blockAddr := head_of(fileIdx)
+    repeat block_count_of(fileIdx)                                              ' at most BLOCKS
+        status := load_block(blockAddr)
+        if status <> flash.SUCCESS
+            quit
+        if bFirst and (fileTable[entryBase + FILE_NAME_LONG] & FILE_V14) == 0
+            skipCnt := readBuffer[FMT_NAME_CRC_LONG] & FMT_FIELD_MASK           ' a v2 head's data offset; a v1.4 head has none
+        bFirst := FALSE
+        dataStart, dataEnd := data_span(readBuffer[0])
+        if skipCnt >= dataEnd - dataStart                                       ' an offset past the head's data starts the file in the next block
+            skipCnt -= dataEnd - dataStart
+        else
+            dataStart += skipCnt
+            skipCnt := 0
+            runningCrc := data_crc(runningCrc, @readBuffer + dataStart, dataEnd - dataStart)
+        blockAddr := next_in_chain(blockAddr)
+        if blockAddr < 0
+            quit
+    if status == flash.SUCCESS
+        fileTable[entryBase + FILE_CRC_LONG] := runningCrc
+        fileTable[entryBase + FILE_NAME_LONG] |= FILE_CRC_DONE
+
+PRI crc_all_files() : status | fileIdx
+' Compute the data CRC of every file
+'
+' @returns status - SUCCESS, or the driver's code for a block that could not be read
+
+' Local Variables:
+' @local fileIdx - the file taken
+
+    status := flash.SUCCESS
+    repeat fileCount with fileIdx
+        status := compute_file_crc(fileIdx)
+        if status <> flash.SUCCESS
+            quit
+
+CON ' ---- Names: V8, V9 and V10 ----
+
+PRI report_duplicates() : status | fileIdx, runStart, otherIdx, nameLen
+' Report V8: "No two files have one name." In the sorted file table two files of one name are in one
+' run of equal filename CRCs, so only the heads of such a run are read. The later file of a pair is
+' reported; a file with no name is never compared
+
+' Local Variables:
+' @local fileIdx - the file taken
+' @local runStart - the first entry of its run of equal CRCs
+' @local otherIdx - an earlier entry of the run, compared with it
+' @local nameLen - characters of its name
+
+    status := flash.SUCCESS
+    runStart := 0
+    repeat fileCount with fileIdx
+        if name_crc_of(fileIdx) <> name_crc_of(runStart)
+            runStart := fileIdx
+        elseif fileIdx > runStart and has_name(fileIdx)
+            status := load_block(head_of(fileIdx))
+            if status == flash.SUCCESS
+                nameLen := name_length()
+                bytemove(@nameBuffer, @readBuffer + FMT_NAME_OFFSET, nameLen)
+                repeat fileIdx - runStart with otherIdx
+                    if has_name(runStart + otherIdx)
+                        status := load_block(head_of(runStart + otherIdx))
+                        if status <> flash.SUCCESS
+                            quit
+                        if name_equals(nameLen)
+                            report_file(V8_DUPLICATE_NAME, fileIdx)
+                            quit
+        if status <> flash.SUCCESS
+            quit
+
+PRI report_folders() : status | fileIdx, nameLen, charIdx
+' Report V9: "No file's name is a folder of another file's name: no name begins with another file's
+' name, a "/" and a character other than "/"." Each named file whose name holds a "/" is read, and
+' each of its prefixes that ends before such a "/" is looked up by its filename CRC; a file of that
+' name is reported, once
+
+' Local Variables:
+' @local fileIdx - the file whose name is taken apart
+' @local nameLen - characters of its name
+' @local charIdx - the character tested for a "/"
+
+    status := flash.SUCCESS
+    repeat fileCount with fileIdx
+        if has_name(fileIdx) and (fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_HAS_FOLDER) <> 0
+            status := load_block(head_of(fileIdx))
+            if status == flash.SUCCESS
+                nameLen := name_length()
+                bytemove(@nameBuffer, @readBuffer + FMT_NAME_OFFSET, nameLen)
+                repeat nameLen with charIdx
+                    if charIdx > 0 and charIdx + 1 < nameLen and nameBuffer[charIdx] == FMT_PATH_SEPARATOR and nameBuffer[charIdx + 1] <> FMT_PATH_SEPARATOR
+                        status := report_folder_file(charIdx)                   ' a name, a "/" and a character other than "/"
+                        if status <> flash.SUCCESS
+                            quit
+        if status <> flash.SUCCESS
+            quit
+
+PRI report_folder_file(prefixLen) : status | prefixCrc, scanIdx
+' Report under V9 each named file whose name is the first prefixLen characters of the name in nameBuffer
+'
+' @param prefixLen - characters of the prefix
+' @returns status - SUCCESS, or the driver's code for a head that could not be read
+
+' Local Variables:
+' @local prefixCrc - the filename CRC of the prefix
+' @local scanIdx - the file table entry compared
+
+    status := flash.SUCCESS
+    prefixCrc := getcrc(@nameBuffer, FMT_NAME_CRC_POLY, prefixLen)
+    scanIdx := first_file_at(prefixCrc)
+    repeat while scanIdx < fileCount and name_crc_of(scanIdx) == prefixCrc      ' scanIdx grows each pass, to file_count() at most
+        if has_name(scanIdx) and (fileTable[scanIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_V9_DONE) == 0
+            status := load_block(head_of(scanIdx))
+            if status <> flash.SUCCESS
+                quit
+            if name_equals(prefixLen)
+                report_file(V9_FILE_IS_FOLDER, scanIdx)
+                fileTable[scanIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] |= FILE_V9_DONE
+        scanIdx++
+
+PRI report_bad_names() | fileIdx
+' Report V10 for each file whose head add_head() found without a valid name or with a filename CRC
+' that does not match its name
+
+' Local Variables:
+' @local fileIdx - the file taken
+
+    repeat fileCount with fileIdx
+        if fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_NAME_BAD
+            report_file(V10_NAME_CRC, fileIdx)
+
+PRI report_file(rule, fileIdx) | headAddr
+' Report a violation at a file's head
+'
+' @param rule - the rule the file breaks
+' @param fileIdx - the file's entry
+
+' Local Variables:
+' @local headAddr - the file's head address
+
+    headAddr := head_of(fileIdx)
+    add_violation(rule, headAddr, id_in(first_long_of(headAddr)), headAddr)
+    add_flags(headAddr, FLAG_REPORTED)
+
+CON ' ---- Table Access ----
+
+PRI first_long_of(blockAddr) : firstLong
+' Return a block's first long from the block table
+'
+' @param blockAddr - the block's address
+' @returns firstLong - the long, as read
+
+    firstLong := blockTable[blockAddr * BLOCK_ENTRY_LONGS + ENTRY_FIRST_LONG]
+
+PRI flags_of(blockAddr) : flagBits
+' Return a block's flags long from the block table
+'
+' @param blockAddr - the block's address
+' @returns flagBits - the flags long
+
+    flagBits := blockTable[blockAddr * BLOCK_ENTRY_LONGS + ENTRY_FLAGS]
+
+PRI set_flags(blockAddr, flagBits)
+' Write a block's flags long
+'
+' @param blockAddr - the block's address
+' @param flagBits - the flags long
+
+    blockTable[blockAddr * BLOCK_ENTRY_LONGS + ENTRY_FLAGS] := flagBits
+
+PRI add_flags(blockAddr, flagBits)
+' Set FLAG_ bits in a block's flags long
+'
+' @param blockAddr - the block's address
+' @param flagBits - the bits to set
+
+    blockTable[blockAddr * BLOCK_ENTRY_LONGS + ENTRY_FLAGS] |= flagBits
+
+PRI is_live(blockAddr) : bLive
+' Tell whether a block is active and not set aside by an earlier rule
+'
+' @param blockAddr - the block's address
+' @returns bLive - TRUE for an active block no rule has set aside
+
+    bLive := (flags_of(blockAddr) & (FLAG_CLASS_MASK | FLAG_SET_ASIDE)) == CLASS_ACTIVE
+
+PRI id_in(firstLong) : blockId
+' Return the ThisID of a first long
+'
+' @param firstLong - a block's first long
+' @returns blockId - bits 19..8
+
+    blockId := (firstLong >> FMT_ID_SHIFT) & FMT_FIELD_MASK
+
+PRI life_of(blockAddr) : lifecycle
+' Return the lifecycle of a block, as read
+'
+' @param blockAddr - the block's address
+' @returns lifecycle - bits 7..5 of its first long
+
+    lifecycle := (first_long_of(blockAddr) >> FMT_LIFE_SHIFT) & FMT_LIFE_MASK
+
+PRI head_of(fileIdx) : headAddr
+' Return the head address of a file
+'
+' @param fileIdx - the file's entry
+' @returns headAddr - bits 15..0 of its place long
+
+    headAddr := fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_PLACE_LONG] & FILE_HALF_MASK
+
+PRI block_count_of(fileIdx) : blockCnt
+' Return the block count of a file
+'
+' @param fileIdx - the file's entry
+' @returns blockCnt - bits 31..16 of its place long
+
+    blockCnt := (fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_PLACE_LONG] >> FILE_COUNT_SHIFT) & FILE_HALF_MASK
+
+PRI name_crc_of(fileIdx) : nameCrc
+' Return the filename CRC of a file, computed from the name in its head
+'
+' @param fileIdx - the file's entry
+' @returns nameCrc - bits 19..0 of its name long
+
+    nameCrc := fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_NAME_CRC_MASK
+
+PRI has_name(fileIdx) : bNamed
+' Tell whether a file's head holds a name of 1 to 127 characters
+'
+' @param fileIdx - the file's entry
+' @returns bNamed - TRUE when FILE_NAME_NONE is clear
+
+    bNamed := (fileTable[fileIdx * FILE_ENTRY_LONGS + FILE_NAME_LONG] & FILE_NAME_NONE) == 0
+
+CON ' ---- Lists ----
+
+PRI add_copy(listId, blockAddr, firstLong, lifecycle) | copyEntry
+' Add a block to a copy list, or count it when the list is full
+'
+' @param listId - LIST_INACTIVE or LIST_SUPERSEDED
+' @param blockAddr - the block's address in the file system
+' @param firstLong - the block's first long
+' @param lifecycle - the lifecycle its CRC matched with (inactive) or it holds (active)
+
+' Local Variables:
+' @local copyEntry - the packed entry
+
+    copyEntry := blockAddr | (id_in(firstLong) << COPY_ID_SHIFT) | (lifecycle << COPY_LIFE_SHIFT)
+    if listId == LIST_INACTIVE
+        if inactiveTotal < COPY_LIST_ENTRIES
+            inactiveList[inactiveTotal] := copyEntry
+        inactiveTotal++
+    else
+        if supersededTotal < COPY_LIST_ENTRIES
+            supersededList[supersededTotal] := copyEntry
+        supersededTotal++
+
+PRI add_violation(rule, blockAddr, blockId, groupAddr) | entryBase
+' Add a violation to the list, or count it when the list is full
+'
+' @param rule - the rule the block breaks
+' @param blockAddr - the block's address in the file system
+' @param blockId - the block's ThisID, as read
+' @param groupAddr - the address of the head of the file it belongs to, or blockAddr
+
+' Local Variables:
+' @local entryBase - index of the violation's first long
+
+    if violationTotal < VIOLATION_ENTRIES
+        entryBase := violationTotal * VIOLATION_ENTRY_LONGS
+        violationList[entryBase + VIOL_RULE] := rule | (groupAddr << VIOL_GROUP_SHIFT)
+        violationList[entryBase + VIOL_PLACE] := blockAddr | (blockId << VIOL_ID_SHIFT)
+    violationTotal++
+
+CON ' ---- License ----
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
