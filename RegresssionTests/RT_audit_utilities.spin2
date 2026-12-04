@@ -39,6 +39,9 @@
 '' -- a flash planted with faults is audited across the mount() that repairs it: auditBeginFaulted()
 ''    with the filesystem not mounted, one expectRepair() for each violation it shows, mount(), then
 ''    auditEnd()
+'' -- a call made while a damaged block is on the flash is audited as any other: auditBegin(), the
+''    call, its expectations, and one expectDamaged() for each violation the damage shows, which the
+''    call must leave in place; auditEnd() then passes on those violations and on nothing else
 '' -- one flash scan for each audited operation: a passing auditEnd() takes the snapshot of the tables
 ''    of the check it has just made, and so does a passing auditGroupEnd() from its last check_full(),
 ''    and the next auditBegin() keeps that snapshot instead of scanning (the chain). The chain holds
@@ -50,7 +53,10 @@
 ''    outside any audit and not forgotten shows at the next auditEnd() as a block no expectation
 ''    accounts for, with a note that the begin was chained
 '' -- every finding is shown as one line: "audit finding [<rule or expectation>] <what> | block
-''    <address> | file <name>", with the values found and expected on the line after it
+''    <address> | file <name>", with the values found and expected on the line after it; only a
+''    finding counts against the verdict. A violation an auditBegin() finds is shown as "audit sees at
+''    auditBegin() [V<rule>] ...": not a finding there, it fails auditEnd() unless an expectDamaged()
+''    declares it
 '' -- each expectation is shown as it is declared, with its seed, so a run can be repeated
 '' -- the expected bytes of a file are regenerated from its runs by the pattern of patternByte(), the
 ''    suite's one generator, and compared one by one with the bytes read raw; the checker is used
@@ -66,6 +72,16 @@
 ''    "w+" file growing into a new block (R3). With bSteer FALSE they write as any program does.
 ''    A program calls steerReset() after each format(); steer(), unsteer() and steerTo() name
 ''    blocks around a call the helpers do not make
+'' -- the program helpers are the steps every audited program repeats: freshFlash(), auditedWrite(),
+''    auditedCircular(), runCheck(), fileBlock(), recordChain(), expectFileData(), patternCrc();
+''    the expected state of a planted or damaged flash, beginExpect(), addExpect(),
+''    expectViolations(), expectStateRepairs(), expectStateDamage(), moveExpected(); the reads
+''    violationAt(), blockOfId(), pickFreeAddr(), pickTableFree(), rawFirstLong(), isUsableHandle();
+''    and the plants, copyBlock(), sealActive(), plantAt() on the plant image, and damageDataByte().
+''    As auditEnd() does, a helper that checks something counts nothing: it returns its verdict and
+''    shows each part that failed as "audit helper [<what>] file <name>", and the program records
+''    the verdict with its own RT_utilities:
+''      utils.evaluateSubValue(audit.expectViolations(), @"check_full() finds exactly the expected violations", TRUE)
 '' -------------------------------------------------------------------------------------------------
 
 { The expectation model.
@@ -204,6 +220,21 @@
   data offset and its data bytes as they were, the new name, its terminator and the $E5 filler, and
   every body SAME or MOVED.
 
+  Damage, expectDamaged(rule, blockAddr): a block whose stored CRC no longer matches (V2) leaves
+  its violation on the flash, and with it the V5 of its file's head and of each block the chain
+  reached before it and the V7 of each block after it, until a mount() removes them.  A call made
+  over that flash must leave them: each expectDamaged() names one violation the begin's check()
+  found, of its rule at its block, and auditEnd() finds it again, so the begin's violations and the
+  end's do not fail the audit while each is declared and no other is found.  The block either did
+  not change, or the call rewrote it as a copy: the block is now cancelled as it was, and the block
+  that holds its ID now is a copy free before, with R2, its first long the old copy's but for its
+  lifecycle and, in a last block, its EndPtr; its bytes before its data the old copy's; its data the
+  old copy's, with the runs declared before the expectDamaged() laid over them at offsets counted
+  from the block's first data byte, and every byte past the old copy's data given by a run; its
+  data ending where the old copy's or the runs' ends, whichever is later; its CRC the block CRC.
+  The end then finds the violation at the copy.  An audit that declares damage makes no chain, so
+  the next begin scans and finds the damage again.
+
   auditGroupEnd() is the full tier: check_full() with no violation; unmount(); can_mount() TRUE;
   mount(); check_full() again with no violation and flash_digest() as before the unmount, so
   mount() changed no byte; then the driver's tables against the checker's block table: each block
@@ -240,9 +271,10 @@ CON ' ---- Expectations ----
     '  KIND_NO_CHANGE        - expectNoChange()
     '  KIND_OPEN_WRITER      - expectOpenWriter()
     '  KIND_REPAIR           - expectRepair()
+    '  KIND_DAMAGED          - expectDamaged()
     #0, KIND_NONE, KIND_NEW_FILE, KIND_FILE_UNCHANGED, KIND_FILE_REPLACED, KIND_APPENDED, KIND_FILE_REMOVED
-    KIND_RENAMED, KIND_BLOCKS_REWRITTEN, KIND_MOVED, KIND_NO_CHANGE, KIND_OPEN_WRITER, KIND_REPAIR
-    KIND_LAST = KIND_REPAIR                                         ' the highest kind
+    KIND_RENAMED, KIND_BLOCKS_REWRITTEN, KIND_MOVED, KIND_NO_CHANGE, KIND_OPEN_WRITER, KIND_REPAIR, KIND_DAMAGED
+    KIND_LAST = KIND_DAMAGED                                        ' the highest kind
 
     AUDIT_MAX_EXPECTATIONS = 16                                     ' expectations one audit holds; more fail the audit
     AUDIT_MAX_RUNS         = 16                                     ' data runs one audit holds; more fail the audit
@@ -335,6 +367,9 @@ CON ' ---- Audit ----
     AUDIT_LONG_BYTES       = 4                                      ' bytes compared at once while a long matches
     AUDIT_LONG_ALIGN       = AUDIT_LONG_BYTES - 1                   ' the low bits of a long-aligned offset
     AUDIT_ANY_COPIES       = -1                                     ' accountWritten(): a new head, whose copies may be any number (R2)
+    AUDIT_MAX_STATE        = 4                                      ' violations one state set with beginExpect() holds; more are dropped
+    AUDIT_CRC_SEED         = $FFFF_FFFF                             ' the seed of a file's data CRC, as the checker's contract for data_crc() states it
+    AUDIT_CRC_CHUNK        = 256                                    ' pattern bytes patternCrc() generates at a time: data_crc() takes runs of any length
 
     ' The stories of a block on a chain now, against the snapshot
     #0, STORY_SAME, STORY_NEW, STORY_REWRITTEN, STORY_MOVED, STORY_BAD
@@ -348,7 +383,7 @@ DAT ' ---- Expectation Names ----
 
     ' The name of each kind of expectation, indexed by kind; the last entry names a value that is no kind
     kindTexts           LONG    @textNone, @textNewFile, @textUnchanged, @textReplaced, @textAppended, @textRemoved
-                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textNotKind
+                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textNotKind
 
     textNone            BYTE    "no expectation", 0
     textNewFile         BYTE    "expectNewFile()", 0
@@ -362,6 +397,7 @@ DAT ' ---- Expectation Names ----
     textNoChange        BYTE    "expectNoChange()", 0
     textOpenWriter      BYTE    "expectOpenWriter()", 0
     textRepair          BYTE    "expectRepair()", 0
+    textDamaged         BYTE    "expectDamaged()", 0
     textNotKind         BYTE    "not an expectation", 0
 
 DAT ' ---- The Ring ----
@@ -373,6 +409,7 @@ DAT ' ---- Audit State ----
 
                         ALIGNL
     bAuditOpen          LONG    FALSE                               ' TRUE from auditBegin() to auditEnd()
+    bMapsNow            LONG    FALSE                               ' TRUE when the last auditEnd() checked the flash and built idMapNow from it
     bFaulted            LONG    FALSE                               ' TRUE when the audit began with auditBeginFaulted()
     beginStatus         LONG    0                                   ' what the begin's check() and snapshot() returned
     bChainValid         LONG    FALSE                               ' TRUE when snapshotImage holds the tables of the last passing auditEnd() or auditGroupEnd() and the flash has not been changed outside an audit since
@@ -381,6 +418,7 @@ DAT ' ---- Audit State ----
     beginViolations     LONG    0                                   ' violations the begin's check() found
     beginFileCount      LONG    0                                   ' files the begin's check() found: the entries of the snapshot's file table
     expectCount         LONG    0                                   ' expectations declared since the begin, those held and any beyond
+    bDamageDeclared     LONG    FALSE                               ' TRUE once an expectDamaged() of the audit open is held in the table
     findingCount        LONG    0                                   ' findings of the audit running
     contextText         LONG    0                                   ' address of the name of the rule or expectation being checked
     selfMoves           LONG    0                                   ' moves inside the audit, counted by R3
@@ -409,6 +447,18 @@ DAT ' ---- Audit State ----
     faultRules          LONG    0[AUDIT_MAX_FAULTS]                 ' each violation auditBeginFaulted() found: its rule..
     faultAddrs          LONG    0[AUDIT_MAX_FAULTS]                 ' ..and the block it names
     faultMarks          BYTE    0[AUDIT_MAX_FAULTS]                 ' AUDIT_MARK_ACCOUNTED once an expectRepair() declares it
+
+DAT ' ---- Program Helper State ----
+
+                        ALIGNL
+    stateCount          LONG    0                                   ' violations the state set with beginExpect() must show
+    stateRules          LONG    0[AUDIT_MAX_STATE]                  ' each one's rule..
+    stateAddrs          LONG    0[AUDIT_MAX_STATE]                  ' ..and the block it names
+    bStateCanMount      LONG    TRUE                                ' the answer can_mount() must give in that state
+    stateMount          LONG    0                                   ' the status mount() must return, and error() after can_mount()
+    plantErrors         LONG    0                                   ' plants since clearPlantErrors() that a raw read or write refused
+    plantImage          LONG    0[FORMAT_BLOCK_LONGS]               ' the block a plant is built in
+    crcChunk            BYTE    0[AUDIT_CRC_CHUNK]                  ' pattern bytes generated again for patternCrc()
 
 DAT ' ---- Buffers ----
 
@@ -578,6 +628,19 @@ PUB expectRepair(rule, blockAddr)
 
     recordExpectation(KIND_REPAIR, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, rule, blockAddr)
 
+PUB expectDamaged(rule, blockAddr)
+'' Expect a violation that a damaged block leaves on the flash to stay through the call: the begin
+'' found a violation of the rule at the block, and the end finds it again, at the block unchanged or
+'' at the copy the call rewrote it to; the runs declared before this call give that copy's new bytes,
+'' at offsets counted from its first data byte (see the header: Damage)
+''
+'' @param rule - the violation's rule: fsck.V2_BLOCK_CRC at the damaged block, fsck.V5_BROKEN_CHAIN
+'' .. at its file's head and each block its chain reached before it, fsck.V7_UNREACHED_BLOCK at a block
+'' .. the damage cuts off
+'' @param blockAddr - the block it names at the begin
+
+    recordExpectation(KIND_DAMAGED, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, rule, blockAddr)
+
 PUB auditEnd() : bPassed | status
 '' End an audit: check the flash with check() again, and fail on any violation, any expectation not
 '' met, any uncommitted fork no expectation declares, any move not declared, and any block changed
@@ -591,34 +654,37 @@ PUB auditEnd() : bPassed | status
 
     findingCount := 0
     selfMoves := 0
+    bMapsNow := FALSE
     contextText := @"auditEnd()"
     if bAuditOpen == FALSE
         noteFinding(@"auditEnd() with no auditBegin() before it", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
     elseif beginStatus <> flash.SUCCESS
         noteValue(@"the begin could not check or snapshot the flash", AUDIT_NO_BLOCK, AUDIT_NO_NAME, beginStatus, flash.SUCCESS)
-    elseif beginViolations <> AUDIT_NO_VIOLATIONS and bFaulted == FALSE
+    elseif beginViolations <> AUDIT_NO_VIOLATIONS and bFaulted == FALSE and bDamageDeclared == FALSE
         noteValue(@"the flash broke a rule at auditBegin(): violations", AUDIT_NO_BLOCK, AUDIT_NO_NAME, beginViolations, AUDIT_NO_VIOLATIONS)
     else
         status := fsck.check()
         if status <> flash.SUCCESS
             noteValue(@"check() after the operation could not read the flash", AUDIT_NO_BLOCK, AUDIT_NO_NAME, status, flash.SUCCESS)
         else
+            bytefill(@accountedMarks, AUDIT_MARK_NONE, flash.BLOCKS)
+            buildMaps()                                 ' before the violations: a declared damage is found through the map now
+            bMapsNow := TRUE
             contextText := @"a rule of the format"
             reportViolations()
-            bytefill(@accountedMarks, AUDIT_MARK_NONE, flash.BLOCKS)
-            buildMaps()
             checkExpectations()
             reportForks()
             reportUnaccounted()
     bPassed := findingCount == 0
     showVerdict(@"auditEnd()", bPassed)
     bChainValid := FALSE
-    if bPassed
+    if bPassed and bDamageDeclared == FALSE             ' a flash left damaged makes no chain: the next begin scans and finds the damage
         makeChain()                                     ' the tables of the check just made: the flash as the operation left it
     bAuditOpen := FALSE
     bBeginChained := FALSE
     bFaulted := FALSE
     expectCount := 0
+    bDamageDeclared := FALSE
     runTotal := 0
     runTaken := 0
 
@@ -874,7 +940,7 @@ PUB writeAndClose(handle, startOffset, byteCount, seed, bSteer) : bWritten | sta
 
     dropChainOutsideAudit()
     bWritten := FALSE
-    if isOpenHandle(handle)
+    if isUsableHandle(handle)
         bWritten := writePattern(handle, startOffset, byteCount, seed, bSteer)
         status := closeFile(handle, bSteer)
         bWritten := bWritten and status == flash.SUCCESS
@@ -922,6 +988,480 @@ PUB rewriteAt(handle, position, byteCount, seed) : bWritten | endPosition
     endPosition := flash.seek(handle, position, flash.SK_FILE_START)
     bWritten := endPosition == position and writePattern(handle, position, byteCount, seed, TRUE)
 
+PUB freshFlash() : bReady | status
+'' Format the flash for a test group; the next auditBegin() scans, and the blocks the write helpers
+'' name start again at the top. Shows what format() returned when it failed; the caller records
+'' the verdict
+''
+'' @returns bReady - TRUE when format() succeeded
+
+' Local Variables:
+' @local status - what format() returned
+
+    status := flash.format()
+    bReady := status == flash.SUCCESS
+    if bReady == FALSE
+        showMismatch(@"format()", AUDIT_NO_NAME, status, flash.SUCCESS)
+    auditForget()                                       ' a format starts the group's flash afresh: it is not a change an audit declares
+    steerReset()
+
+PUB auditedWrite(pName, byteCount, seed) : bWritten
+'' Write a file of pattern bytes with "w", steered, inside an audit that expects it. Shows which
+'' part failed; the caller records the verdict
+''
+'' @param pName - address of zstring with the file name
+'' @param byteCount - bytes to write
+'' @param seed - the pattern's seed
+'' @returns bWritten - TRUE when it was written and the audit passed
+
+    bWritten := auditedNew(pName, byteCount, seed, FALSE)
+
+PUB auditedCircular(pName, limitBytes, seed) : bWritten
+'' Write a new circular file at its limit with "a", steered, inside an audit that expects it: its
+'' close trims nothing. Shows which part failed; the caller records the verdict
+''
+'' @param pName - address of zstring with the file name
+'' @param limitBytes - its limit, and the bytes written
+'' @param seed - the pattern's seed
+'' @returns bWritten - TRUE when it was written and the audit passed
+
+    bWritten := auditedNew(pName, limitBytes, seed, TRUE)
+
+PUB runCheck(bFull) : bChecked | status
+'' Run the checker's check() or check_full(). Shows what it returned when it could not read every
+'' block; the caller records the verdict
+''
+'' @param bFull - TRUE for check_full(), FALSE for check()
+'' @returns bChecked - TRUE when the check read every block
+
+' Local Variables:
+' @local status - what the check returned
+
+    if bFull
+        status := fsck.check_full()
+    else
+        status := fsck.check()
+    bChecked := status == flash.SUCCESS
+    if bChecked == FALSE
+        showMismatch(bFull ? @"check_full()" : @"check()", AUDIT_NO_NAME, status, flash.SUCCESS)
+
+PUB fileBlock(pName, place) : blockAddr | fileIdx
+'' Find a block of a file the last check found
+''
+'' @param pName - address of zstring with the file name
+'' @param place - the block's place on the chain, 0 for the head
+'' @returns blockAddr - its address, or AUDIT_NO_BLOCK when the file or the place has none
+
+' Local Variables:
+' @local fileIdx - the file's entry in the file table
+
+    blockAddr := AUDIT_NO_BLOCK
+    fileIdx := fsck.find_file(pName)
+    if fileIdx >= 0
+        blockAddr := fsck.file_block(fileIdx, place) #> AUDIT_NO_BLOCK
+
+PUB recordChain(pName, pAddrs, maxCnt) : blockCnt | fileIdx, blockAddr
+'' Record the blocks of a file the last check found, head first, up to a count of them
+''
+'' @param pName - address of zstring with the file name
+'' @param pAddrs - address of maxCnt longs that take the addresses; AUDIT_NO_BLOCK fills the rest
+'' @param maxCnt - the blocks recorded at most
+'' @returns blockCnt - blocks recorded, 0 when the name has no file
+
+' Local Variables:
+' @local fileIdx - the file's entry in the file table
+' @local blockAddr - the block at the place taken
+
+    blockCnt := 0
+    longfill(pAddrs, AUDIT_NO_BLOCK, maxCnt)
+    fileIdx := fsck.find_file(pName)
+    if fileIdx >= 0
+        repeat while blockCnt < maxCnt
+            blockAddr := fsck.file_block(fileIdx, blockCnt)
+            if blockAddr < 0
+                quit
+            LONG[pAddrs][blockCnt] := blockAddr
+            blockCnt++
+
+PUB expectFileData(pName, byteCount, seed, startOffset) : bMatches | fileIdx, crcWant
+'' Tell whether the last check found a file of a name with a length and the data CRC of the
+'' pattern bytes generated again here. Shows each part that differs; the caller records the
+'' verdict
+''
+'' @param pName - address of zstring with the file name
+'' @param byteCount - its length
+'' @param seed - its pattern's seed
+'' @param startOffset - the pattern offset of its first byte
+'' @returns bMatches - TRUE when the file is there with that length and that data CRC
+
+' Local Variables:
+' @local fileIdx - its entry in the file table, or the code find_file() returned
+' @local crcWant - the data CRC of the pattern bytes
+
+    fileIdx := fsck.find_file(pName)
+    bMatches := fileIdx >= 0
+    if bMatches == FALSE
+        showMismatch(@"find_file()", pName, fileIdx, 0)
+    else
+        if fsck.file_length(fileIdx) <> byteCount
+            bMatches := FALSE
+            showMismatch(@"file_length()", pName, fsck.file_length(fileIdx), byteCount)
+        crcWant := patternCrc(seed, startOffset, byteCount)
+        if fsck.file_data_crc(fileIdx) <> crcWant
+            bMatches := FALSE
+            showMismatch(@"file_data_crc() of the pattern bytes", pName, fsck.file_data_crc(fileIdx), crcWant)
+
+PUB patternCrc(seed, startOffset, byteCount) : crcOut | doneCnt, chunkCnt
+'' Compute the data CRC of pattern bytes generated again, with the checker's data_crc() from
+'' AUDIT_CRC_SEED, as the checker's contract for a data CRC states
+''
+'' @param seed - the pattern's seed
+'' @param startOffset - the pattern offset of the first byte
+'' @param byteCount - bytes to take
+'' @returns crcOut - the CRC after them
+
+' Local Variables:
+' @local doneCnt - bytes taken
+' @local chunkCnt - bytes of the chunk taken
+
+    crcOut := AUDIT_CRC_SEED
+    doneCnt := 0
+    repeat while doneCnt < byteCount                    ' each pass takes one chunk
+        chunkCnt := (byteCount - doneCnt) <# AUDIT_CRC_CHUNK
+        patternFill(@crcChunk, startOffset + doneCnt, chunkCnt, seed)
+        crcOut := fsck.data_crc(crcOut, @crcChunk, chunkCnt)
+        doneCnt += chunkCnt
+
+PUB beginExpect(bCanMount, mountStatus)
+'' Start the expectations of a state a test made on the flash: no violation yet, the answer
+'' can_mount() must give and the status mount() must return
+''
+'' @param bCanMount - the answer can_mount() must give
+'' @param mountStatus - the status mount() must return, and error() after can_mount()
+
+    stateCount := 0
+    bStateCanMount := bCanMount
+    stateMount := mountStatus
+
+PUB addExpect(rule, blockAddr)
+'' Add a violation the state must show; past AUDIT_MAX_STATE of them it is dropped
+''
+'' @param rule - its rule
+'' @param blockAddr - the block it names
+
+    if stateCount < AUDIT_MAX_STATE
+        stateRules[stateCount] := rule
+        stateAddrs[stateCount] := blockAddr
+        stateCount++
+
+PUB expectViolations() : bExact | entryIdx
+'' Tell whether the last check found exactly the state's violations: as many as beginExpect() and
+'' addExpect() set, and each of its rule at its block. Shows each expected violation, the count and
+'' every violation found when the count differs, and each expected violation not found; the caller
+'' records the verdict
+''
+'' @returns bExact - TRUE when the violations are exactly those expected
+
+' Local Variables:
+' @local entryIdx - the expected violation taken
+
+    bExact := fsck.violation_count() == stateCount
+    if bExact == FALSE
+        showMismatch(@"violation_count()", AUDIT_NO_NAME, fsck.violation_count(), stateCount)
+        showViolations()
+    entryIdx := -1
+    repeat while ++entryIdx < stateCount
+        DEBUG("  expected V", udec_(stateRules[entryIdx]), " at block ", uhex_word_(stateAddrs[entryIdx]))
+        if violationAt(stateRules[entryIdx], stateAddrs[entryIdx]) == FALSE
+            bExact := FALSE
+            DEBUG("  audit helper: not found: ", zstr_(fsck.violation_text(stateRules[entryIdx])))
+
+PUB showViolations() | entryIdx, rule, blockAddr, blockId, groupAddr
+'' Show every violation of the last check, as the log's record
+
+' Local Variables:
+' @local entryIdx - the violation shown
+' @local rule - its rule
+' @local blockAddr - the block it names
+' @local blockId - that block's ThisID
+' @local groupAddr - the head it is grouped under
+
+    entryIdx := -1
+    repeat while ++entryIdx < fsck.violation_count()
+        rule, blockAddr, blockId, groupAddr := fsck.violation(entryIdx)
+        DEBUG("  recorded: V", udec_(rule), " at block ", uhex_word_(blockAddr), ", ID ", udec_(blockId), ", under head ", uhex_word_(groupAddr))
+
+PUB expectedCanMount() : bCanMount
+'' Return the answer can_mount() must give in the state beginExpect() set
+''
+'' @returns bCanMount - that answer
+
+    bCanMount := bStateCanMount
+
+PUB expectedMountStatus() : status
+'' Return the status mount() must return in the state beginExpect() set, which is also error()
+'' after can_mount()
+''
+'' @returns status - that status
+
+    status := stateMount
+
+PUB expectStateRepairs() | entryIdx
+'' Declare, inside the faulted audit open, one expectRepair() for each violation the state shows
+
+' Local Variables:
+' @local entryIdx - the expected violation taken
+
+    entryIdx := -1
+    repeat while ++entryIdx < stateCount
+        expectRepair(stateRules[entryIdx], stateAddrs[entryIdx])
+
+PUB expectStateDamage(rewrittenAddr) | entryIdx
+'' Declare, inside the audit open, one expectDamaged() for each violation the state shows: first
+'' the one at the block the call rewrites, which takes the runs declared before it, then the others
+''
+'' @param rewrittenAddr - the block the call rewrites as a copy, or AUDIT_NO_BLOCK when it rewrites none
+
+' Local Variables:
+' @local entryIdx - the expected violation taken
+
+    entryIdx := -1
+    repeat while ++entryIdx < stateCount
+        if stateAddrs[entryIdx] == rewrittenAddr
+            expectDamaged(stateRules[entryIdx], stateAddrs[entryIdx])
+    entryIdx := -1
+    repeat while ++entryIdx < stateCount
+        if stateAddrs[entryIdx] <> rewrittenAddr
+            expectDamaged(stateRules[entryIdx], stateAddrs[entryIdx])
+
+PUB moveExpected(oldAddr, newAddr) | entryIdx
+'' Move the state's violations at a block a call rewrote to its copy
+''
+'' @param oldAddr - the block rewritten
+'' @param newAddr - its copy
+
+' Local Variables:
+' @local entryIdx - the expected violation taken
+
+    entryIdx := -1
+    repeat while ++entryIdx < stateCount
+        if stateAddrs[entryIdx] == oldAddr
+            stateAddrs[entryIdx] := newAddr
+
+PUB violationAt(rule, blockAddr) : bFound | entryIdx, foundRule, foundAddr, blockId, groupAddr
+'' Tell whether the last check found a violation of a rule at a block, reading only the checker's
+'' violation list
+''
+'' @param rule - the rule
+'' @param blockAddr - the block
+'' @returns bFound - TRUE when it did
+
+' Local Variables:
+' @local entryIdx - the violation taken
+' @local foundRule - its rule
+' @local foundAddr - the block it names
+' @local blockId - that block's ThisID
+' @local groupAddr - the head of the file it belongs to
+
+    bFound := FALSE
+    entryIdx := -1
+    repeat while ++entryIdx < (fsck.violation_count() <# fsck.VIOLATION_ENTRIES)
+        foundRule, foundAddr, blockId, groupAddr := fsck.violation(entryIdx)
+        if foundRule == rule and foundAddr == blockAddr
+            bFound := TRUE
+
+PUB blockOfId(blockId) : blockAddr
+'' Give the block that holds an ID as the last auditEnd() found it: its map now, built from the
+'' checker's index of the blocks its check() read raw, never from the driver's tables. Call it
+'' after an auditEnd() that checked the flash, and before the flash changes again
+''
+'' @param blockId - the ID
+'' @returns blockAddr - the block, or AUDIT_NO_BLOCK when no indexed block holds it, or when the
+'' .. last auditEnd() did not check the flash
+
+    blockAddr := AUDIT_NO_BLOCK
+    if bMapsNow and blockId >= 0 and blockId < fsck.ID_COUNT
+        if idMapNow[blockId] <> AUDIT_NO_ADDR
+            blockAddr := idMapNow[blockId]
+
+PUB pickFreeAddr(fromAddr) : blockAddr | scanAddr, pBlock
+'' Find, read raw, the highest block at or below an address whose lifecycle is not active
+''
+'' @param fromAddr - the address the scan starts at
+'' @returns blockAddr - the block, or AUDIT_NO_BLOCK when there is none
+
+' Local Variables:
+' @local scanAddr - the block read
+' @local pBlock - the driver's raw buffer holding it, or its code
+
+    blockAddr := AUDIT_NO_BLOCK
+    scanAddr := fromAddr + 1
+    repeat while --scanAddr >= 0
+        pBlock := flash.raw_read_block(scanAddr)
+        if pBlock >= 0                                                          ' a hub address is never negative: a negative value is the driver's code
+            if formatIsActive(formatLife(LONG[pBlock][0])) == FALSE
+                blockAddr := scanAddr
+                quit
+
+PUB pickTableFree() : blockAddr
+'' Find the highest block the mounted driver holds free, so that an allocation naming it moves no
+'' block
+''
+'' @returns blockAddr - the block, or AUDIT_NO_BLOCK when there is none
+
+    blockAddr := pickSteerAddr(flash.BLOCKS - 1)
+
+PUB rawFirstLong(blockAddr) : firstLong | pBlock
+'' Read raw the first long of a block
+''
+'' @param blockAddr - the block
+'' @returns firstLong - the long, or 0 when it could not be read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+
+    firstLong := 0
+    pBlock := flash.raw_read_block(blockAddr)
+    if pBlock >= 0
+        firstLong := LONG[pBlock][0]
+
+PUB isUsableHandle(handle) : bUsable
+'' Tell whether a value is one of the handles open() hands out
+''
+'' @param handle - value open() returned
+'' @returns bUsable - TRUE when the value is inside the range of handles
+
+    bUsable := handle >= flash.HANDLE_BASE and handle < flash.HANDLE_BASE + flash.MAX_FILES_OPEN
+
+PUB plantBuffer() : pImage
+'' Return the address of the plant image, FORMAT_BLOCK_BYTES bytes: copyBlock() fills it,
+'' sealActive() seals it and plantAt() programs it; a program edits its fields in between
+''
+'' @returns pImage - its address
+
+    pImage := @plantImage
+
+PUB clearPlantErrors()
+'' Start counting plant errors again from none
+
+    plantErrors := 0
+
+PUB countPlantError()
+'' Count a plant the program made itself, such as a raw_clear_bits(), that was refused
+
+    plantErrors++
+
+PUB plantErrorCount() : errCnt
+'' Return the plants refused since clearPlantErrors()
+''
+'' @returns errCnt - the reads and writes refused
+
+    errCnt := plantErrors
+
+PUB imageErased()
+'' Fill the plant image with erased bytes
+
+    bytefill(@plantImage, FORMAT_ERASED_BYTE, FORMAT_BLOCK_BYTES)
+
+PUB copyBlock(blockAddr) | pBlock
+'' Copy a block, read raw, into the plant image; a read that fails is counted as a plant error and
+'' leaves the image erased
+''
+'' @param blockAddr - the block
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+
+    pBlock := flash.raw_read_block(blockAddr)
+    if pBlock < 0                                                               ' a hub address is never negative: a negative value is the driver's code
+        plantErrors++
+        imageErased()
+    else
+        bytemove(@plantImage, pBlock, FORMAT_BLOCK_BYTES)
+
+PUB sealActive(lifecycle)
+'' Set the plant image's lifecycle and install its block CRC, computed with it over $000..$FFB
+''
+'' @param lifecycle - the active lifecycle
+
+    BYTE[@plantImage] := (BYTE[@plantImage] & !FORMAT_LIFE_BYTE_MASK) | (lifecycle << FORMAT_LIFE_SHIFT)
+    plantImage[FORMAT_CRC_LONG] := getcrc(@plantImage, FORMAT_BLOCK_POLY, FORMAT_CRC_OFFSET)
+
+PUB plantAt(blockAddr)
+'' Program a block with the plant image, counting a refusal as a plant error; call it while the
+'' filesystem is not mounted, as raw_write_block() requires
+''
+'' @param blockAddr - the block
+
+    if flash.raw_write_block(blockAddr, @plantImage) <> flash.SUCCESS
+        plantErrors++
+
+PUB damageDataByte(blockAddr, fromOffset) : status | pBlock, byteOffset, dataByte
+'' Damage a block in place: clear the lowest set bit of the first byte at or after an offset, before
+'' its CRC, that has one, so its stored CRC no longer matches; the next auditBegin() scans
+''
+'' @param blockAddr - the block
+'' @param fromOffset - the offset the search starts at
+'' @returns status - what raw_clear_bits() returned, or the code of the read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+' @local byteOffset - the byte looked at
+' @local dataByte - its value
+
+    status := pBlock := flash.raw_read_block(blockAddr)
+    if pBlock >= 0
+        byteOffset := fromOffset - 1
+        repeat while ++byteOffset < FORMAT_CRC_OFFSET
+            dataByte := BYTE[pBlock][byteOffset]
+            if dataByte <> 0
+                quit
+        ' a flash program clears bits only: the lowest set bit of the byte
+        status := flash.raw_clear_bits(blockAddr, byteOffset, dataByte & -dataByte)
+    auditForget()                                       ' the damage changed the flash outside any audit
+
+PRI auditedNew(pName, byteCount, seed, bCircular) : bWritten | status, handle, bBytes, bEnd
+' Write a new file of pattern bytes, steered, inside an audit that expects it, and show each part that failed: the begin, the write, the end.
+
+' @param pName - address of zstring with the file name
+' @param byteCount - bytes to write; for a circular file, its limit too
+' @param seed - the pattern's seed
+' @param bCircular - TRUE for a circular file opened with "a", FALSE for a file written with "w"
+' @returns bWritten - TRUE when it was written and the audit passed
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local handle - what open_circular() returned
+' @local bBytes - TRUE when the bytes were written and the file closed
+' @local bEnd - what auditEnd() returned
+
+    status := auditBegin()
+    if bCircular
+        handle := flash.open_circular(pName, flash.FILEMODE_APPEND, byteCount)
+        bBytes := writeAndClose(handle, 0, byteCount, seed, TRUE)
+    else
+        bBytes := writeFile(pName, byteCount, seed, TRUE)
+    expectNewFile(pName, seed, byteCount)
+    bEnd := auditEnd()
+    bWritten := bEnd and bBytes and status == flash.SUCCESS
+    if status <> flash.SUCCESS
+        showMismatch(@"auditBegin() before the write", pName, status, flash.SUCCESS)
+    if bBytes == FALSE
+        showMismatch(@"the bytes written and the file closed", pName, bBytes, TRUE)
+    if bEnd == FALSE
+        showMismatch(@"auditEnd() of the write", pName, bEnd, TRUE)
+
+PRI showMismatch(pWhat, pName, gotValue, expectedValue)
+' Show, for a program helper, a part of its check that failed, with the value found and the value expected; it counts nothing, as the caller records the helper's verdict.
+
+' @param pWhat - address of zstring saying what was compared
+' @param pName - address of zstring with the file it names, or AUDIT_NO_NAME
+' @param gotValue - the value found
+' @param expectedValue - the value expected
+
+    DEBUG("  audit helper [", zstr_(pWhat), "] file ", zstr_(shownNameOf(pName)))
+    DEBUG("    found ", sdec_(gotValue), " ($", uhex_long_(gotValue), "), expected ", sdec_(expectedValue), " ($", uhex_long_(expectedValue), ")")
+
 PRI beginAudit(bFaultedMode) : status
 ' Start an audit, forgetting every expectation, run and fault: a chained begin keeps the snapshot of the last passing end and scans nothing; any other begin runs check() and snapshot(), and a faulted begin records each violation found.
 
@@ -929,6 +1469,7 @@ PRI beginAudit(bFaultedMode) : status
 ' @returns status - SUCCESS, or what check() or snapshot() returned
 
     expectCount := 0
+    bDamageDeclared := FALSE
     findingCount := 0
     runTotal := 0
     runTaken := 0
@@ -947,10 +1488,11 @@ PRI beginAudit(bFaultedMode) : status
             beginViolations := fsck.violation_count()
             beginFileCount := fsck.file_count()
             if bFaultedMode
-                recordFaults()
+                recordFaults(TRUE)
             elseif beginViolations <> AUDIT_NO_VIOLATIONS
                 contextText := @"auditBegin()"
-                reportViolations()
+                showBeginViolations()                   ' shown, not counted: auditEnd() judges them
+                recordFaults(FALSE)                     ' for expectDamaged() to declare
             status := fsck.snapshot(@snapshotImage)
     bChainValid := FALSE                                ' the audit now open takes the chain; its passing end makes the next
     beginStatus := status
@@ -968,8 +1510,10 @@ PRI dropChainOutsideAudit()
     if bAuditOpen == FALSE
         bChainValid := FALSE
 
-PRI recordFaults() | entryIdx, rule, blockAddr, blockId, groupAddr
-' Record and show each violation the faulted begin's check() found, for expectRepair() to declare.
+PRI recordFaults(bShow) | entryIdx, rule, blockAddr, blockId, groupAddr
+' Record each violation the begin's check() found, for expectRepair() or expectDamaged() to declare, and show each when asked: a faulted begin shows them here, any other begin through showBeginViolations().
+
+' @param bShow - TRUE to show each violation recorded
 
 ' Local Variables:
 ' @local entryIdx - the violation taken
@@ -985,7 +1529,8 @@ PRI recordFaults() | entryIdx, rule, blockAddr, blockId, groupAddr
         if entryIdx < AUDIT_MAX_FAULTS
             faultRules[entryIdx] := rule
             faultAddrs[entryIdx] := blockAddr
-        DEBUG("  audit records the fault [V", udec_(rule), "] ", zstr_(fsck.violation_text(rule)), " | block ", uhex_word_(blockAddr), " | ID ", udec_(blockId), " | head ", uhex_word_(groupAddr))
+        if bShow
+            DEBUG("  audit records the fault [V", udec_(rule), "] ", zstr_(fsck.violation_text(rule)), " | block ", uhex_word_(blockAddr), " | ID ", udec_(blockId), " | head ", uhex_word_(groupAddr))
 
 PRI addRun(offset, length, value, bFill)
 ' Record a run of a file's bytes, and show it.
@@ -1047,7 +1592,9 @@ PRI recordExpectation(kind, pName, pOtherName, mode, seed, firstCount, secondCou
         expectNameValid[entryIdx] := bNameOk and bOtherOk
         expectRunFirsts[entryIdx] := runTaken
         expectRunCounts[entryIdx] := AUDIT_NO_COUNT
-        if kind == KIND_BLOCKS_REWRITTEN or defaultLength > AUDIT_NO_COUNT
+        if kind == KIND_DAMAGED
+            bDamageDeclared := TRUE                                             ' for auditEnd(): a held expectDamaged(), as the table records it
+        if kind == KIND_BLOCKS_REWRITTEN or kind == KIND_DAMAGED or defaultLength > AUDIT_NO_COUNT
             if (runTotal <# AUDIT_MAX_RUNS) == runTaken and defaultLength > AUDIT_NO_COUNT
                 addRun(defaultStart, defaultLength, seed, FALSE)
             expectRunCounts[entryIdx] := (runTotal <# AUDIT_MAX_RUNS) - runTaken
@@ -1145,10 +1692,12 @@ PRI checkExpectations() | entryIdx, pName, pOtherName, declaredMoves
                     auditOpenWriter(entryIdx, pName)
                 KIND_REPAIR:
                     auditRepair(expectFirstCounts[entryIdx], expectSecondCounts[entryIdx])
+                KIND_DAMAGED:
+                    auditDamaged(entryIdx)
     contextText := kindText(KIND_MOVED)
     checkMoves(declaredMoves)
     accountCopies()
-    if bFaulted
+    if bFaulted or bDamageDeclared
         checkFaultsDeclared()
 
 PRI auditNewFile(entryIdx, pName) | byteCount, headAddr, blockCnt, byteCnt, snapHead
@@ -1589,7 +2138,142 @@ PRI checkFaultsDeclared() | faultIdx
     faultIdx := -1
     repeat while ++faultIdx < (faultCount <# AUDIT_MAX_FAULTS)
         if faultMarks[faultIdx] == AUDIT_MARK_NONE
-            noteValue(@"a violation at the begin that no expectRepair() declares: its rule", faultAddrs[faultIdx], AUDIT_NO_NAME, faultRules[faultIdx], fsck.NO_RULE)
+            noteValue(@"a violation at the begin that no expectRepair() or expectDamaged() declares: its rule", faultAddrs[faultIdx], AUDIT_NO_NAME, faultRules[faultIdx], fsck.NO_RULE)
+
+PRI isDeclaredDamage(rule, blockAddr) : bDeclared | entryIdx
+' Tell whether a violation the end's check() found is one an expectDamaged() of the audit open declares, at the block it names now.
+
+' @param rule - the violation's rule
+' @param blockAddr - the block it names
+' @returns bDeclared - TRUE when it is
+
+' Local Variables:
+' @local entryIdx - the expectation looked at
+
+    bDeclared := FALSE
+    if bAuditOpen
+        entryIdx := -1
+        repeat while ++entryIdx < (expectCount <# AUDIT_MAX_EXPECTATIONS)
+            if expectKinds[entryIdx] == KIND_DAMAGED and expectFirstCounts[entryIdx] == rule
+                if damagedEndAddr(entryIdx) == blockAddr
+                    bDeclared := TRUE
+
+PRI damagedEndAddr(entryIdx) : endAddr | declAddr
+' Give the block an expectDamaged() names at the end: the block declared when it did not change, otherwise the block its ID's map now holds.
+
+' @param entryIdx - the expectation
+' @returns endAddr - the block, AUDIT_NO_ADDR when no block holds its ID now, or AUDIT_NO_BLOCK for a block outside the file system
+
+' Local Variables:
+' @local declAddr - the block declared
+
+    declAddr := expectSecondCounts[entryIdx]
+    endAddr := AUDIT_NO_BLOCK
+    if declAddr >= 0 and declAddr < flash.BLOCKS
+        endAddr := declAddr
+        if fsck.block_differs(@snapshotImage, declAddr)
+            endAddr := idMapNow[formatId(beforeFirst(declAddr))]
+
+PRI auditDamaged(entryIdx) | rule, declAddr, endAddr, faultIdx, bFound
+' Prove one damage left in place: the begin found the violation at the block declared, the block is unchanged or was rewritten as expectDamaged() states, and the end finds the violation at it.
+
+' @param entryIdx - the expectation
+
+' Local Variables:
+' @local rule - the violation's rule
+' @local declAddr - the block it names at the begin
+' @local endAddr - the block it names at the end
+' @local faultIdx - the begin's violation compared
+' @local bFound - TRUE when a violation of the rule names the block
+
+    rule := expectFirstCounts[entryIdx]
+    declAddr := expectSecondCounts[entryIdx]
+    if declAddr < 0 or declAddr >= flash.BLOCKS
+        noteValue(@"the block declared is outside the file system", AUDIT_NO_BLOCK, AUDIT_NO_NAME, declAddr, AUDIT_NO_COUNT)
+    else
+        bFound := FALSE
+        faultIdx := -1
+        repeat while ++faultIdx < (faultCount <# AUDIT_MAX_FAULTS)
+            if faultRules[faultIdx] == rule and faultAddrs[faultIdx] == declAddr
+                faultMarks[faultIdx] := AUDIT_MARK_ACCOUNTED
+                bFound := TRUE
+        if bFound == FALSE
+            noteValue(@"the begin found no violation of the rule at the block", declAddr, AUDIT_NO_NAME, rule, fsck.NO_RULE)
+        endAddr := damagedEndAddr(entryIdx)
+        if fsck.block_differs(@snapshotImage, declAddr) == FALSE                ' unchanged; a block changed in place, its ID's map still naming it, is not
+            if expectRunCounts[entryIdx] <> AUDIT_NO_COUNT
+                noteValue(@"runs declared for a block that did not change", declAddr, AUDIT_NO_NAME, expectRunCounts[entryIdx], AUDIT_NO_COUNT)
+        elseifnot isCancelledOld(declAddr)
+            noteChange(@"the block changed, and is not cancelled as it was: a call over damaged flash leaves it or rewrites it as a copy", declAddr)
+        elseif endAddr == AUDIT_NO_ADDR
+            noteFinding(@"the block is cancelled, and no block holds its ID now", declAddr, AUDIT_NO_NAME)
+        else
+            auditDamagedCopy(entryIdx, declAddr, endAddr)
+        if endAddr >= 0 and endAddr < flash.BLOCKS
+            if violationAt(rule, endAddr) == FALSE
+                noteValue(@"the end found no violation of the rule at the block: the damage declared did not stay", endAddr, AUDIT_NO_NAME, rule, fsck.NO_RULE)
+
+PRI auditDamagedCopy(entryIdx, oldAddr, newAddr) | firstLong, beforeLong, fieldMask, dataStart, dataEnd, oldEnd, oldBytes, newBytes, wantBytes, runIdx, pRef, byteIdx, wrongCnt, missingCnt
+' Prove a block of a damaged file rewritten by the call: its copy free before with R2, its first long and the bytes before its data the old copy's, its data the old copy's with the runs laid over them, and its CRC.
+
+' @param entryIdx - the expectation
+' @param oldAddr - the old copy, now cancelled as it was
+' @param newAddr - the block that holds its ID now
+
+' Local Variables:
+' @local firstLong - the copy's first long
+' @local beforeLong - the old copy's first long at the begin
+' @local fieldMask - the bits of the first long that must match: all but the lifecycle, and but the EndPtr of a last block
+' @local dataStart - the offset of the copy's first data byte
+' @local dataEnd - the offset after its last data byte
+' @local oldEnd - the offset after the old copy's last data byte
+' @local oldBytes - the old copy's data bytes
+' @local newBytes - the copy's data bytes
+' @local wantBytes - the data bytes the copy must hold: the old copy's or the runs', whichever reach further
+' @local runIdx - the run taken, of the expectation's
+' @local pRef - the driver's raw buffer holding the old copy, or its code
+' @local byteIdx - the byte compared
+' @local wrongCnt - bytes that differ
+' @local missingCnt - data bytes past the old copy's that no run declares
+
+    if loadBlock(newAddr) == FALSE
+        noteFinding(@"raw_read_block() could not read the copy", newAddr, AUDIT_NO_NAME)
+    else
+        firstLong := blockImage[0]
+        beforeLong := beforeFirst(oldAddr)
+        accountWritten(AUDIT_NO_NAME, newAddr, oldAddr, AUDIT_ONE_COPY)       ' free before, its copies by R2 from the old copy's lifecycle
+        fieldMask := !FORMAT_LIFE_BYTE_MASK
+        if (beforeLong & FORMAT_TYPE_MORE) == 0
+            fieldMask &= !(FORMAT_FIELD_MASK << FORMAT_NEXT_SHIFT)              ' a last block's EndPtr moves with the bytes it holds
+        if (firstLong & fieldMask) <> (beforeLong & fieldMask)
+            noteValue(@"the copy's first long, against the old copy's", newAddr, AUDIT_NO_NAME, firstLong, beforeLong)
+        if getcrc(@blockImage, FORMAT_BLOCK_POLY, FORMAT_CRC_OFFSET) <> blockImage[FORMAT_CRC_LONG]
+            noteFinding(@"the copy's stored CRC is not the block CRC computed here", newAddr, AUDIT_NO_NAME)
+        pRef := flash.raw_read_block(oldAddr)
+        if pRef < 0                                                             ' a hub address is never negative: a negative value is the driver's code
+            noteFinding(@"raw_read_block() could not read the old copy", oldAddr, AUDIT_NO_NAME)
+        else
+            bytemove(@compareImage, pRef, FORMAT_BLOCK_BYTES)
+            dataStart, dataEnd := dataSpan(firstLong)
+            _, oldEnd := dataSpan(beforeLong)
+            oldBytes := (oldEnd - dataStart) #> AUDIT_NO_COUNT
+            newBytes := (dataEnd - dataStart) #> AUDIT_NO_COUNT
+            wantBytes := oldBytes #> runsEnd(entryIdx)
+            if newBytes <> wantBytes
+                noteValue(@"the copy's data bytes, against the old copy's or the runs', whichever reach further", newAddr, AUDIT_NO_NAME, newBytes, wantBytes)
+            runIdx := -1
+            repeat while ++runIdx < expectRunCounts[entryIdx]
+                overlayRun(expectRunFirsts[entryIdx] + runIdx, 0, newBytes, dataStart, 0)   ' offsets counted from the first data byte
+            missingCnt := missingBytes(entryIdx, oldBytes, newBytes)
+            if missingCnt > AUDIT_NO_COUNT
+                noteValue(@"data bytes past the old copy's that no run declares", newAddr, AUDIT_NO_NAME, missingCnt, AUDIT_NO_COUNT)
+            wrongCnt := AUDIT_NO_COUNT
+            byteIdx := FORMAT_BODY_DATA - 1                                     ' the first long is compared above
+            repeat while ++byteIdx < dataStart + newBytes
+                if BYTE[@blockImage][byteIdx] <> BYTE[@compareImage][byteIdx]
+                    wrongCnt++
+            if wrongCnt <> AUDIT_NO_COUNT
+                noteValue(@"the copy's bytes that differ from the old copy's with the runs laid over them", newAddr, AUDIT_NO_NAME, wrongCnt, AUDIT_NO_COUNT)
 
 PRI walkFile(entryIdx, kind, pName, headAddr, auxValue, refLimit) : blockCnt, byteCnt, lastAddr, rewrittenCnt | blockAddr, firstLong, story, bCompare, refAddr, dataStart, dataEnd, dataBytes, fileOffset, nextAddr
 ' Walk a file's chain now from its head through the map now, checking each block read raw against the format and against what the expectation's kind says of it, and its bytes against the runs where the kind describes them.
@@ -2364,6 +3048,25 @@ PRI rawHeadHasName(blockAddr, pName) : bHasName | pBlock, charIdx
                 bHasName := FALSE
                 quit
 
+PRI showBeginViolations() | violationCnt, entryIdx, rule, blockAddr, blockId, groupAddr
+' Show each violation the begin's check() found, with its rule, block, ID and the name of the file it belongs to, as what the audit sees at the begin: no finding is counted here, and auditEnd() fails each one no expectDamaged() declares.
+
+' Local Variables:
+' @local violationCnt - the violations the check found, those in its list and any beyond it
+' @local entryIdx - the violation taken
+' @local rule - its rule
+' @local blockAddr - the block it names
+' @local blockId - that block's ThisID
+' @local groupAddr - the head of the file it belongs to, or blockAddr
+
+    violationCnt := fsck.violation_count()
+    entryIdx := -1
+    repeat while ++entryIdx < (violationCnt <# fsck.VIOLATION_ENTRIES <# AUDIT_FINDINGS_SHOWN)
+        rule, blockAddr, blockId, groupAddr := fsck.violation(entryIdx)
+        showViolation(@"audit sees at auditBegin()", rule, blockAddr, blockId, groupAddr)
+    if violationCnt > (fsck.VIOLATION_ENTRIES <# AUDIT_FINDINGS_SHOWN)
+        DEBUG("  audit sees at auditBegin() ", udec_(violationCnt), " violations, the first ", udec_(fsck.VIOLATION_ENTRIES <# AUDIT_FINDINGS_SHOWN), " shown")
+
 PRI reportViolations() | violationCnt, entryIdx, rule, blockAddr, blockId, groupAddr
 ' Count and show each violation the last check found, with its rule, block, ID and the name of the file it belongs to.
 
@@ -2379,11 +3082,23 @@ PRI reportViolations() | violationCnt, entryIdx, rule, blockAddr, blockId, group
     entryIdx := -1
     repeat while ++entryIdx < (violationCnt <# fsck.VIOLATION_ENTRIES)
         rule, blockAddr, blockId, groupAddr := fsck.violation(entryIdx)
-        findingCount++
-        if findingCount <= AUDIT_FINDINGS_SHOWN
-            DEBUG("  audit finding [V", udec_(rule), "] ", zstr_(fsck.violation_text(rule)), " | block ", uhex_word_(blockAddr), " | ID ", udec_(blockId), " | file ", zstr_(shownNameOf(headNameAt(groupAddr))))
+        if isDeclaredDamage(rule, blockAddr) == FALSE                           ' a violation an expectDamaged() declares is proved by it
+            findingCount++
+            if findingCount <= AUDIT_FINDINGS_SHOWN
+                showViolation(@"audit finding", rule, blockAddr, blockId, groupAddr)
     if fsck.violation_count() > fsck.VIOLATION_ENTRIES
         noteValue(@"violations past the checker's list", AUDIT_NO_BLOCK, AUDIT_NO_NAME, fsck.violation_count(), fsck.VIOLATION_ENTRIES)
+
+PRI showViolation(pLabel, rule, blockAddr, blockId, groupAddr)
+' Show one violation of the last check on one line: a label, its rule and text, its block, its ID and the name of the file it belongs to.
+
+' @param pLabel - address of zstring that says what the line is
+' @param rule - the violation's rule
+' @param blockAddr - the block it names
+' @param blockId - that block's ThisID
+' @param groupAddr - the head of the file it belongs to, or blockAddr
+
+    DEBUG("  ", zstr_(pLabel), " [V", udec_(rule), "] ", zstr_(fsck.violation_text(rule)), " | block ", uhex_word_(blockAddr), " | ID ", udec_(blockId), " | file ", zstr_(shownNameOf(headNameAt(groupAddr))))
 
 PRI reportForks() | entryIdx, bWriterDeclared, blockAddr
 ' Fail on each block of an uncommitted fork while no expectOpenWriter() is declared.
@@ -2676,13 +3391,6 @@ PRI pickSteerAddr(fromAddr) : blockAddr | scanAddr
                 blockAddr := scanAddr
                 quit
 
-PRI isOpenHandle(handle) : bOpen
-' Tell whether a value open() returned is one of the handles it hands out.
-
-' @param handle - the value
-' @returns bOpen - TRUE when it is inside the range of handles
-
-    bOpen := handle >= flash.HANDLE_BASE and handle < flash.HANDLE_BASE + flash.MAX_FILES_OPEN
 
 CON ' ---- License ----
 

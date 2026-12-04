@@ -15,7 +15,8 @@
 ''               recorded. The audit harness RT_audit_utilities is checked on the same flashes:
 ''               each expectation passes the operation it describes ("w", "a" and "w+" writers
 ''               open and closed, an "r+" rewrite, an append, a replacement, a rename, a remove,
-''               a block moved by wear leveling, a 1 MB file, a full flash and mount()'s repairs),
+''               a block moved by wear leveling, a 1 MB file, a full flash, mount()'s repairs and
+''               a call over a damaged block),
 ''               and a wrong expectation of each kind fails it. The checker's repair() is run on
 ''               planted V4, V6, V8, V9 and V10 faults and audited across, and on a clean flash
 ''               and a full one, which it must not write. Every expected value is computed
@@ -65,7 +66,13 @@
     expectation accounts for, and after auditForget() the begin scans and the same change passes;
     then auditGroupEnd().  Every allocation inside an audit takes a free block named for it
     with TEST_setTargetBlock(), so no allocation moves a block the test did not name, and each
-    audit is the same on every run;
+    audit is the same on every run.  Then expectDamaged(), each case on a three-block file written
+    for it whose body block has one bit cleared (V2 there, V5 at its head, V7 at its last block),
+    and ending by erasing that file's blocks with the filesystem unmounted: a write beside the
+    damage with each violation declared, which passes, and with the V7 left undeclared, which must
+    fail; an "r+" rewrite of the head, which its close writes as a copy, declared with the run
+    written, which passes, and with the run's bytes declared by another seed, which must fail; and
+    the damaged block changed by raw_clear_bits() inside the audit, which must fail;
   - audited writers: "w", "a" and "w+" each on a new name and over a file, each audited while open
     (expectOpenWriter(), with the moves a "w+" makes as its file grows), then with no expectation
     while the fork is on the flash, which must fail, then at its close (expectNewFile(),
@@ -335,6 +342,16 @@ CON ' ---- The Audit Harness ----
     HARNESS_DIFF_OFFSET  = 1234                                     ' the file offset of the byte declared different
     HARNESS_ONE_MOVE     = 1                                        ' the moves of the move step
     HARNESS_CHAIN_SEED   = $7B                                      ' the files the chain steps write
+    HARNESS_DAMAGED_BYTES = audit.FORMAT_HEAD_BYTES + audit.FORMAT_BODY_BYTES + HARNESS_TAIL_BYTES     ' a three-block file: a full head, a full body block, a last block
+    HARNESS_DAMAGED_SEED = $7C                                      ' the file whose body block is damaged
+    HARNESS_DAMAGE_EDIT_SEED = $7D                                  ' the bytes "r+" writes into its head..
+    HARNESS_DAMAGE_WRONG_SEED = HARNESS_DAMAGE_EDIT_SEED + 1        ' ..and the seed the wrong run declares them with, which gives every byte another value
+    HARNESS_BESIDE_SEED  = $7F                                      ' the file written beside the damage
+    HARNESS_DAMAGED_BLOCKS = 3                                      ' the damaged file's blocks
+    HARNESS_LAST_PLACE   = 2                                        ' file_block() place of its last block
+    HARNESS_DAMAGE_RECORDS = HARNESS_DAMAGED_BLOCKS + 1             ' its blocks and the head copy an "r+" close writes
+    HARNESS_DAMAGE_OFFSET = audit.FORMAT_BODY_DATA + 100            ' the body block's byte at or after which the damage clears a bit..
+    HARNESS_REDAMAGE_OFFSET = audit.FORMAT_BODY_DATA + 200          ' ..and the byte at or after which a bit is cleared inside an audit
 
 CON ' ---- Audited Writers ----
 
@@ -404,6 +421,9 @@ DAT ' ---- Names ----
     harnessChainTwinName BYTE "fh_chain_twin.bin", 0                ' the file declared one byte short after a chained begin
     harnessOutsideName BYTE "fh_outside.bin", 0                     ' the file made outside any audit and not forgotten
     harnessForgottenName BYTE "fh_forgotten.bin", 0                 ' the file made outside any audit and forgotten
+    harnessDamagedName BYTE "fh_damaged.bin", 0                     ' the three-block file whose body block is damaged
+    harnessBesideName BYTE  "fh_beside.bin", 0                      ' the file written beside the damage, every violation declared
+    harnessBesideTwinName BYTE "fh_beside_twin.bin", 0              ' the file written beside it, one violation left undeclared
     repairBgName    BYTE    "fr_background.bin", 0                 ' the file beside the repairs
     repairV3Name    BYTE    "fr_v3_copies.bin", 0                   ' the head planted at two lifecycles
     fullRefusedName BYTE    "ff_refused.bin", 0                     ' the file the full flash refuses
@@ -441,6 +461,8 @@ DAT ' ---- Counts and State ----
     plantedAddrs    LONG    0[PLANT_SLOTS]                          ' their addresses
     freeAddr        LONG    0[PLANT_SLOTS]                          ' the plant slots' addresses
     ringLife        LONG    0[RING_FILES]                           ' each ring file's head lifecycle before its rewrites
+    damagedCnt      LONG    0                                       ' blocks of the damaged file recorded for harnessDamageErase()
+    damagedAddrs    LONG    0[HARNESS_DAMAGE_RECORDS]               ' their addresses: its head, body block and last block, then its head's copy
 
 DAT ' ---- Read-Only Audit State ----
 
@@ -650,7 +672,7 @@ PRI rewriteFirstByte(pName, seed) : bRewritten | targetAddr, nameStatus, handle,
     flash.TEST_setTargetBlock(flash.NOT_ENABLED)
 
 PRI testAuditHarness()
-' The audit harness on a fresh flash: each expectation passes the operation it describes and a wrong expectation of each kind fails, and the group's flash ends whole and mount-stable.
+' The audit harness on a fresh flash: each expectation passes the operation it describes and a wrong expectation of each kind fails, and the group's flash ends whole and mount-stable; then expectDamaged() over a damaged block, each case erasing the file it damaged.
 
     utils.startTestGroup(@"the audit harness: each expectation passes its operation, and a wrong expectation fails")
     if freshFlash()
@@ -676,6 +698,11 @@ PRI testAuditHarness()
         harnessChainOutsideStep()
         harnessChainForgetStep()
         harnessGroupEndStep()
+        harnessDamageBesideStep(@harnessBesideName, TRUE)
+        harnessDamageBesideStep(@harnessBesideTwinName, FALSE)
+        harnessDamageCopyStep(TRUE)
+        harnessDamageCopyStep(FALSE)
+        harnessDamageChangedStep()
 
 PRI harnessNewFileStep() | status, bWritten
 ' Write a two-block file with "w" on a fresh flash inside an audit that expects it: auditEnd() passes, as one test.
@@ -1012,6 +1039,187 @@ PRI harnessGroupEndStep()
 
     utils.startTest(@"auditGroupEnd(): check_full(), can_mount(), an unmount and a mount that change no byte, and the driver's tables agree")
     utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI harnessDamageBesideStep(pName, bExact) | status, bWritten
+' Write a one-block file beside a file whose body block is damaged: with expectDamaged() for each violation the damage leaves auditEnd() passes; with the V7 at the damaged file's last block left undeclared auditEnd() fails, naming it; then the damaged file is erased, as one test.
+
+' @param pName - address of zstring with the name of the file written
+' @param bExact - TRUE to declare every violation, FALSE to leave the V7 undeclared
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local bWritten - TRUE when the file was written and closed
+
+    utils.startTest(bExact ? @"auditEnd() passes a write beside a damaged block, each violation the damage leaves declared with expectDamaged()" : @"auditEnd() fails a violation of the damage that no expectDamaged() declares")
+    if harnessDamagePlant()
+        harnessDamageBody()
+        status := audit.auditBegin()                                            ' scans: it sees the damage
+        utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+        bWritten := audit.writeFile(pName, HARNESS_EXTRA_BYTES, HARNESS_BESIDE_SEED, TRUE)
+        utils.evaluateSubValue(bWritten, @"the one-block file is written", TRUE)
+        audit.expectNewFile(pName, HARNESS_BESIDE_SEED, HARNESS_EXTRA_BYTES)
+        harnessDeclareDamage(bExact)
+        harnessVerdict(bExact, @"auditEnd(): the new file, and the damage left in place", @"auditEnd() fails the V7 at the last block that no expectDamaged() declares")
+    harnessDamageErase()
+
+PRI harnessDamageCopyStep(bExact) | status, handle, bWritten, copyAddr, nameStatus, closeStatus
+' Rewrite the first bytes of the head of a file whose body block is damaged with "r+", its close writing the head's copy into a free block named for it: declared with the run written and expectDamaged() for each violation auditEnd() passes; with the run's bytes declared by another seed auditEnd() fails; then the damaged file is erased, as one test.
+
+' @param bExact - TRUE to declare the run as written, FALSE to declare it with another seed
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local handle - handle of the file
+' @local bWritten - TRUE when the seek reached the offset and every byte was written
+' @local copyAddr - the free block named for the head's copy
+' @local nameStatus - what naming the block returned
+' @local closeStatus - what close() returned
+
+    utils.startTest(bExact ? @"auditEnd() passes an 'r+' rewrite of a damaged file's head as a copy, declared with expectRun() and expectDamaged()" : @"auditEnd() fails the head's copy declared with the run's bytes wrong")
+    if harnessDamagePlant()
+        handle := flash.open(@harnessDamagedName, flash.FILEMODE_READ_EXTENDED)
+        utils.evaluateSubValue(isUsableHandle(handle), @"open() 'r+' returns a handle", TRUE)
+        if isUsableHandle(handle)
+            bWritten := audit.rewriteAt(handle, FILE_START, HARNESS_EDIT_BYTES, HARNESS_DAMAGE_EDIT_SEED)     ' into the head's buffer: the flash changes at close()
+            utils.evaluateSubValue(bWritten, @"the head's first bytes are rewritten", TRUE)
+            harnessDamageBody()
+            status := audit.auditBegin()                                        ' scans: it sees the damage
+            utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+            copyAddr := pickFreeAddr(TOP_ADDR)
+            nameStatus := audit.steerTo(copyAddr)
+            closeStatus := flash.close(handle)
+            audit.unsteer()
+            recordDamaged(copyAddr)
+            utils.evaluateSubStatus(nameStatus, @"name a free block for the head's copy", flash.SUCCESS)
+            utils.evaluateSubStatus(closeStatus, @"close()", flash.SUCCESS)
+            audit.expectRun(FILE_START, HARNESS_EDIT_BYTES, bExact ? HARNESS_DAMAGE_EDIT_SEED : HARNESS_DAMAGE_WRONG_SEED)  ' the head's data offset is 0: a file offset is an offset in its data
+            harnessDeclareDamage(TRUE)                                          ' the head first: its copy takes the run
+            harnessVerdict(bExact, @"auditEnd(): the head a copy holding the run, and the damage left in place", @"auditEnd() fails the copy's bytes that differ from the run declared")
+    harnessDamageErase()
+
+PRI harnessDamageChangedStep() | status, clearStatus
+' Clear a bit of another data byte of a file's damaged body block with raw_clear_bits() inside an audit that declares each violation the damage leaves: the block is neither unchanged nor a cancelled old copy, so auditEnd() fails; then the damaged file is erased, as one test.
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local clearStatus - what the clear inside the audit returned
+
+    utils.startTest(@"auditEnd() fails a damaged block changed inside the audit: neither left as it was nor rewritten as a copy")
+    if harnessDamagePlant()
+        harnessDamageBody()
+        status := audit.auditBegin()                                            ' scans: it sees the damage
+        utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+        clearStatus := clearDataBit(damagedAddrs[FIRST_BODY_PLACE], HARNESS_REDAMAGE_OFFSET)
+        utils.evaluateSubStatus(clearStatus, @"raw_clear_bits() of another data byte of the damaged block, inside the audit", flash.SUCCESS)
+        harnessDeclareDamage(TRUE)
+        ' the audit must fail: the findings it shows above this verdict, the damaged block changed, are expected
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the damaged block changed inside the audit", FALSE)
+    harnessDamageErase()
+
+PRI harnessDamagePlant() : bPlanted | status, bWritten, fileIdx, placeIdx, blockAddr
+' Write the three-block file to damage inside an audit that expects it, and record its blocks from the end's check(), as a sub-check.
+
+' @returns bPlanted - TRUE when the file passed its audit and its three blocks were found
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local bWritten - TRUE when the file was written and closed
+' @local fileIdx - its entry in the end's file table
+' @local placeIdx - the place of the block recorded
+' @local blockAddr - the block at that place
+
+    damagedCnt := 0
+    status := audit.auditBegin()
+    bWritten := audit.writeFile(@harnessDamagedName, HARNESS_DAMAGED_BYTES, HARNESS_DAMAGED_SEED, TRUE)
+    audit.expectNewFile(@harnessDamagedName, HARNESS_DAMAGED_SEED, HARNESS_DAMAGED_BYTES)
+    bPlanted := audit.auditEnd() and bWritten and status == flash.SUCCESS
+    if bPlanted
+        fileIdx := fsck.find_file(@harnessDamagedName)                         ' the end's check() found it
+        if fileIdx < 0
+            bPlanted := FALSE
+        else
+            placeIdx := -1
+            repeat while ++placeIdx < HARNESS_DAMAGED_BLOCKS
+                blockAddr := fsck.file_block(fileIdx, placeIdx)
+                if blockAddr < 0
+                    bPlanted := FALSE
+                else
+                    recordDamaged(blockAddr)
+    utils.evaluateSubValue(bPlanted, @"the three-block file is written as declared, and its three blocks found", TRUE)
+
+PRI harnessDamageBody() | status
+' Damage the damaged file's body block: clear one set bit of a data byte, so its stored CRC no longer matches, which leaves V2 at it, V5 at the head and V7 at the last block, as a sub-check.
+
+' Local Variables:
+' @local status - what the clear returned
+
+    status := clearDataBit(damagedAddrs[FIRST_BODY_PLACE], HARNESS_DAMAGE_OFFSET)
+    utils.evaluateSubStatus(status, @"raw_clear_bits() of a data byte of the body block", flash.SUCCESS)
+    audit.auditForget()                                                         ' the damage changed the flash outside any audit
+
+PRI harnessDeclareDamage(bAll)
+' Declare, inside the audit open, the violations the damaged body block leaves: V5 at the head first, which takes the runs declared before it, then V2 at the body block, and V7 at the last block unless it is left undeclared.
+
+' @param bAll - TRUE to declare all three, FALSE to leave the V7 undeclared
+
+    audit.expectDamaged(fsck.V5_BROKEN_CHAIN, damagedAddrs[HEAD_PLACE])
+    audit.expectDamaged(fsck.V2_BLOCK_CRC, damagedAddrs[FIRST_BODY_PLACE])
+    if bAll
+        audit.expectDamaged(fsck.V7_UNREACHED_BLOCK, damagedAddrs[HARNESS_LAST_PLACE])
+
+PRI harnessDamageErase() | status, recordIdx, eraseErrors
+' Erase every block the damaged file held, its head's copy among them, with the filesystem unmounted; then mount it and check it, which must find no violation, as sub-checks, so the next case starts clean.
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local recordIdx - the block erased
+' @local eraseErrors - blocks that could not be erased
+
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    eraseErrors := NO_ERRORS
+    recordIdx := -1
+    repeat while ++recordIdx < damagedCnt
+        if eraseBlock(damagedAddrs[recordIdx]) <> flash.SUCCESS
+            eraseErrors++
+    damagedCnt := 0
+    utils.evaluateSubValue(eraseErrors, @"every block the damaged file held erased", NO_ERRORS)
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount() after the erase", flash.SUCCESS)
+    audit.auditForget()                                                         ' the erase changed the flash outside any audit
+    if runCheck(FALSE)
+        expectNoViolation()
+
+PRI recordDamaged(blockAddr)
+' Record a block of the damaged file for harnessDamageErase().
+
+' @param blockAddr - the block; a negative value records nothing
+
+    if blockAddr >= 0 and damagedCnt < HARNESS_DAMAGE_RECORDS
+        damagedAddrs[damagedCnt] := blockAddr
+        damagedCnt++
+
+PRI clearDataBit(blockAddr, fromOffset) : status | pBlock, byteOffset, dataByte
+' Clear the lowest set bit of the first byte of a block at or after an offset, before its CRC, that has one.
+
+' @param blockAddr - the block
+' @param fromOffset - the offset the search starts at
+' @returns status - what raw_clear_bits() returned, or the code of the read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+' @local byteOffset - the byte looked at
+' @local dataByte - its value
+
+    status := pBlock := flash.raw_read_block(blockAddr)
+    if pBlock >= 0                                                              ' a hub address is never negative: a negative value is the driver's code
+        byteOffset := fromOffset - 1
+        repeat while ++byteOffset < audit.FORMAT_CRC_OFFSET
+            dataByte := BYTE[pBlock][byteOffset]
+            if dataByte <> 0
+                quit
+        ' a flash program clears bits only: the lowest set bit of the byte, so the block's stored CRC no longer matches
+        status := flash.raw_clear_bits(blockAddr, byteOffset, dataByte & -dataByte)
 
 PRI testAuditWriters() | caseIdx
 ' Each writer audited while open, then with no expectation while its fork is on the flash, then at its close.
