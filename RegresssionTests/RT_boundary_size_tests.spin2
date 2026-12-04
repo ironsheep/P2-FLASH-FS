@@ -8,29 +8,37 @@
 ''               compared by CRC, then reads across the boundary between two body blocks from every
 ''               offset in a body block, through a read handle and through a read/write handle, then
 ''               writes across block boundaries from sampled offsets, through a write handle and through
-''               a read/write handle, the last of them growing the file into a new last block
+''               a read/write handle, the last of them growing the file into a new last block; every
+''               write is audited on the flash before the file is read back through the API
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 24 NOV 2026
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
 
-{ Every expectation is computed by the program from BYTES_IN_HEAD_BLOCK and BYTES_IN_BODY_BLOCK, never
-  taken from the driver.  The layout of a size is found by filling blocks one after another until their
-  capacity covers the size, which gives the blocks the file occupies and the bytes the last block leaves
-  unused.  The number of blocks is also read from stats() before and after each file is made, so
-  file_size_unused() is never the only witness of a layout.
+{ Every expectation is computed by the program from the block geometry of THEOPSv2.md, never taken from
+  the driver.  The layout of a size is found by filling blocks one after another until their capacity
+  covers the size, which gives the blocks the file occupies and the bytes the last block leaves
+  unused.  The blocks of each file are also read from the checker's tables, which the audit of the
+  write has just filled from the flash, so file_size_unused() is never the only witness of a layout.
+
+  Each file is the bytes of a seeded pattern.  Every operation that changes the flash is audited with
+  RT_audit_utilities, which proves from the flash, read raw, that it changed exactly the blocks the
+  expectation names and that every byte of every file is the pattern's; the reads then compare what
+  the API returns with the same bytes regenerated from the seed.  Each edge file is made on a freshly
+  formatted flash, so that the blocks a call picks for itself can only be the blocks it has just
+  written.  Each group ends with auditGroupEnd().
 
   The sizes at the edges are written in one call, read back in one call and compared byte by byte.  A
   file that exactly fills a block must leave no unused byte, and a file one byte longer must start a
   new block that holds that one byte.
 
-  The 64 KB and 1 MB files are streamed through one buffer in chunks.  The pattern of a chunk is
-  computed from its offset in the file, so nothing but a CRC of each chunk is kept.  The CRCs of the
-  chunks written and the CRCs of the chunks read back are each reduced to one CRC, and the two must
-  be equal.
+  The 64 KB and 1 MB files are streamed through one buffer in chunks and each audited whole.  The
+  pattern of a chunk is computed from its offset in the file, so nothing but a CRC of each chunk is
+  kept.  The CRCs of the chunks expected and the CRCs of the chunks read back are each reduced to one
+  CRC, and the two must be equal.
 
   The boundary sweep writes one file of a head block and two full body blocks, keeping every byte of
   it in a model buffer.  For each offset in a body block, from the first to the last, the handle is
@@ -42,10 +50,11 @@
   A write crosses each block boundary of a file once, so a write sweep costs a block per offset and
   is sampled.  The write stream is one new file written in calls that each start at the next sampled
   offset of a body block and end at the sample after it, one block on, so every call but the first
-  crosses one boundary; the stream is then read back whole against its pattern.  The read/write pass
-  rewrites a body block and one byte more of the boundary sweep file from each of its sampled offsets,
-  reads the bytes back through the same handle, then writes from just before the end of the full last
-  block past it, which grows the file into a new last block.  The file is read back whole at the end.
+  crosses one boundary; the stream is audited whole and then read back against its pattern.  The
+  read/write pass rewrites a body block and one byte more of the boundary sweep file from each of its
+  sampled offsets, each rewrite audited with every rewrite before it declared, and reads the bytes
+  back through the same handle, then writes from just before the end of the full last block past it,
+  which grows the file into a new last block.  The file is read back whole at the end.
 }
 
 CON
@@ -63,6 +72,8 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON ' ---- Block Edge Sizes ----
@@ -70,11 +81,13 @@ CON ' ---- Block Edge Sizes ----
     ' the sizes at the edges of the block layout, in bytes:
     '  HEAD_FULL_BYTES  - what a head block holds
     '  TWO_FULL_BYTES   - what a head block and one body block hold
-    HEAD_FULL_BYTES     = flash.BYTES_IN_HEAD_BLOCK
-    TWO_FULL_BYTES      = flash.BYTES_IN_HEAD_BLOCK + flash.BYTES_IN_BODY_BLOCK
+    HEAD_FULL_BYTES     = audit.FORMAT_HEAD_BYTES
+    TWO_FULL_BYTES      = audit.FORMAT_HEAD_BYTES + audit.FORMAT_BODY_BYTES
     ONE_BYTE            = 1                                         ' bytes a size differs from a full block by, and bytes read past the end
     NO_BYTES            = 0                                         ' bytes a read at the end of a file returns, and bytes a full block leaves unused
+    FILE_START          = 0                                         ' the file offset of a file's first byte
     LARGEST_EDGE_BYTES  = TWO_FULL_BYTES + ONE_BYTE                 ' the largest size of the edge cases
+    MAX_CHAIN_BLOCKS    = 4                                         ' blocks of a file recorded from the checker's tables: the edge files hold at most three
 
     ' the cases, one for each size:
     '  CASE_HEAD_BELOW - one byte short of a full head block
@@ -91,18 +104,17 @@ CON ' ---- Large Files ----
     KILOBYTE        = 1024                                          ' bytes in a KB
     MEDIUM_BYTES    = 64 * KILOBYTE                                 ' size of the first round trip
     LARGE_BYTES     = 1024 * KILOBYTE                               ' size of the second round trip, 1 MB
-    CHUNK_BYTES     = 4096                                          ' bytes moved by one write or read of a round trip
+    CHUNK_BYTES     = 4096                                          ' bytes moved by one read of a round trip, and by one chunk of the audit's write
     MAX_DIGESTS     = (LARGE_BYTES / CHUNK_BYTES) + 1               ' chunks of the largest round trip
     BYTES_PER_LONG  = 4                                             ' bytes of one chunk CRC
-    SPARE_BLOCKS    = 8                                             ' free blocks a file needs beyond the blocks it occupies
     CRC_POLYNOMIAL  = $EDB8_8320                                    ' polynomial of every CRC the program computes
 
 CON ' ---- Boundary Sweep ----
 
-    SWEEP_BYTES       = TWO_FULL_BYTES + flash.BYTES_IN_BODY_BLOCK  ' bytes of the sweep file: a full head block and two full body blocks
+    SWEEP_BYTES       = TWO_FULL_BYTES + audit.FORMAT_BODY_BYTES    ' bytes of the sweep file: a full head block and two full body blocks
     SWEEP_START       = HEAD_FULL_BYTES                             ' file offset of the first byte of the first body block
-    SWEEP_OFFSETS     = flash.BYTES_IN_BODY_BLOCK                   ' offsets in a body block a read starts at: every one of them
-    SWEEP_READ_BYTES  = flash.BYTES_IN_BODY_BLOCK + ONE_BYTE        ' bytes of each read, which crosses into the second body block from any offset
+    SWEEP_OFFSETS     = audit.FORMAT_BODY_BYTES                     ' offsets in a body block a read starts at: every one of them
+    SWEEP_READ_BYTES  = audit.FORMAT_BODY_BYTES + ONE_BYTE          ' bytes of each read, which crosses into the second body block from any offset
     NO_FAILURES       = 0                                           ' offsets or calls of a sweep that went wrong, when every one was right
     NO_FIRST_FAIL     = -1                                          ' the first offset or call that went wrong, when none did
 
@@ -112,11 +124,11 @@ CON ' ---- Write Sweeps ----
     ' offsets from 32 at a stride of 23, which shares no factor with 4088: 32 + 175 + 32 = 239 offsets.
     W_EDGE_OFFSETS     = 32                                                                                                  ' offsets at each edge of a body block, every one
     W_MID_STRIDE       = 23                                                                                                  ' step between two middle offsets
-    W_MID_SAMPLES      = (flash.BYTES_IN_BODY_BLOCK - W_EDGE_OFFSETS - W_EDGE_OFFSETS - ONE_BYTE) / W_MID_STRIDE + ONE_BYTE  ' middle offsets that fit before the last edge
+    W_MID_SAMPLES      = (audit.FORMAT_BODY_BYTES - W_EDGE_OFFSETS - W_EDGE_OFFSETS - ONE_BYTE) / W_MID_STRIDE + ONE_BYTE    ' middle offsets that fit before the last edge
     W_SAMPLES          = W_EDGE_OFFSETS + W_MID_SAMPLES + W_EDGE_OFFSETS                                                     ' offsets of the write stream
     W_TAIL_BYTES       = ONE_BYTE                                                                                            ' bytes the last call writes past the last boundary, so that it crosses it
-    W_STREAM_BYTES     = HEAD_FULL_BYTES + (W_SAMPLES * flash.BYTES_IN_BODY_BLOCK) + W_TAIL_BYTES                            ' bytes of the write stream file
-    SPAN_MAX_BYTES     = flash.BYTES_IN_BODY_BLOCK + flash.BYTES_IN_BODY_BLOCK                                               ' bytes of the longest call: it never reaches past the block after the one it starts in
+    W_STREAM_BYTES     = HEAD_FULL_BYTES + (W_SAMPLES * audit.FORMAT_BODY_BYTES) + W_TAIL_BYTES                              ' bytes of the write stream file
+    SPAN_MAX_BYTES     = audit.FORMAT_BODY_BYTES + audit.FORMAT_BODY_BYTES                                                   ' bytes of the longest call: it never reaches past the block after the one it starts in
 
     ' The read/write sample set: the offsets 0-15 and 4072-4087 of a body block, every one, and 32 middle
     ' offsets from 16 at a stride of 125, which shares no factor with 4088: 16 + 32 + 16 = 64 offsets.
@@ -127,23 +139,22 @@ CON ' ---- Write Sweeps ----
     GROW_LEAD_BYTES    = 16                                                                                                  ' bytes the growing write rewrites before the end of the full last block
     GROW_TAIL_BYTES    = 32                                                                                                  ' bytes the growing write adds in the new last block
     GROWN_SWEEP_BYTES  = SWEEP_BYTES + GROW_TAIL_BYTES                                                                       ' bytes of the boundary sweep file once it has grown
+    SAMPLE_BLOCKS      = 2                                                                                                   ' blocks a sampled write rewrites: the first body block and the second
+    GROW_BLOCKS        = 1                                                                                                   ' blocks the growing write rewrites: the last block, which then links to the new one
+    GROW_MOVES         = 1                                                                                                   ' blocks the growing write moves: the new last block, which the rewrite of the block before it moves
 
 CON ' ---- Test Data ----
 
-    ' the byte of a pattern is its offset, its 256-byte page number and the seed, so a block
-    ' that lands in the wrong place or a stale page shows as a differing byte
-    PATTERN_PAGE_SHIFT  = 8                                         ' 256-byte pages
-    BYTE_MASK           = $FF                                       ' keeps a pattern value to one byte
+    ' each pattern is the bytes of a seed at their file offsets, so a block that lands in the wrong place or a
+    ' stale page shows as a differing byte
     SEED_EDGE           = 3                                         ' pattern of the files written at the edges
     SEED_MEDIUM         = 5                                         ' pattern of the 64 KB file
     SEED_LARGE          = 7                                         ' pattern of the 1 MB file
     SEED_SWEEP          = 9                                         ' pattern of the boundary sweep file
     SEED_W_SWEEP        = 11                                        ' pattern of the write stream file
-    SEED_RMW_SWEEP      = 13                                        ' pattern of the first read/write sample; each sample after it adds one
-    SEED_GROW           = SEED_RMW_SWEEP + RMW_SAMPLES              ' pattern of the write that grows the boundary sweep file
+    SEED_RMW_SWEEP      = 13                                        ' pattern of the first read/write sample; each sample after it adds one, the growing write last
     CREATE_FILL         = $5A                                       ' fill value of the files made with create_file()
     POISON_BYTE         = $A5                                       ' value read buffers are filled with before a read
-    NO_MISMATCH         = -1                                        ' firstMismatch() result when the buffers agree
     NAME_DIGIT_OFFSET   = 5                                         ' offset of the case digit in the name of an edge file
     TITLE_BYTES         = 96                                        ' bytes the test title buffer holds
 
@@ -166,9 +177,12 @@ DAT  ' ---- Files and Buffers ----
     spanBuf         BYTE    0[SPAN_MAX_BYTES]                       ' what one call of the write stream writes
 
                 ALIGNL
-    writeBlocks     LONG    0[CASE_COUNT]                           ' blocks stats() showed each edge file written with write() to occupy
-    createBlocks    LONG    0[CASE_COUNT]                           ' blocks stats() showed each edge file made with create_file() to occupy
-    writeDigests    LONG    0[MAX_DIGESTS]                          ' CRC of each chunk written
+    writeBlocks     LONG    0[CASE_COUNT]                           ' blocks the checker found in each edge file written with write()
+    createBlocks    LONG    0[CASE_COUNT]                           ' blocks the checker found in each edge file made with create_file()
+    writeUnused     LONG    0[CASE_COUNT]                           ' file_size_unused() of each edge file written with write()
+    createUnused    LONG    0[CASE_COUNT]                           ' file_size_unused() of each edge file made with create_file()
+    chainAddrs      LONG    0[MAX_CHAIN_BLOCKS]                     ' the blocks of the file recordChain() was asked about
+    writeDigests    LONG    0[MAX_DIGESTS]                          ' CRC of each chunk expected
     readDigests     LONG    0[MAX_DIGESTS]                          ' CRC of each chunk read back
 
 PUB go() | status, pFailedCall
@@ -186,6 +200,8 @@ PUB go() | status, pFailedCall
         status := flash.mount()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
         utils.showChipAndDriverVersion()
@@ -203,6 +219,12 @@ PUB go() | status, pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_boundary_size_tests")
 
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
+
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
 PRI testEdgeSizes() | caseIdx
 ' Write, create and measure a file of each edge size.
 
@@ -214,17 +236,17 @@ PRI testEdgeSizes() | caseIdx
         writeReadCase(caseIdx)
         createFileCase(caseIdx)
         unusedCase(caseIdx)
+    groupEnd()
 
-PRI writeReadCase(caseIdx) | byteCount, blocksBefore, handle, status, writeCount
-' Write a file of one edge size with write() in one call and read it back, as one test.
+PRI writeReadCase(caseIdx) | byteCount, handle, status, writeCount
+' On a freshly formatted flash, write a file of one edge size with write() in one call inside an audit that expects the file new, and read it back, as one test.
 
 ' @param caseIdx - the size case, one of the CASE_ values
 
 ' Local Variables:
 ' @local byteCount - bytes of the case
-' @local blocksBefore - blocks in use before the file was written
 ' @local handle - handle of the file
-' @local status - status of the open
+' @local status - status of the open and the close
 ' @local writeCount - what write() returned
 
     byteCount := caseBytes(caseIdx)
@@ -232,28 +254,33 @@ PRI writeReadCase(caseIdx) | byteCount, blocksBefore, handle, status, writeCount
     utils.startTest(caseTitle(@"write() and read() of a file ", caseIdx))
     DEBUG("  bytes: ", udec_(byteCount))
 
-    fillPattern(@modelBuf, 0, byteCount, SEED_EDGE)
-    blocksBefore := usedBlocks()
+    audit.patternFill(@modelBuf, FILE_START, byteCount, SEED_EDGE)
+    utils.evaluateSubValue(audit.freshFlash(), @"format() leaves an empty filesystem", TRUE)
+    audit.auditBegin()
     handle, status := utils.openWaitOnHandle(@edgeWriteFile, flash.FILEMODE_WRITE)
     utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
     if status == flash.SUCCESS
+        audit.steer()                                   ' the first block the write allocates is named; the close names the last
         writeCount := flash.write(handle, @modelBuf, byteCount)
         utils.evaluateSubValue(writeCount, @"write()", byteCount)
-        status := utils.closeHandle(handle)
+        status := audit.closeFile(handle, TRUE)
         utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+    audit.unsteer()
+    audit.expectNewFile(@edgeWriteFile, SEED_EDGE, byteCount)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the new file", TRUE)
 
-    LONG[@writeBlocks][caseIdx] := usedBlocks() - blocksBefore
+    LONG[@writeBlocks][caseIdx] := audit.recordChain(@edgeWriteFile, @chainAddrs, MAX_CHAIN_BLOCKS)
+    LONG[@writeUnused][caseIdx] := flash.file_size_unused(@edgeWriteFile)
     checkLayout(@edgeWriteFile, byteCount, LONG[@writeBlocks][caseIdx])
     checkReadBack(@edgeWriteFile, byteCount)
 
-PRI createFileCase(caseIdx) | byteCount, blocksBefore, status
-' Make a file of one edge size with create_file(), then read it back, as one test.
+PRI createFileCase(caseIdx) | byteCount, status
+' On a freshly formatted flash, make a file of one edge size with create_file() inside an audit that expects the file new, then read it back, as one test.
 
 ' @param caseIdx - the size case, one of the CASE_ values
 
 ' Local Variables:
 ' @local byteCount - bytes of the case
-' @local blocksBefore - blocks in use before the file was made
 ' @local status - what create_file() returned
 
     byteCount := caseBytes(caseIdx)
@@ -262,16 +289,23 @@ PRI createFileCase(caseIdx) | byteCount, blocksBefore, status
     DEBUG("  bytes: ", udec_(byteCount))
 
     bytefill(@modelBuf, CREATE_FILL, byteCount)
-    blocksBefore := usedBlocks()
+    utils.evaluateSubValue(audit.freshFlash(), @"format() leaves an empty filesystem", TRUE)
+    audit.auditBegin()
+    audit.steer()                                       ' the file's head takes the named block; its other blocks take any other free block
     status := flash.create_file(@edgeCreateFile, CREATE_FILL, byteCount)
+    audit.unsteer()
     utils.evaluateSubStatus(status, @"create_file()", flash.SUCCESS)
+    audit.expectRunFill(FILE_START, byteCount, CREATE_FILL)
+    audit.expectNewFile(@edgeCreateFile, CREATE_FILL, byteCount)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): create_file() changed exactly and only the new file", TRUE)
 
-    LONG[@createBlocks][caseIdx] := usedBlocks() - blocksBefore
+    LONG[@createBlocks][caseIdx] := audit.recordChain(@edgeCreateFile, @chainAddrs, MAX_CHAIN_BLOCKS)
+    LONG[@createUnused][caseIdx] := flash.file_size_unused(@edgeCreateFile)
     checkLayout(@edgeCreateFile, byteCount, LONG[@createBlocks][caseIdx])
     checkReadBack(@edgeCreateFile, byteCount)
 
 PRI unusedCase(caseIdx) | byteCount, expectedUnused, bFillsBlock
-' Check file_size_unused() of the two files of one edge size against the unused bytes the layout leaves, as one test.
+' Check file_size_unused() of the two files of one edge size, taken when each was made, against the unused bytes the layout leaves, as one test.
 
 ' @param caseIdx - the size case, one of the CASE_ values
 
@@ -281,16 +315,14 @@ PRI unusedCase(caseIdx) | byteCount, expectedUnused, bFillsBlock
 ' @local bFillsBlock - TRUE when the size is exactly the capacity of a head block or of a head block and a body block
 
     byteCount := caseBytes(caseIdx)
-    setCaseName(@edgeWriteFile, caseIdx)
-    setCaseName(@edgeCreateFile, caseIdx)
     utils.startTest(caseTitle(@"file_size_unused() of a file ", caseIdx))
     DEBUG("  bytes: ", udec_(byteCount))
 
     _, expectedUnused := layoutOf(byteCount)
     bFillsBlock := byteCount == HEAD_FULL_BYTES OR byteCount == TWO_FULL_BYTES
-    utils.evaluateSubValue(flash.FILE_SIZE_UNUSED(@edgeWriteFile), @"file_size_unused() of the written file", expectedUnused)
-    utils.evaluateSubValue(flash.FILE_SIZE_UNUSED(@edgeCreateFile), @"file_size_unused() of the created file", expectedUnused)
-    utils.evaluateSubValue(flash.FILE_SIZE_UNUSED(@edgeWriteFile) == NO_BYTES, @"no unused byte exactly when the size fills a block", bFillsBlock)
+    utils.evaluateSubValue(LONG[@writeUnused][caseIdx], @"file_size_unused() of the written file", expectedUnused)
+    utils.evaluateSubValue(LONG[@createUnused][caseIdx], @"file_size_unused() of the created file", expectedUnused)
+    utils.evaluateSubValue(LONG[@writeUnused][caseIdx] == NO_BYTES, @"no unused byte exactly when the size fills a block", bFillsBlock)
 
 PRI testNewBlockStarts()
 ' The byte after a full block goes into a new block, for the head block and for the head block with one body block.
@@ -298,6 +330,7 @@ PRI testNewBlockStarts()
     utils.startTestGroup(@"the byte after a full block")
     newBlockCase(@"one byte over a full head block starts a body block", CASE_HEAD_FULL, CASE_HEAD_ABOVE)
     newBlockCase(@"one byte over a full head block and body block starts a second body block", CASE_TWO_FULL, CASE_TWO_ABOVE)
+    groupEnd()
 
 PRI newBlockCase(pTitle, fullCase, aboveCase)
 ' Check a file one byte over a full block occupies one more block than the full file, and that its last block holds that one byte, as one test.
@@ -309,10 +342,8 @@ PRI newBlockCase(pTitle, fullCase, aboveCase)
     utils.startTest(pTitle)
     utils.evaluateSubValue(LONG[@writeBlocks][aboveCase], @"blocks of the written file one byte over", LONG[@writeBlocks][fullCase] + 1)
     utils.evaluateSubValue(LONG[@createBlocks][aboveCase], @"blocks of the created file one byte over", LONG[@createBlocks][fullCase] + 1)
-    setCaseName(@edgeWriteFile, aboveCase)
-    setCaseName(@edgeCreateFile, aboveCase)
-    utils.evaluateSubValue(flash.FILE_SIZE_UNUSED(@edgeWriteFile), @"unused bytes of the written file one byte over", flash.BYTES_IN_BODY_BLOCK - ONE_BYTE)
-    utils.evaluateSubValue(flash.FILE_SIZE_UNUSED(@edgeCreateFile), @"unused bytes of the created file one byte over", flash.BYTES_IN_BODY_BLOCK - ONE_BYTE)
+    utils.evaluateSubValue(LONG[@writeUnused][aboveCase], @"unused bytes of the written file one byte over", audit.FORMAT_BODY_BYTES - ONE_BYTE)
+    utils.evaluateSubValue(LONG[@createUnused][aboveCase], @"unused bytes of the created file one byte over", audit.FORMAT_BODY_BYTES - ONE_BYTE)
 
 PRI testRoundTrips()
 ' A 64 KB file and a 1 MB file, each written and read back through one chunk buffer and compared by CRC.
@@ -320,9 +351,10 @@ PRI testRoundTrips()
     utils.startTestGroup(@"round trips compared by CRC")
     roundTripCase(@"64 KB written and read back, CRC of the data read equals CRC of the data written", @mediumFile, MEDIUM_BYTES, SEED_MEDIUM)
     roundTripCase(@"1 MB written and read back, CRC of the data read equals CRC of the data written", @largeFile, LARGE_BYTES, SEED_LARGE)
+    groupEnd()
 
-PRI roundTripCase(pTitle, pFilename, byteCount, seed) | neededBlocks, freeBlocks, handle, status, writtenCount, writeCrc, readCount, readCrc
-' Check the flash has room for a file, write it in chunks, read it back in chunks and compare the two CRCs, as one test.
+PRI roundTripCase(pTitle, pFilename, byteCount, seed) | handle, status, bWritten, writeCrc, readCount, readCrc
+' Write a file in chunks inside an audit that expects it new, read it back in chunks and compare the CRC of the chunks read with the CRC of the chunks the pattern gives, as one test.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pFilename - address of zstring with the file name
@@ -330,39 +362,29 @@ PRI roundTripCase(pTitle, pFilename, byteCount, seed) | neededBlocks, freeBlocks
 ' @param seed - number that makes the pattern differ from patterns of other seeds
 
 ' Local Variables:
-' @local neededBlocks - blocks the file occupies
-' @local freeBlocks - free blocks the filesystem has
 ' @local handle - handle of the file
 ' @local status - status of the open, close and file size
-' @local writtenCount - bytes the driver took
-' @local writeCrc - CRC of the data written
+' @local bWritten - TRUE when the file was written and its audit passed
+' @local writeCrc - CRC of the CRCs of the chunks the pattern gives
 ' @local readCount - bytes the driver returned
-' @local readCrc - CRC of the data read back
+' @local readCrc - CRC of the CRCs of the chunks read back
 
     utils.startTest(pTitle)
     DEBUG("  bytes: ", udec_(byteCount))
 
-    neededBlocks, _ := layoutOf(byteCount)
-    freeBlocks := freeBlockCount()
-    utils.evaluateSubValue(freeBlocks >= neededBlocks + SPARE_BLOCKS, @"free blocks hold the file and the spare blocks", TRUE)
+    bWritten := audit.auditedWrite(pFilename, byteCount, seed)
+    utils.evaluateSubValue(bWritten, @"the file is written in chunks, and the audit of the whole file passes", TRUE)
+    utils.evaluateSubValue(flash.file_size(pFilename), @"file_size()", byteCount)
 
-    handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE)
-    utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
+    writeCrc := expectedStreamCrc(byteCount, seed)
+    handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ)
+    utils.evaluateSubStatus(status, @"open(,r)", flash.SUCCESS)
     if status == flash.SUCCESS
-        writtenCount, writeCrc := writeStream(handle, byteCount, seed)
-        utils.evaluateSubValue(writtenCount, @"bytes written", byteCount)
+        readCount, readCrc := readStream(handle, byteCount)
+        utils.evaluateSubValue(readCount, @"bytes read", byteCount)
+        utils.evaluateSubValue(readCrc, @"CRC of the data read back", writeCrc)
         status := utils.closeHandle(handle)
-        utils.evaluateSubStatus(status, @"close() of the written file", flash.SUCCESS)
-        utils.evaluateSubValue(flash.file_size(pFilename), @"file_size()", byteCount)
-
-        handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ)
-        utils.evaluateSubStatus(status, @"open(,r)", flash.SUCCESS)
-        if status == flash.SUCCESS
-            readCount, readCrc := readStream(handle, byteCount)
-            utils.evaluateSubValue(readCount, @"bytes read", byteCount)
-            utils.evaluateSubValue(readCrc, @"CRC of the data read back", writeCrc)
-            status := utils.closeHandle(handle)
-            utils.evaluateSubStatus(status, @"close() of the read file", flash.SUCCESS)
+        utils.evaluateSubStatus(status, @"close() of the read file", flash.SUCCESS)
 
 PRI testBoundarySweep()
 ' Write the sweep file, then read across the boundary between its two body blocks from every offset in a body block, through each kind of read handle.
@@ -373,6 +395,7 @@ PRI testBoundarySweep()
     sweepCase(@"read() through an r+ handle from every offset of a body block across the boundary returns the bytes written", flash.FILEMODE_READ_EXTENDED)
     writeStreamCase()
     rmwSweepCase()
+    groupEnd()
 
 PRI sampleOffset(sampleIdx, edgeOffsets, midSamples, midStride) : blockOffset
 ' Give the offset in a body block of one sample of a sampled sweep: the first edgeOffsets offsets of the block, then midSamples offsets from there at a stride of midStride, then the last edgeOffsets offsets.
@@ -388,7 +411,7 @@ PRI sampleOffset(sampleIdx, edgeOffsets, midSamples, midStride) : blockOffset
     elseif sampleIdx < edgeOffsets + midSamples
         blockOffset := edgeOffsets + ((sampleIdx - edgeOffsets) * midStride)
     else
-        blockOffset := flash.BYTES_IN_BODY_BLOCK - edgeOffsets + (sampleIdx - edgeOffsets - midSamples)
+        blockOffset := audit.FORMAT_BODY_BYTES - edgeOffsets + (sampleIdx - edgeOffsets - midSamples)
 
 PRI streamCallEnd(callIdx) : fileOffset
 ' Give the file offset at which one call of the write stream ends: where the next sample starts, one block on, or the end of the stream after the last sample.
@@ -397,15 +420,14 @@ PRI streamCallEnd(callIdx) : fileOffset
 ' @returns fileOffset - file offset of the byte after the last byte the call writes
 
     if callIdx < W_SAMPLES
-        fileOffset := HEAD_FULL_BYTES + (callIdx * flash.BYTES_IN_BODY_BLOCK) + sampleOffset(callIdx, W_EDGE_OFFSETS, W_MID_SAMPLES, W_MID_STRIDE)
+        fileOffset := HEAD_FULL_BYTES + (callIdx * audit.FORMAT_BODY_BYTES) + sampleOffset(callIdx, W_EDGE_OFFSETS, W_MID_SAMPLES, W_MID_STRIDE)
     else
         fileOffset := W_STREAM_BYTES
 
-PRI writeStreamCase() | neededBlocks, handle, status, callIdx, startOffset, endOffset, spanLen, writeCount, writeError, failCount, firstFailIdx
-' Write a new file in calls that each start at the next sampled offset of a body block and cross into the block after it, then read it back whole, as one test.
+PRI writeStreamCase() | handle, status, callIdx, startOffset, endOffset, spanLen, writeCount, writeError, failCount, firstFailIdx
+' Write a new file in calls that each start at the next sampled offset of a body block and cross into the block after it, inside one audit that expects the whole file new, then read it back whole, as one test.
 
 ' Local Variables:
-' @local neededBlocks - blocks the stream occupies
 ' @local handle - handle of the stream file
 ' @local status - status of the open and the close
 ' @local callIdx - number of the write call being made
@@ -419,10 +441,9 @@ PRI writeStreamCase() | neededBlocks, handle, status, callIdx, startOffset, endO
 
     utils.startTest(@"write() through a w handle from sampled offsets of a body block across each boundary, then read back whole")
     DEBUG("  offsets: ", udec_(W_SAMPLES), ", calls: ", udec_(W_SAMPLES + 1), ", bytes: ", udec_(W_STREAM_BYTES))
-    neededBlocks, _ := layoutOf(W_STREAM_BYTES)
-    utils.evaluateSubValue(freeBlockCount() >= neededBlocks + SPARE_BLOCKS, @"free blocks hold the stream and the spare blocks", TRUE)
     failCount := NO_FAILURES
     firstFailIdx := NO_FIRST_FAIL
+    audit.auditBegin()
     handle, status := utils.openWaitOnHandle(@streamFile, flash.FILEMODE_WRITE)
     utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
     if status == flash.SUCCESS
@@ -430,7 +451,8 @@ PRI writeStreamCase() | neededBlocks, handle, status, callIdx, startOffset, endO
         repeat W_SAMPLES + 1 with callIdx
             endOffset := streamCallEnd(callIdx)
             spanLen := endOffset - startOffset
-            fillPattern(@spanBuf, startOffset, spanLen, SEED_W_SWEEP)
+            audit.patternFill(@spanBuf, startOffset, spanLen, SEED_W_SWEEP)
+            audit.steer()                               ' each call crosses one block boundary: the one block it allocates is named
             writeCount := flash.write(handle, @spanBuf, spanLen)
             writeError := flash.error()
             if writeCount <> spanLen OR writeError <> flash.SUCCESS
@@ -439,8 +461,11 @@ PRI writeStreamCase() | neededBlocks, handle, status, callIdx, startOffset, endO
                     firstFailIdx := callIdx
                     DEBUG("  first failing call ", udec_(callIdx), ": wrote ", sdec_(writeCount), " of ", udec_(spanLen), ", error ", sdec_(writeError))
             startOffset := endOffset
-        status := utils.closeHandle(handle)
+        status := audit.closeFile(handle, TRUE)
         utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+    audit.unsteer()
+    audit.expectNewFile(@streamFile, SEED_W_SWEEP, W_STREAM_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the whole stream file, exactly and only", TRUE)
     utils.evaluateSubValue(failCount, @"calls that did not write every byte", NO_FAILURES)
     utils.evaluateSubValue(firstFailIdx, @"first call that went wrong", NO_FIRST_FAIL)
     utils.evaluateSubValue(flash.file_size(@streamFile), @"file_size()", W_STREAM_BYTES)
@@ -466,26 +491,44 @@ PRI streamFailures() : failCount | handle, status, fileOffset, chunkLen, readCou
         fileOffset := 0
         repeat while fileOffset < W_STREAM_BYTES
             chunkLen := (W_STREAM_BYTES - fileOffset) <# CHUNK_BYTES
-            fillPattern(@chunkBuf, fileOffset, chunkLen, SEED_W_SWEEP)
+            audit.patternFill(@chunkBuf, fileOffset, chunkLen, SEED_W_SWEEP)
             bytefill(@readBuf, POISON_BYTE, chunkLen)
-            readCount := flash.READ(handle, @readBuf, chunkLen)
+            readCount := flash.read(handle, @readBuf, chunkLen)
             if readCount <> chunkLen
                 failCount++
                 quit
-            if firstMismatch(@chunkBuf, @readBuf, chunkLen) <> NO_MISMATCH
+            if audit.firstMismatch(@chunkBuf, @readBuf, chunkLen) <> audit.AUDIT_NO_MISMATCH
                 failCount++
             fileOffset += chunkLen
         utils.closeHandle(handle)
 
-PRI rmwSweepCase() | handle, status, sampleIdx, fileOffset, failCount, firstFailIdx
-' Through an r+ handle, rewrite a body block and one byte more of the boundary sweep file from each sampled offset and read it back, then grow the file, as one test.
+PRI rmwOffset(sampleIdx) : fileOffset
+' Give the file offset a read/write sample starts at: a sampled offset of the first body block, or, for the sample after them all, just before the end of the full last block.
+
+' @param sampleIdx - number of the sample, RMW_SAMPLES for the growing write
+' @returns fileOffset - the file offset of its first byte
+
+    if sampleIdx < RMW_SAMPLES
+        fileOffset := SWEEP_START + sampleOffset(sampleIdx, RMW_EDGE_OFFSETS, RMW_MID_SAMPLES, RMW_MID_STRIDE)
+    else
+        fileOffset := SWEEP_BYTES - GROW_LEAD_BYTES
+
+PRI rmwLength(sampleIdx) : byteCount
+' Give the bytes a read/write sample writes: a body block and one byte more, or, for the growing write, the lead and the tail.
+
+' @param sampleIdx - number of the sample, RMW_SAMPLES for the growing write
+' @returns byteCount - the bytes it writes
+
+    byteCount := sampleIdx < RMW_SAMPLES ? SWEEP_READ_BYTES : GROW_LEAD_BYTES + GROW_TAIL_BYTES
+
+PRI rmwSweepCase() | handle, status, sampleIdx, failCount, firstFailIdx
+' Through an r+ handle, rewrite a body block and one byte more of the boundary sweep file from each sampled offset, each rewrite inside its own audit, and read it back, then grow the file, as one test.
 
 ' Local Variables:
 ' @local handle - handle of the boundary sweep file
 ' @local status - status of the open and the close
 ' @local sampleIdx - number of the sample being written
-' @local fileOffset - file offset the write starts at
-' @local failCount - writes whose bytes did not read back as written
+' @local failCount - writes whose audit or read back went wrong
 ' @local firstFailIdx - the first sample that went wrong, or NO_FIRST_FAIL when none did
 
     utils.startTest(@"write() through an r+ handle from sampled offsets of a body block across the boundary, then a write that grows the file")
@@ -496,55 +539,72 @@ PRI rmwSweepCase() | handle, status, sampleIdx, fileOffset, failCount, firstFail
     utils.evaluateSubStatus(status, @"open(,r+)", flash.SUCCESS)
     if status == flash.SUCCESS
         repeat RMW_SAMPLES + 1 with sampleIdx
-            if sampleIdx < RMW_SAMPLES                  ' a write from a sampled offset of the first body block into the second
-                fileOffset := SWEEP_START + sampleOffset(sampleIdx, RMW_EDGE_OFFSETS, RMW_MID_SAMPLES, RMW_MID_STRIDE)
-                fillPattern(@sweepModel + fileOffset, fileOffset, SWEEP_READ_BYTES, SEED_RMW_SWEEP + sampleIdx)
-                status := rmwSpan(handle, fileOffset, SWEEP_READ_BYTES)
-            else                                        ' a write from just before the end of the full last block past it, which grows the file
-                fileOffset := SWEEP_BYTES - GROW_LEAD_BYTES
-                fillPattern(@sweepModel + fileOffset, fileOffset, GROW_LEAD_BYTES + GROW_TAIL_BYTES, SEED_GROW)
-                status := rmwSpan(handle, fileOffset, GROW_LEAD_BYTES + GROW_TAIL_BYTES)
-            if status <> flash.SUCCESS
+            if rmwSample(handle, sampleIdx) == FALSE
                 failCount++
                 if firstFailIdx == NO_FIRST_FAIL
                     firstFailIdx := sampleIdx
-                    DEBUG("  first failing sample ", udec_(sampleIdx), " at file offset ", udec_(fileOffset), ": ", sdec_(status))
+                    DEBUG("  first failing sample ", udec_(sampleIdx), " at file offset ", udec_(rmwOffset(sampleIdx)))
         status := utils.closeHandle(handle)
         utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
-    utils.evaluateSubValue(failCount, @"writes that did not read back as written", NO_FAILURES)
+    utils.evaluateSubValue(failCount, @"writes whose audit or read back went wrong", NO_FAILURES)
     utils.evaluateSubValue(firstFailIdx, @"first sample that went wrong", NO_FIRST_FAIL)
     utils.evaluateSubValue(flash.file_size(@sweepFile), @"file_size() once grown", GROWN_SWEEP_BYTES)
     utils.evaluateSubValue(sweepFileFailures(GROWN_SWEEP_BYTES), @"pieces of the file that did not read back as the model", NO_FAILURES)
 
-PRI rmwSpan(handle, fileOffset, byteCount) : status | writeCount, readCount
-' Write bytes of the sweep model at a file offset through an r+ handle, then seek back and read them through the same handle.
+PRI rmwSample(handle, sampleIdx) : bSampleGood | fileOffset, byteCount, bWritten, flushStatus, priorIdx, bEnd
+' Rewrite one sample of the sweep file through the r+ handle inside an audit, flush it, declare the file as every sample so far leaves it, and read the bytes back through the same handle.
 
 ' @param handle - handle of the boundary sweep file, open r+
-' @param fileOffset - file offset of the first byte to write
-' @param byteCount - bytes to write, no more than SWEEP_READ_BYTES
-' @returns status - SUCCESS when every byte was written and read back as written, the first code a call left in error(), or E_SHORT_TRANSER for a short count or a byte that differs
+' @param sampleIdx - number of the sample, RMW_SAMPLES for the growing write
+' @returns bSampleGood - TRUE when the audit passed and the bytes read back as written
 
 ' Local Variables:
-' @local writeCount - what write() returned
+' @local fileOffset - the file offset the write starts at
+' @local byteCount - bytes the write writes
+' @local bWritten - TRUE when the seek reached the offset and every byte was written
+' @local flushStatus - what flush() returned
+' @local priorIdx - number of the sample whose bytes are declared
+' @local bEnd - what auditEnd() returned
+
+    fileOffset := rmwOffset(sampleIdx)
+    byteCount := rmwLength(sampleIdx)
+    audit.patternFill(@sweepModel + fileOffset, fileOffset, byteCount, SEED_RMW_SWEEP + sampleIdx)
+    audit.auditBegin()
+    bWritten := audit.rewriteAt(handle, fileOffset, byteCount, SEED_RMW_SWEEP + sampleIdx)
+    audit.steer()                                       ' the flush rewrites the block the write left modified
+    flushStatus := flash.flush(handle)
+    audit.unsteer()
+    audit.expectRun(FILE_START, SWEEP_BYTES, SEED_SWEEP)
+    repeat priorIdx from 0 to sampleIdx                 ' every sample so far, in order: where two overlap, the later one's bytes are the file's
+        audit.expectRun(rmwOffset(priorIdx), rmwLength(priorIdx), SEED_RMW_SWEEP + priorIdx)
+    if sampleIdx < RMW_SAMPLES
+        audit.expectBlocksRewritten(@sweepFile, SAMPLE_BLOCKS)
+    else
+        audit.expectBlocksRewritten(@sweepFile, GROW_BLOCKS)
+        audit.expectMoved(GROW_MOVES)
+    bEnd := audit.auditEnd()
+    bSampleGood := bEnd AND bWritten AND flushStatus == flash.SUCCESS AND readBackSpan(handle, fileOffset, byteCount) == flash.SUCCESS
+
+PRI readBackSpan(handle, fileOffset, byteCount) : status | readCount
+' Seek to a file offset through an r+ handle and read the bytes of the sweep model there.
+
+' @param handle - handle of the boundary sweep file, open r+
+' @param fileOffset - file offset of the first byte to read
+' @param byteCount - bytes to read, no more than SWEEP_READ_BYTES
+' @returns status - SUCCESS when every byte was read as the model has it, the first code a call left in error(), or E_SHORT_TRANSER for a short count or a byte that differs
+
+' Local Variables:
 ' @local readCount - what read() returned
 
     flash.seek(handle, fileOffset, flash.SK_FILE_START)
     status := flash.error()
     if status == flash.SUCCESS
-        writeCount := flash.write(handle, @sweepModel + fileOffset, byteCount)
-        status := flash.error()
-        if status == flash.SUCCESS AND writeCount <> byteCount
-            status := flash.E_SHORT_TRANSER
-    if status == flash.SUCCESS
-        flash.seek(handle, fileOffset, flash.SK_FILE_START)
-        status := flash.error()
-    if status == flash.SUCCESS
         bytefill(@sweepRead, POISON_BYTE, byteCount)
-        readCount := flash.READ(handle, @sweepRead, byteCount)
+        readCount := flash.read(handle, @sweepRead, byteCount)
         status := flash.error()
         if status == flash.SUCCESS AND readCount <> byteCount
             status := flash.E_SHORT_TRANSER
-        elseif status == flash.SUCCESS AND firstMismatch(@sweepModel + fileOffset, @sweepRead, byteCount) <> NO_MISMATCH
+        elseif status == flash.SUCCESS AND audit.firstMismatch(@sweepModel + fileOffset, @sweepRead, byteCount) <> audit.AUDIT_NO_MISMATCH
             status := flash.E_SHORT_TRANSER
 
 PRI sweepFileFailures(byteCount) : failCount | handle, status, fileOffset, pieceLen, readCount
@@ -569,33 +629,27 @@ PRI sweepFileFailures(byteCount) : failCount | handle, status, fileOffset, piece
         repeat while fileOffset < byteCount
             pieceLen := (byteCount - fileOffset) <# SWEEP_READ_BYTES
             bytefill(@sweepRead, POISON_BYTE, pieceLen)
-            readCount := flash.READ(handle, @sweepRead, pieceLen)
+            readCount := flash.read(handle, @sweepRead, pieceLen)
             if readCount <> pieceLen
                 failCount++
                 quit
-            if firstMismatch(@sweepModel + fileOffset, @sweepRead, pieceLen) <> NO_MISMATCH
+            if audit.firstMismatch(@sweepModel + fileOffset, @sweepRead, pieceLen) <> audit.AUDIT_NO_MISMATCH
                 failCount++
             fileOffset += pieceLen
         utils.closeHandle(handle)
 
-PRI writeSweepFile() | handle, status, writeCount
-' Write the sweep file in one call from its model buffer, as one test.
+PRI writeSweepFile() | bWritten
+' On a freshly formatted flash, write the sweep file in chunks inside an audit that expects it new, as one test.
 
 ' Local Variables:
-' @local handle - handle of the file
-' @local status - status of the open and the close
-' @local writeCount - what write() returned
+' @local bWritten - TRUE when the file was written and its audit passed
 
     utils.startTest(@"write() of the sweep file, a full head block and two full body blocks")
     DEBUG("  bytes: ", udec_(SWEEP_BYTES))
-    fillPattern(@sweepModel, 0, SWEEP_BYTES, SEED_SWEEP)
-    handle, status := utils.openWaitOnHandle(@sweepFile, flash.FILEMODE_WRITE)
-    utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
-    if status == flash.SUCCESS
-        writeCount := flash.write(handle, @sweepModel, SWEEP_BYTES)
-        utils.evaluateSubValue(writeCount, @"write()", SWEEP_BYTES)
-        status := utils.closeHandle(handle)
-        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+    audit.patternFill(@sweepModel, FILE_START, SWEEP_BYTES, SEED_SWEEP)
+    utils.evaluateSubValue(audit.freshFlash(), @"format() leaves an empty filesystem", TRUE)
+    bWritten := audit.auditedWrite(@sweepFile, SWEEP_BYTES, SEED_SWEEP)
+    utils.evaluateSubValue(bWritten, @"the sweep file is written, and the audit passes", TRUE)
     utils.evaluateSubValue(flash.file_size(@sweepFile), @"file_size()", SWEEP_BYTES)
 
 PRI sweepCase(pTitle, mode) | handle, status, offsetIdx, seekError, readCount, readError, failCount, firstFailIdx
@@ -625,11 +679,11 @@ PRI sweepCase(pTitle, mode) | handle, status, offsetIdx, seekError, readCount, r
             flash.seek(handle, SWEEP_START + offsetIdx, flash.SK_FILE_START)
             seekError := flash.error()
             bytefill(@sweepRead, POISON_BYTE, SWEEP_READ_BYTES)
-            readCount := flash.READ(handle, @sweepRead, SWEEP_READ_BYTES)
+            readCount := flash.read(handle, @sweepRead, SWEEP_READ_BYTES)
             readError := flash.error()
             if seekError <> flash.SUCCESS OR readError <> flash.SUCCESS OR readCount <> SWEEP_READ_BYTES
                 failCount++
-            elseif firstMismatch(@sweepModel + SWEEP_START + offsetIdx, @sweepRead, SWEEP_READ_BYTES) <> NO_MISMATCH
+            elseif audit.firstMismatch(@sweepModel + SWEEP_START + offsetIdx, @sweepRead, SWEEP_READ_BYTES) <> audit.AUDIT_NO_MISMATCH
                 failCount++
             if failCount <> NO_FAILURES AND firstFailIdx == NO_FIRST_FAIL
                 firstFailIdx := offsetIdx
@@ -639,32 +693,26 @@ PRI sweepCase(pTitle, mode) | handle, status, offsetIdx, seekError, readCount, r
     utils.evaluateSubValue(failCount, @"offsets whose read did not return the bytes written", NO_FAILURES)
     utils.evaluateSubValue(firstFailIdx, @"first offset that went wrong", NO_FIRST_FAIL)
 
-PRI writeStream(handle, byteCount, seed) : writtenCount, streamCrc | chunkLen, chunkCount, writeCount
-' Write the pattern bytes of offsets 0 up to byteCount through a handle, one chunk at a time, and reduce the CRC of each chunk to one CRC.
+PRI expectedStreamCrc(byteCount, seed) : streamCrc | doneCount, chunkLen, chunkCount
+' Regenerate the pattern of a file one chunk at a time and reduce the CRC of each chunk to one CRC.
 
-' @param handle - handle of the file open for writing
-' @param byteCount - number of bytes to write
+' @param byteCount - number of bytes of the file
 ' @param seed - number that makes the pattern differ from patterns of other seeds
-' @returns writtenCount - bytes the driver accepted, less than byteCount when a write fell short
-' @returns streamCrc - CRC of the CRCs of the chunks written
+' @returns streamCrc - CRC of the CRCs of the chunks of the pattern
 
 ' Local Variables:
-' @local chunkLen - bytes in the chunk being written
-' @local chunkCount - chunks written
-' @local writeCount - bytes the driver took from the chunk
+' @local doneCount - bytes of the pattern taken
+' @local chunkLen - bytes in the chunk being taken
+' @local chunkCount - chunks taken
 
-    writtenCount := 0
+    doneCount := 0
     chunkCount := 0
-    repeat while writtenCount < byteCount
-        chunkLen := (byteCount - writtenCount) <# CHUNK_BYTES
-        fillPattern(@chunkBuf, writtenCount, chunkLen, seed)
+    repeat while doneCount < byteCount
+        chunkLen := (byteCount - doneCount) <# CHUNK_BYTES
+        audit.patternFill(@chunkBuf, doneCount, chunkLen, seed)
         LONG[@writeDigests][chunkCount] := getcrc(@chunkBuf, CRC_POLYNOMIAL, chunkLen)
-        writeCount := flash.write(handle, @chunkBuf, chunkLen)
         chunkCount++
-        if writeCount > 0
-            writtenCount += writeCount
-        if writeCount <> chunkLen
-            quit
+        doneCount += chunkLen
     streamCrc := getcrc(@writeDigests, CRC_POLYNOMIAL, chunkCount * BYTES_PER_LONG)
 
 PRI readStream(handle, byteCount) : readTotal, streamCrc | chunkLen, chunkCount, readCount
@@ -685,7 +733,7 @@ PRI readStream(handle, byteCount) : readTotal, streamCrc | chunkLen, chunkCount,
     repeat while readTotal < byteCount
         chunkLen := (byteCount - readTotal) <# CHUNK_BYTES
         bytefill(@chunkBuf, POISON_BYTE, chunkLen)
-        readCount := flash.READ(handle, @chunkBuf, chunkLen)
+        readCount := flash.read(handle, @chunkBuf, chunkLen)
         LONG[@readDigests][chunkCount] := getcrc(@chunkBuf, CRC_POLYNOMIAL, readCount)
         chunkCount++
         readTotal += readCount
@@ -698,7 +746,7 @@ PRI checkLayout(pFilename, byteCount, usedByFile)
 
 ' @param pFilename - address of zstring with the file name
 ' @param byteCount - bytes the file holds
-' @param usedByFile - blocks stats() showed the file to occupy
+' @param usedByFile - blocks the checker found in the file
 
     utils.evaluateSubValue(flash.file_size(pFilename), @"file_size()", byteCount)
     utils.evaluateSubValue(usedByFile, @"blocks the file occupies", layoutBlocks(byteCount))
@@ -719,10 +767,10 @@ PRI checkReadBack(pFilename, byteCount) | handle, status, readCount, pastCount
     handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ)
     utils.evaluateSubStatus(status, @"open(,r)", flash.SUCCESS)
     if status == flash.SUCCESS
-        readCount := flash.READ(handle, @readBuf, byteCount)
+        readCount := flash.read(handle, @readBuf, byteCount)
         utils.evaluateSubValue(readCount, @"read()", byteCount)
-        utils.evaluateSubValue(firstMismatch(@modelBuf, @readBuf, byteCount), @"first byte that differs", NO_MISMATCH)
-        pastCount := flash.READ(handle, @oneByte, ONE_BYTE)
+        utils.evaluateSubValue(audit.firstMismatch(@modelBuf, @readBuf, byteCount), @"first byte that differs", audit.AUDIT_NO_MISMATCH)
+        pastCount := flash.read(handle, @oneByte, ONE_BYTE)
         utils.evaluateSubValue(pastCount, @"read() past the last byte", NO_BYTES)
         utils.evaluateSubStatus(flash.error(), @"error() after the read past the last byte", flash.E_END_OF_FILE)
         status := utils.closeHandle(handle)
@@ -790,10 +838,10 @@ PRI layoutOf(byteCount) : blockCount, unusedBytes | capacityBytes
 ' @local capacityBytes - bytes the blocks counted so far hold
 
     blockCount := 1
-    capacityBytes := flash.BYTES_IN_HEAD_BLOCK
+    capacityBytes := audit.FORMAT_HEAD_BYTES
     repeat while capacityBytes < byteCount
         blockCount++
-        capacityBytes += flash.BYTES_IN_BODY_BLOCK
+        capacityBytes += audit.FORMAT_BODY_BYTES
     unusedBytes := capacityBytes - byteCount
 
 PRI layoutBlocks(byteCount) : blockCount
@@ -803,62 +851,6 @@ PRI layoutBlocks(byteCount) : blockCount
 ' @returns blockCount - blocks the file occupies
 
     blockCount, _ := layoutOf(byteCount)
-
-PRI usedBlocks() : blockCount
-' Count the blocks in use in the filesystem.
-
-' @returns blockCount - blocks in use
-
-    blockCount, _, _ := flash.stats()
-
-PRI freeBlockCount() : blockCount
-' Count the free blocks of the filesystem.
-
-' @returns blockCount - free blocks
-
-    _, blockCount, _ := flash.stats()
-
-PRI patternByte(fileOffset, seed) : patternValue
-' Compute the byte a pattern holds at a file offset.
-
-' @param fileOffset - offset of the byte from the start of the pattern
-' @param seed - number that makes this pattern differ from patterns of other seeds
-' @returns patternValue - the byte at the offset
-
-    patternValue := (fileOffset + (fileOffset >> PATTERN_PAGE_SHIFT) + seed) & BYTE_MASK
-
-PRI fillPattern(pBuffer, startOffset, byteCount, seed) | byteIdx
-' Fill a buffer with a repeatable pattern that differs by seed and by 256-byte page, starting at a pattern offset.
-
-' @param pBuffer - address of the buffer to fill
-' @param startOffset - pattern offset of the first byte of the buffer
-' @param byteCount - number of bytes to fill
-' @param seed - number that makes this pattern differ from patterns of other seeds
-
-' Local Variables:
-' @local byteIdx - number of the byte being filled
-
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        BYTE[pBuffer][byteIdx] := patternByte(startOffset + byteIdx, seed)
-
-PRI firstMismatch(pFirst, pSecond, byteCount) : mismatchIdx | byteIdx
-' Find the first byte at which two buffers differ.
-
-' @param pFirst - address of the first buffer
-' @param pSecond - address of the second buffer
-' @param byteCount - number of bytes to compare
-' @returns mismatchIdx - offset of the first differing byte, or NO_MISMATCH when the buffers agree
-
-' Local Variables:
-' @local byteIdx - number of the byte being compared
-
-    mismatchIdx := NO_MISMATCH
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        if BYTE[pFirst][byteIdx] <> BYTE[pSecond][byteIdx]
-            mismatchIdx := byteIdx
-            quit
 
 CON { license }
 

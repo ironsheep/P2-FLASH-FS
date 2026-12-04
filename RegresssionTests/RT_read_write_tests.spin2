@@ -1,14 +1,28 @@
 '' =================================================================================================
 ''
 ''   File....... RT_read_write_tests.spin2
-''   Purpose.... This object exercises the read/write and mount/unmount functions of the flash filesystem
+''   Purpose.... This object exercises the read/write and mount/unmount functions of the flash filesystem:
+''               typed values and strings written across the head and body blocks, each write audited
+''               on the flash and then read back through the API, odd size reads, files that survive an
+''               unmount and a mount, and files made with create_file()
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 20 DEC 2023
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
+
+{ Every operation that changes the flash is audited with RT_audit_utilities: the flash is checked before
+  it, the operation is made, and the audit proves from the flash, read raw, that it changed exactly the
+  blocks the expectation names and held exactly the bytes the seeded pattern generates.  Only then is
+  the file read back through the API against the same bytes regenerated from the seed.
+
+  The BYTE, WORD and LONG values a file holds are assembled, least significant byte first, from the
+  bytes patternByte() gives at their file offsets, so the audit can compare each file byte by byte.
+  The strings of the string file are the runs of that pattern that end at its zero bytes.  Each group
+  ends with auditGroupEnd().
+}
 
 CON
 
@@ -25,9 +39,44 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
-DAT
+CON ' ---- Test Geometry ----
+
+    FILE_START          = 0                                             ' the file offset of a file's first byte
+    NO_SERIAL          = 0                                             ' each long serial_number() returns while the filesystem is not mounted
+    HEAD_LONGS          = audit.FORMAT_HEAD_BYTES / utils.VALUE_LONG    ' LONGs a head block holds
+    BODY_LONGS          = audit.FORMAT_BODY_BYTES / utils.VALUE_LONG    ' LONGs a body block holds
+
+    FIRST_BYTES         = 5                                             ' BYTEs of the first file
+    SECOND_BYTES        = 10                                            ' BYTEs of the file that replaces it
+    WORD_COUNT          = 9                                             ' WORDs of the word file
+    LONG_COUNT          = 12                                            ' LONGs of the long file
+    STRING_COUNT        = 10                                            ' strings of the string file
+    HEAD_PLUS_LONGS     = HEAD_LONGS + 2                                ' a full head block and two LONGs in a body block
+    THREE_LONGS         = HEAD_LONGS + BODY_LONGS + 2                   ' a full head block, a full body block and two LONGs
+    FILL_ZERO_BYTES     = 4096                                          ' bytes of the file CF1 makes
+    FILL_ZERO_VALUE     = $00                                           ' the byte CF1 fills it with
+    FILL_A5_BYTES       = 2048                                          ' bytes of the file CF2 makes
+    FILL_A5_VALUE       = $A5                                           ' the byte CF2 fills it with
+    MAX_FILL_FAILS      = 10                                            ' wrong bytes after which the fill check stops
+
+    MAX_READ_BYTES      = 32                                            ' the longest odd size read
+    ODD_READS           = 20                                            ' odd size reads made
+    STRING_AREA_BYTES   = 512                                           ' bytes that hold one string and its terminator: the pattern's zero bytes are at most 460 apart
+
+    SEED_BYTES_FIRST    = $21                                           ' seeds of the files: one pattern each
+    SEED_BYTES_SECOND   = $22
+    SEED_WORDS          = $23
+    SEED_LONGS          = $24
+    SEED_STRINGS        = 3
+    SEED_HEAD_FULL      = $26
+    SEED_HEAD_PLUS      = $27
+    SEED_THREE          = $28
+
+DAT ' ---- Files and Buffers ----
 
     testfile1       BYTE    "rw10bytes.bin", 0
     testfile2       BYTE    "rw9words.bin", 0
@@ -39,43 +88,38 @@ DAT
     testfile8       BYTE    "cf1-create4Kbfill00.bin", 0
     testfile9       BYTE    "cf2-create2KbfillA5.bin", 0
 
-    handle          LONG    0
-    testValue       LONG    0
-    status          LONG    0
-
 ' structure for directory checking
-    dirEntr01       LONG    @testfile1                              ' pointer to filename
-    fileBytes01     LONG    10                                      ' length in bytes
-    fileBlocks01    LONG    1                                       ' number of blocks allocated
-    dirEntr02       LONG    @testfile2                              ' pointer to filename
-    fileBytes02     LONG    18                                      ' length in bytes
-    fileBlocks02    LONG    1                                       ' number of blocks allocated
-    dirEnd0         LONG    0                                       ' ptr = NULL, no more entries
+    dirEntr01       LONG    @testfile1                                  ' pointer to filename
+    fileBytes01     LONG    SECOND_BYTES                                ' length in bytes
+    fileBlocks01    LONG    1                                           ' number of blocks allocated
+    dirEntr02       LONG    @testfile2                                  ' pointer to filename
+    fileBytes02     LONG    WORD_COUNT * utils.VALUE_WORD               ' length in bytes
+    fileBlocks02    LONG    1                                           ' number of blocks allocated
+    dirEnd0         LONG    0                                           ' ptr = NULL, no more entries
 
-    dirEntr11       LONG    @testfile1                              ' pointer to filename
-    fileBytes11     LONG    10                                      ' length in bytes
-    fileBlocks11    LONG    1                                       ' number of blocks allocated
-    dirEntr12       LONG    @testfile2                              ' pointer to filename
-    fileBytes12     LONG    18                                      ' length in bytes
-    fileBlocks12    LONG    1                                       ' number of blocks allocated
-    dirEntr13       LONG    @testfile3                              ' pointer to filename
-    fileBytes13     LONG    48                                      ' length in bytes
-    fileBlocks13    LONG    1                                       ' number of blocks allocated
-    dirEnd1         LONG    0                                       ' ptr = NULL, no more entries
+    dirEntr11       LONG    @testfile1                                  ' pointer to filename
+    fileBytes11     LONG    SECOND_BYTES                                ' length in bytes
+    fileBlocks11    LONG    1                                           ' number of blocks allocated
+    dirEntr12       LONG    @testfile2                                  ' pointer to filename
+    fileBytes12     LONG    WORD_COUNT * utils.VALUE_WORD               ' length in bytes
+    fileBlocks12    LONG    1                                           ' number of blocks allocated
+    dirEntr13       LONG    @testfile3                                  ' pointer to filename
+    fileBytes13     LONG    LONG_COUNT * utils.VALUE_LONG               ' length in bytes
+    fileBlocks13    LONG    1                                           ' number of blocks allocated
+    dirEnd1         LONG    0                                           ' ptr = NULL, no more entries
 
-{
-pub goTest()
+    readBuffer      BYTE    0[MAX_READ_BYTES]                           ' receives an odd size read
+    expectBuffer    BYTE    0[MAX_READ_BYTES]                           ' the bytes that read should return
+    writeString     BYTE    0[STRING_AREA_BYTES]                        ' the string being written, with its terminator
+    readString      BYTE    0[STRING_AREA_BYTES]                        ' the string being read
 
-    utils.dbgMemDumpAbs(@"Filename 1", @testfile1, strsize(@testfile1) + 1)
-    utils.dbgMemDumpAbs(@"Filename 2", @testfile2, strsize(@testfile2) + 1)
-    utils.dbgMemDumpAbs(@"Filename 3", @testfile3, strsize(@testfile3) + 1)
-    utils.dbgMemDumpAbs(@"Table 2dirEnt", @dirEntr1, 7 * 4)
-    dirEntr1 := @@testfile1
-    dirEntr2 := @@testfile3
-    utils.dumpDirEnts(@dirEntr1)
-'}
+PUB go() | status, pFailedCall
+'' Run every read/write test, then show the result.
+''
 
-PUB go() | pFailedCall
+' Local Variables:
+' @local status - status of the calls that start the run
+' @local pFailedCall - address of the name of the call that failed
 
     pFailedCall := @"format()"
     status := flash.format()                            ' Comment out this line to NOT erase all files
@@ -84,6 +128,8 @@ PUB go() | pFailedCall
         status := flash.mount()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
         runTests()
     else
@@ -94,12 +140,14 @@ PUB go() | pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_read_write_tests")
 
-PRI runTests() | snHi, snLo, lenBytes, desiredLenBytes, fillByteValue, blocksUsed
+PRI runTests() | handle
+' Run the groups in order.
 
-    utils.ShowStats()                                   ' should have empty filesystem
-    utils.showFiles()
+' Local Variables:
+' @local handle - handle open() returned for the file that does not exist
 
     utils.showChipAndDriverVersion()
+    utils.setCheckCountPerTest(1)                       ' each check of a case is shown on its own
 
     utils.startTest(@"Ensure we have no files at start")
     utils.ensureEmptyDirectory()
@@ -109,27 +157,14 @@ PRI runTests() | snHi, snLo, lenBytes, desiredLenBytes, fillByteValue, blocksUse
     '  open file for read
     '  ensure returns error (doesn't exist)
     utils.startTest(@"BAD: Read when file doesn't exist")
-    handle := flash.open(@testfile1,"r")
+    handle := flash.open(@testfile1, flash.FILEMODE_READ)
     utils.evaluateResultNegError(handle, flash.E_FILE_NOT_FOUND)
 
     ' Real tests start here:
-    utils.startTestGroup(@"Head block only - partially filled with 5 BYTEs")
-    utils.testWriteBytes(@testfile1, 5, 0, 0)
-    utils.testVerifyBytes(@testfile1, 5)
-
-    utils.showFiles()
-
-    utils.startTestGroup(@"Head block only (replace file) - partially filled with 10 BYTEs")
-    utils.testWriteBytes(@testfile1, 10, 0, 0)
-    utils.testVerifyBytes(@testfile1, 10)
-
-    utils.showFiles()
-
-    utils.startTestGroup(@"Head block only - partially filled with 9 WORDs")
-    utils.testWriteWords(@testfile2, 9, 1, 1)
-    utils.testVerifyWords(@testfile2, 9)
-
-    utils.showFiles()
+    typedGroup(@"Head block only - partially filled with 5 BYTEs", @testfile1, utils.VALUE_BYTE, FIRST_BYTES, SEED_BYTES_FIRST, FALSE)
+    ' the same name again: the file is replaced
+    typedGroup(@"Head block only (replace file) - partially filled with 10 BYTEs", @testfile1, utils.VALUE_BYTE, SECOND_BYTES, SEED_BYTES_SECOND, TRUE)
+    typedGroup(@"Head block only - partially filled with 9 WORDs", @testfile2, utils.VALUE_WORD, WORD_COUNT, SEED_WORDS, FALSE)
 
     utils.startTest(@"Ensure we have 2 files written so far")
     ' stuff absolute addresses of filenames into directory entries
@@ -137,14 +172,7 @@ PRI runTests() | snHi, snLo, lenBytes, desiredLenBytes, fillByteValue, blocksUse
     dirEntr02 := @testfile2
     utils.checkMatchingEntries(@dirEntr01)
 
-    ' debug("Holding...")
-    ' repeat ' hold here
-
-    utils.startTestGroup(@"Head block only - partially filled with 12 LONGs")
-    utils.testWriteLongs(@testfile3, 12, 2, 2)
-    utils.testVerifyLongs(@testfile3, 12)
-
-    utils.showFiles()
+    typedGroup(@"Head block only - partially filled with 12 LONGs", @testfile3, utils.VALUE_LONG, LONG_COUNT, SEED_LONGS, FALSE)
 
     utils.startTest(@"Ensure we have 3 files written so far")
     ' stuff absolute addresses of filenames into directory entries
@@ -153,141 +181,352 @@ PRI runTests() | snHi, snLo, lenBytes, desiredLenBytes, fillByteValue, blocksUse
     dirEntr13 := @testfile3
     utils.checkMatchingEntries(@dirEntr11)
 
-    utils.startTestGroup(@"Head block only - partially filled with 10 STRINGs")
-    utils.testWriteStrings(@testfile4, 10, 3, 3)
-    utils.testVerifyStrings(@testfile4, 10)
-
-    utils.showFiles()
-
-    utils.startTestGroup(@"Head block only - filled with LONGs")
-    utils.testWriteLongs(@testfile5, flash.LONGS_IN_HEAD_BLOCK, 4, 4)
-    utils.testVerifyLongs(@testfile5, flash.LONGS_IN_HEAD_BLOCK)
-
-    utils.startTestGroup(@"Head block + body block - filled with LONGs full head + 2")
-    utils.testWriteLongs(@testfile6, flash.LONGS_IN_HEAD_BLOCK+2, 5, 5)
-    utils.testVerifyLongs(@testfile6, flash.LONGS_IN_HEAD_BLOCK+2)
-
-    utils.startTestGroup(@"Head block + body block * 2 - filled with LONGs full head, full body, + 2")
-    utils.testWriteLongs(@testfile7, flash.LONGS_IN_HEAD_BLOCK + flash.LONGS_IN_BODY_BLOCK+2, 6, 7)
-    utils.testVerifyLongs(@testfile7, flash.LONGS_IN_HEAD_BLOCK + flash.LONGS_IN_BODY_BLOCK+2)
+    stringsGroup()
+    typedGroup(@"Head block only - filled with LONGs", @testfile5, utils.VALUE_LONG, HEAD_LONGS, SEED_HEAD_FULL, FALSE)
+    typedGroup(@"Head block + body block - filled with LONGs full head + 2", @testfile6, utils.VALUE_LONG, HEAD_PLUS_LONGS, SEED_HEAD_PLUS, FALSE)
+    typedGroup(@"Head block + body block * 2 - filled with LONGs full head, full body, + 2", @testfile7, utils.VALUE_LONG, THREE_LONGS, SEED_THREE, FALSE)
 
     utils.startTestGroup(@"Various odd size reads for Issue (#2)")
     ' REF https://github.com/ironsheep/P2-FLASH-FS/issues/2
-    testVerifyReads(@testfile7)
-
-    utils.showFiles()
+    testVerifyReads(@testfile7, SEED_THREE)
+    groupEnd()
 
     ' --- special case - Mount() testing do files survive unmount()/mount()?
-    utils.startTestGroup(@"unmount(), mount() - ensure files survive")
-    utils.startTest(@"unmount()")
-    status := flash.unmount()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    utils.startTest(@"serial_number()  while FS not mounted")
-    utils.setCheckCountPerTest(2)
-    snHi, snLo := flash.serial_number()
-    utils.evaluateSubValue(snHi, @"serial_number() hi", 0)
-    utils.evaluateSubValue(snLo, @"serial_number() lo", 0)
-
-    utils.startTest(@"serial_number() valid not mounted status")
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.E_NOT_MOUNTED)
-
-    utils.startTest(@"open()  while FS not mounted")
-    status := flash.open(@testfile7, "r")
-    utils.evaluateResultNegError(status, flash.E_NOT_MOUNTED)
-
-    utils.startTest(@"mount() FS")
-    status := flash.mount()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    testUnmountMount()
 
     ' --- new feature at v2.0.0  - create_file() testing
-
     ' TEST CF1 - create new file filling with 0's - validate length and content
-    utils.startTestGroup(@"CF1 - create 4kb file filled with 0x00")
-    utils.startTest(@"create zero filled file")
-    desiredLenBytes := 4096
-    fillByteValue := $00
-    status := flash.create_file(@testfile8, fillByteValue, desiredLenBytes)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    createGroup(@"CF1 - create 4kb file filled with 0x00", @testfile8, FILL_ZERO_VALUE, FILL_ZERO_BYTES, TRUE)
+    ' TEST CF2 - create new file filling with $A5's - validate length and content
+    createGroup(@"CF2 - create 2kb file filled with 0xA5", @testfile9, FILL_A5_VALUE, FILL_A5_BYTES, FALSE)
 
-    utils.startTest(@"Does file exist")
-    lenBytes := flash.file_size(@testfile8)
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
 
-    '  get single file stats and verify against expectation
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI typedGroup(pTitle, pFilename, valueBytes, count, seed, bReplace)
+' Write a file of count values of one size inside an audit, then read it back.
+
+' @param pTitle - address of zstring naming the group
+' @param pFilename - address of zstring with the file name
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param count - values the file holds
+' @param seed - the seed of the file's bytes
+' @param bReplace - TRUE when the name already has a file the write replaces
+
+    utils.startTestGroup(pTitle)
+    writeTypedFile(pFilename, valueBytes, count, seed, bReplace)
+    verifyTypedFile(pFilename, valueBytes, count, seed)
+    groupEnd()
+
+PRI stringsGroup()
+' Write the string file inside an audit, then read it back.
+
+    utils.startTestGroup(@"Head block only - partially filled with 10 STRINGs")
+    writeStringFile(@testfile4, STRING_COUNT, SEED_STRINGS)
+    verifyStringFile(@testfile4, STRING_COUNT, SEED_STRINGS)
+    groupEnd()
+
+PRI writeValue(handle, valueBytes, value) : status
+' Write one value with the call of its size.
+
+' @param handle - handle of the file open for writing
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param value - the value
+' @returns status - what the call returned
+
+    case valueBytes
+        utils.VALUE_BYTE:
+            status := flash.wr_byte(handle, value)
+        utils.VALUE_WORD:
+            status := flash.wr_word(handle, value)
+        other:
+            status := flash.wr_long(handle, value)
+
+PRI readValueOf(handle, valueBytes) : readValue, readStatus
+' Read one value with the call of its size and report whether the read failed: a BYTE or WORD read returns a negative error code on failure; a LONG can hold any value, so only error() reports a failed read.
+
+' @param handle - handle of the open file
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @returns readValue - the value read, or a negative error code for a BYTE or WORD
+' @returns readStatus - SUCCESS, or the error the read reported
+
+    case valueBytes
+        utils.VALUE_BYTE:
+            readValue := flash.rd_byte(handle)
+            readStatus := readValue < 0 ? readValue : flash.SUCCESS
+        utils.VALUE_WORD:
+            readValue := flash.rd_word(handle)
+            readStatus := readValue < 0 ? readValue : flash.SUCCESS
+        other:
+            readValue := flash.rd_long(handle)
+            readStatus := flash.error()
+
+PRI valueTitle(valueBytes, pBytes, pWords, pLongs) : pTitle
+' Choose the title of a size.
+
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param pBytes - address of the title for BYTEs
+' @param pWords - address of the title for WORDs
+' @param pLongs - address of the title for LONGs
+' @returns pTitle - the one of the three that names the size
+
+    case valueBytes
+        utils.VALUE_BYTE:
+            pTitle := pBytes
+        utils.VALUE_WORD:
+            pTitle := pWords
+        other:
+            pTitle := pLongs
+
+PRI callName(valueBytes, bWrite) : pName
+' Name the call of a size.
+
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param bWrite - TRUE for the write call, FALSE for the read call
+' @returns pName - address of zstring naming it
+
+    if bWrite
+        pName := valueTitle(valueBytes, @"wr_byte()", @"wr_word()", @"wr_long()")
+    else
+        pName := valueTitle(valueBytes, @"rd_byte()", @"rd_word()", @"rd_long()")
+
+PRI writeTypedFile(pFilename, valueBytes, count, seed, bReplace) | handle, openStatus, valueIdx, writeStatus, closeStatus
+' Write the values of a seed's pattern to a file with "w" inside an audit that expects the file new, or replaced, steering each allocation to a free block.
+
+' @param pFilename - address of zstring with the file name
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param count - values to write
+' @param seed - the pattern's seed
+' @param bReplace - TRUE when the name already has a file
+
+' Local Variables:
+' @local handle - handle of the file being written
+' @local openStatus - what open() reported
+' @local valueIdx - number of the value being written
+' @local writeStatus - what the last write returned
+' @local closeStatus - what close() returned
+
+    audit.auditBegin()
+    utils.startTest(@"Open File for write")
+    handle, openStatus := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
+
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, @"open(,'w')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(valueTitle(valueBytes, @"Write N BYTEs", @"Write N WORDs", @"Write N LONGs"))
+        writeStatus := flash.SUCCESS
+        repeat valueIdx from 0 to count - 1
+            audit.steer()                               ' the block this write may allocate is named, so that no block moves
+            writeStatus := writeValue(handle, valueBytes, audit.patternValue(valueIdx * valueBytes, valueBytes, seed))
+            utils.evaluateSubStatus(writeStatus, callName(valueBytes, TRUE), flash.SUCCESS)
+            if writeStatus <> flash.SUCCESS
+                quit
+
+        utils.startTest(valueTitle(valueBytes, @"ensure all bytes written", @"ensure all words written", @"ensure all longs written"))
+        utils.evaluateSingleValue(valueIdx, callName(valueBytes, TRUE), count)
+
+        utils.startTest(@"ensure no errors on writes")
+        utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
+
+        utils.startTest(@"Close written file")
+        closeStatus := audit.closeFile(handle, TRUE)
+        utils.releaseHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+
+    audit.unsteer()
+    endWrite(pFilename, seed, count * valueBytes, bReplace)
+
+PRI endWrite(pFilename, seed, byteCount, bReplace)
+' Declare the file the audited write made and end the audit, then check the length the API reports.
+
+' @param pFilename - address of zstring with the file name
+' @param seed - the pattern's seed
+' @param byteCount - the file's length
+' @param bReplace - TRUE when the name already had a file
+
+    if bReplace
+        audit.expectFileReplaced(pFilename, seed, byteCount)
+    else
+        audit.expectNewFile(pFilename, seed, byteCount)
+    utils.startTest(@"Ensure expected file system changes")
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the file", TRUE)
+
     utils.startTest(@"Ensure expected file stats")
-    blocksUsed := utils.blockCountForFileSize(lenBytes)
-    utils.evaluateFileStats(@testfile8, blocksUsed, lenBytes)
+    utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", byteCount)
 
-    utils.startTest(@"Is correct size")
-    utils.evaluateSingleValue(lenBytes, @"file_size()", desiredLenBytes)
+PRI verifyTypedFile(pFilename, valueBytes, count, seed) | handle, openStatus, valueIdx, readValue, readStatus, closeStatus
+' Read a file back with the calls of its value size, each value compared with the pattern, and the end of the file.
 
-    verifyFileFillContent(@testfile8, fillByteValue, desiredLenBytes)
+' @param pFilename - address of zstring with the file name
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param count - values the file holds
+' @param seed - the pattern's seed
 
-    ' TEST CF2 - create new file filleing with $A5's - validate length and content
-    utils.startTestGroup(@"CF2 - create 2kb file filled with 0xA5")
-    utils.startTest(@"create zero filled file")
-    desiredLenBytes := 2048
-    fillByteValue := $A5
-    status := flash.create_file(@testfile9, fillByteValue, desiredLenBytes)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+' Local Variables:
+' @local handle - handle of the file being read
+' @local openStatus - what open() reported
+' @local valueIdx - number of the value being read
+' @local readValue - the value read
+' @local readStatus - SUCCESS, or the error the read reported
+' @local closeStatus - what close() returned
 
-    utils.startTest(@"Does file exist")
-    lenBytes := flash.file_size(@testfile9)
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats")
-    blocksUsed := utils.blockCountForFileSize(lenBytes)
-    utils.evaluateFileStats(@testfile9, blocksUsed, lenBytes)
-
-    utils.startTest(@"Is correct size")
-    utils.evaluateSingleValue(lenBytes, @"file_size()", desiredLenBytes)
-
-    verifyFileFillContent(@testfile9, fillByteValue, desiredLenBytes)
-
-    utils.showFiles()
-
-PRI verifyFileFillContent(pFilename, fillValue, lenBytes) | badCt
-
-    badCt := 0
     utils.startTest(@"Open File for read")
-    handle := flash.open(pFilename,"r")
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    handle, openStatus := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
 
-    utils.startTest(@"read expected N BYTEs")
-    utils.setCheckCountPerTest(2)
-    repeat lenBytes
-        testValue := flash.rd_byte(handle)
-        status := flash.error()
-        badCt += (testValue <> fillValue) ? 1 : 0
-        badCt += (status <> flash.SUCCESS) ? 1 : 0
-        utils.evaluateSubStatus(status, @"rd_byte()", flash.SUCCESS)
-        utils.evaluateSubValue(testValue, @"rd_byte()", fillValue)
-        if(badCt > 10)
-            quit
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, @"open(,'r')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(valueTitle(valueBytes, @"read expected N BYTEs", @"read expected N WORDs", @"read expected N LONGs"))
+        readStatus := flash.SUCCESS
+        repeat valueIdx from 0 to count - 1
+            readValue, readStatus := readValueOf(handle, valueBytes)
+            if readStatus <> flash.SUCCESS
+                quit
+            utils.evaluateSubValue(readValue, callName(valueBytes, FALSE), audit.patternValue(valueIdx * valueBytes, valueBytes, seed))
 
-    utils.startTest(@"ensure no errors on reads")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+        utils.startTest(valueTitle(valueBytes, @"ensure no errors on read BYTEs", @"ensure no errors on read WORDs", @"ensure no errors on read LONGs"))
+        utils.evaluateResultNegError(readStatus, flash.SUCCESS)
 
-    '  close file
-    utils.startTest(@"Close read file")
-    status := flash.close(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+        ' one value more than the file holds: a read at the end of the file reports it
+        utils.startTest(valueTitle(valueBytes, @"BAD: read one more BYTE than written", @"BAD: read one more WORD than written", @"BAD: read one more LONG than written"))
+        readValue, readStatus := readValueOf(handle, valueBytes)
+        if valueBytes <> utils.VALUE_LONG
+            readStatus := readValue                     ' a BYTE or WORD read reports the end of the file as its return value
+        utils.evaluateResultNegError(readStatus, flash.E_END_OF_FILE)
 
-CON
+        utils.startTest(@"Close read file")
+        closeStatus := utils.closeHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
 
-    MAX_READ_BYTES  = 32
+PRI stringEnd(startOffset, seed) : terminatorOffset
+' Find the end of a string of the pattern: the file offset of its first zero byte at or after an offset.
 
-DAT
+' @param startOffset - the file offset of the string's first byte
+' @param seed - the pattern's seed
+' @returns terminatorOffset - the file offset of the zero byte that ends the string
 
-    readBuffer  BYTE    0[MAX_READ_BYTES]
+    terminatorOffset := startOffset
+    repeat while audit.patternByte(terminatorOffset, seed) <> 0
+        terminatorOffset++
 
-PRI testVerifyReads(pFilename) | fileSizeInBytes, accumulatedReadLength, readLen, bytesReadCount, rdNbr, pStatus
+PRI writeStringFile(pFilename, count, seed) | handle, openStatus, stringIdx, fileOffset, endOffset, writeStatus, closeStatus
+' Write the strings of a seed's pattern with wr_str() inside an audit that expects the file new, steering each allocation to a free block.
+
+' @param pFilename - address of zstring with the file name
+' @param count - strings to write
+' @param seed - the pattern's seed
+
+' Local Variables:
+' @local handle - handle of the file being written
+' @local openStatus - what open() reported
+' @local stringIdx - number of the string being written
+' @local fileOffset - the file offset of the string's first byte
+' @local endOffset - the file offset of its terminator
+' @local writeStatus - what the last wr_str() returned
+' @local closeStatus - what close() returned
+
+    audit.auditBegin()
+    utils.startTest(@"Open File for write")
+    handle, openStatus := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
+
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, @"open(,'w')")
+    fileOffset := FILE_START
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(@"Write N STRINGs")
+        writeStatus := flash.SUCCESS
+        repeat stringIdx from 0 to count - 1
+            endOffset := stringEnd(fileOffset, seed)
+            audit.patternFill(@writeString, fileOffset, endOffset - fileOffset + 1, seed)        ' the string and its terminator
+            audit.steer()
+            writeStatus := flash.wr_str(handle, @writeString)
+            utils.evaluateSubStatus(writeStatus, @"wr_str()", flash.SUCCESS)
+            if writeStatus <> flash.SUCCESS
+                quit
+            fileOffset := endOffset + 1
+
+        utils.startTest(@"ensure no errors on writes")
+        utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
+
+        utils.startTest(@"Close written file")
+        closeStatus := audit.closeFile(handle, TRUE)
+        utils.releaseHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+
+    audit.unsteer()
+    endWrite(pFilename, seed, fileOffset, FALSE)
+
+PRI verifyStringFile(pFilename, count, seed) | handle, openStatus, stringIdx, fileOffset, endOffset, readLength, readStatus, closeStatus
+' Read the string file back with rd_str(), each string compared with the pattern, and the end of the file.
+
+' @param pFilename - address of zstring with the file name
+' @param count - strings the file holds
+' @param seed - the pattern's seed
+
+' Local Variables:
+' @local handle - handle of the file being read
+' @local openStatus - what open() reported
+' @local stringIdx - number of the string being read
+' @local fileOffset - the file offset of the string's first byte
+' @local endOffset - the file offset of its terminator
+' @local readLength - what rd_str() returned
+' @local readStatus - SUCCESS, or the error the reads ended with
+' @local closeStatus - what close() returned
+
+    utils.startTest(@"Open File for read")
+    handle, openStatus := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
+
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, @"open(,'r')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(@"read expected N STRINGs")
+        readStatus := flash.SUCCESS
+        fileOffset := FILE_START
+        repeat stringIdx from 0 to count - 1
+            endOffset := stringEnd(fileOffset, seed)
+            audit.patternFill(@writeString, fileOffset, endOffset - fileOffset + 1, seed)
+            readLength := flash.rd_str(handle, @readString, STRING_AREA_BYTES)
+            if readLength < 0
+                readStatus := readLength
+                quit
+            utils.evaluateSubValue(readLength, @"rd_str()", endOffset - fileOffset)     ' rd_str() does not count the terminator
+            utils.evaluateSubValue(strcomp(@readString, @writeString), @"rd_str()", TRUE)
+            fileOffset := endOffset + 1
+
+        utils.startTest(@"ensure no errors on read STRINGs")
+        utils.evaluateResultNegError(readStatus, flash.SUCCESS)
+
+        utils.startTest(@"BAD: read one more STRING than written")
+        flash.rd_str(handle, @readString, STRING_AREA_BYTES)
+        utils.evaluateResultNegError(flash.error(), flash.E_END_OF_FILE)
+
+        utils.startTest(@"Close read file")
+        closeStatus := utils.closeHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+
+PRI testVerifyReads(pFilename, seed) | fileSizeInBytes, accumulatedReadLength, readLen, bytesReadCount, rdNbr, pStatus, handle, status, fileOffset
+' Read the file in odd size pieces, each piece compared with the pattern.
+
+' @param pFilename - address of zstring with the file name
+' @param seed - the pattern's seed
+
+' Local Variables:
+' @local fileSizeInBytes - the file's length
+' @local accumulatedReadLength - bytes the reads so far ask for
+' @local readLen - bytes the read asks for
+' @local bytesReadCount - what read() returned
+' @local rdNbr - number of the read
+' @local pStatus - address of the text that says whether the read passed
+' @local handle - handle of the file being read
+' @local status - the last status
+' @local fileOffset - the file offset the read starts at
 
     utils.startTest(@"Determine size of file in bytes")
     fileSizeInBytes := flash.file_size(pFilename)
@@ -298,27 +537,31 @@ PRI testVerifyReads(pFilename) | fileSizeInBytes, accumulatedReadLength, readLen
 
     '  open file for read
     utils.startTest(@"Open File for read")
-    handle := flash.open(pFilename,"r")
+    handle := flash.open(pFilename, flash.FILEMODE_READ)
     utils.evaluateHandle(handle, @"open(,'r')")
 
     '  read various sizes from the file
     utils.startTest(@"read 20 N-length groups of bytes")
-    utils.setCheckCountPerTest(2)
     accumulatedReadLength := 0
-    repeat rdNbr from 1 TO 20
+    fileOffset := FILE_START
+    repeat rdNbr from 1 TO ODD_READS
         repeat
             readLen := utils.randomBelow(MAX_READ_BYTES)
         while readLen == 0                              ' heh, don't allow zero length reads
         accumulatedReadLength += readLen
         if accumulatedReadLength > fileSizeInBytes
             DEBUG("- done, past end of file")
-                quit
+            quit
+        bytefill(@readBuffer, 0, MAX_READ_BYTES)
+        audit.patternFill(@expectBuffer, fileOffset, readLen, seed)
         bytesReadCount := flash.read(handle, @readBuffer, readLen)
         status := flash.error()
         pStatus := (status == flash.SUCCESS AND bytesReadCount == readLen) ? @"pass" : @"FAIL"
         DEBUG("  -- Read #", udec_(rdNbr), " ", udec_(readLen), " byte(s) - ", zstr_(pStatus))
         utils.evaluateSubValue(bytesReadCount, @"read()", readLen)
         utils.evaluateSubStatus(status, @"read()", flash.SUCCESS)
+        utils.evaluateSubValue(audit.firstMismatch(@expectBuffer, @readBuffer, readLen), @"first byte that differs from the pattern", audit.AUDIT_NO_MISMATCH)
+        fileOffset += readLen
 
     utils.startTest(@"ensure no errors on reads")
     utils.evaluateResultNegError(status, flash.SUCCESS)
@@ -326,6 +569,125 @@ PRI testVerifyReads(pFilename) | fileSizeInBytes, accumulatedReadLength, readLen
     '  close file
     utils.startTest(@"Close read file")
     status := utils.closeHandle(handle)
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+PRI testUnmountMount() | status, snHi, snLo
+' Unmount and mount again inside an audit that expects no change, with the calls that need a mounted filesystem refused between, then read the file written before.
+
+' Local Variables:
+' @local status - status of the call made
+' @local snHi - upper long serial_number() returned
+' @local snLo - lower long serial_number() returned
+
+    utils.startTestGroup(@"unmount(), mount() - ensure files survive")
+    audit.auditBegin()
+    utils.startTest(@"unmount()")
+    status := flash.unmount()
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    ' the chip's serial number needs the mounted filesystem: while it is not mounted both longs are 0
+    utils.startTest(@"serial_number()  while FS not mounted")
+    snHi, snLo := flash.serial_number()
+    utils.evaluateSubValue(snHi, @"serial_number() hi", NO_SERIAL)
+    utils.evaluateSubValue(snLo, @"serial_number() lo", NO_SERIAL)
+
+    utils.startTest(@"serial_number() valid not mounted status")
+    status := flash.error()
+    utils.evaluateResultNegError(status, flash.E_NOT_MOUNTED)
+
+    utils.startTest(@"open()  while FS not mounted")
+    status := flash.open(@testfile7, flash.FILEMODE_READ)
+    utils.evaluateResultNegError(status, flash.E_NOT_MOUNTED)
+
+    utils.startTest(@"mount() FS")
+    status := flash.mount()
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    utils.startTest(@"unmount() and mount() changed nothing on the flash")
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): no block changed", TRUE)
+
+    utils.startTest(@"the file written before the unmount reads back after the mount")
+    utils.evaluateSubValue(flash.file_size(@testfile7), @"file_size()", THREE_LONGS * utils.VALUE_LONG)
+    verifyTypedFile(@testfile7, utils.VALUE_LONG, THREE_LONGS, SEED_THREE)
+    groupEnd()
+
+PRI createGroup(pTitle, pFilename, fillValue, byteCount, bFresh) | createStatus, fileBytes
+' Make a file with create_file() inside an audit that expects the file new, filled with one value, then read it back.
+
+' @param pTitle - address of zstring naming the group
+' @param pFilename - address of zstring with the file name
+' @param fillValue - the byte the file is filled with
+' @param byteCount - the file's length
+' @param bFresh - TRUE to format first, so that no block of another file can be moved by the blocks the call picks for itself
+
+' Local Variables:
+' @local createStatus - what create_file() returned
+' @local fileBytes - what file_size() returned
+
+    utils.startTestGroup(pTitle)
+    if bFresh
+        utils.startTest(@"format() leaves an empty filesystem")
+        utils.evaluateSubValue(audit.freshFlash(), @"format()", TRUE)
+    audit.auditBegin()
+    utils.startTest(@"create zero filled file")
+    audit.steer()                                       ' the file's head takes the named block; its body block takes any other free block
+    createStatus := flash.create_file(pFilename, fillValue, byteCount)
+    audit.unsteer()
+    utils.evaluateResultNegError(createStatus, flash.SUCCESS)
+
+    utils.startTest(@"Does file exist")
+    fileBytes := flash.file_size(pFilename)
+    utils.evaluateResultNegError(flash.error(), flash.SUCCESS)
+
+    '  the audit proves the file's blocks and bytes on the flash
+    utils.startTest(@"Ensure expected file stats")
+    audit.expectRunFill(FILE_START, byteCount, fillValue)
+    audit.expectNewFile(pFilename, fillValue, byteCount)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): create_file() changed exactly and only the new file", TRUE)
+
+    utils.startTest(@"Is correct size")
+    utils.evaluateSingleValue(fileBytes, @"file_size()", byteCount)
+
+    verifyFileFillContent(pFilename, fillValue, byteCount)
+    groupEnd()
+
+PRI verifyFileFillContent(pFilename, fillValue, lenBytes) | badCt, handle, status, testValue
+' Read a file byte by byte and check that each byte is the fill value.
+
+' @param pFilename - address of zstring with the file name
+' @param fillValue - the byte every byte of the file should hold
+' @param lenBytes - the file's length
+
+' Local Variables:
+' @local badCt - bytes that were wrong or reads that failed
+' @local handle - handle of the file being read
+' @local status - what the last call reported
+' @local testValue - the byte read
+
+    badCt := 0
+    utils.startTest(@"Open File for read")
+    handle := flash.open(pFilename, flash.FILEMODE_READ)
+    status := flash.error()
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    utils.startTest(@"read expected N BYTEs")
+    repeat lenBytes
+        testValue := flash.rd_byte(handle)
+        status := flash.error()
+        badCt += (testValue <> fillValue) ? 1 : 0
+        badCt += (status <> flash.SUCCESS) ? 1 : 0
+        utils.evaluateSubStatus(status, @"rd_byte()", flash.SUCCESS)
+        utils.evaluateSubValue(testValue, @"rd_byte()", fillValue)
+        if badCt > MAX_FILL_FAILS
+            quit
+
+    utils.startTest(@"ensure no errors on reads")
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    '  close file
+    utils.startTest(@"Close read file")
+    status := flash.close(handle)
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
 CON { license }

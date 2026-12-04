@@ -1,14 +1,22 @@
 '' =================================================================================================
 ''
 ''   File....... RT_read_write_block_tests.spin2
-''   Purpose.... This object exercises the multi-byte reads/writes (records or blocks) of the flash filesystem
+''   Purpose.... This object exercises the multi-byte reads/writes (records or blocks) of the flash filesystem:
+''               files of records that end in the head block, in a second block and in a third block, each
+''               write audited on the flash and then read back through the API
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 19 DEC 2023
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
+
+{ Each record is the bytes of a seeded pattern at its file offset, so the audit proves the file's
+  blocks and bytes on the flash, and the read back compares each record with the same bytes
+  regenerated from the seed, and its CRC with the CRC of those bytes.  Each file is a group that
+  ends with auditGroupEnd().
+}
 
 CON
 
@@ -25,27 +33,38 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
-CON
+CON ' ---- Test Geometry ----
+
     RECORD_LEN       = 88                                           ' just for fun, tiny but even number of longs
-    RECORD_DATA_LEN  = RECORD_LEN - 12
-DAT
+    NO_BYTES        = 0                                            ' what a read at the end of a file returns
+    FIRST_RECORDS    = 10                                           ' records of the file that ends in the head block
+    SECOND_RECORDS   = 45                                           ' records of the file whose last record ends in the second block
+    THIRD_RECORDS    = 92                                           ' records of the file whose last record ends in the third block
+    FIRST_SEED       = 1                                            ' seeds of the three files: one pattern each
+    SECOND_SEED      = 2
+    THIRD_SEED       = 3
+
+DAT ' ---- Files and Buffers ----
 
     testfile        BYTE    "rwblocks.bin", 0
     testfile2       BYTE    "rw2blocks.bin", 0
     testfile3       BYTE    "rw3blocks.bin", 0
 
-record
-    recordMARK      LONG    $beadfeed                               ' visual start of record marker
-    recordID        LONG    0
-    recordData      LONG    0[RECORD_DATA_LEN/4]
-    recordCRC       LONG    0
-recordEnd
-
-    writeLength     LONG    0
+    writeRecord     BYTE    0[RECORD_LEN]                           ' the record being written
+    readRecord      BYTE    0[RECORD_LEN]                           ' the record being read
+    expectRecord    BYTE    0[RECORD_LEN]                           ' the bytes the record read should hold
 
 PUB go() | status, pFailedCall
+'' Run every record test, then show the result.
+''
+
+' Local Variables:
+' @local status - status of the calls that start the run
+' @local pFailedCall - address of the name of the call that failed
 
     pFailedCall := @"format()"
     status := flash.format()                            ' Comment out this line to not erase all files
@@ -54,16 +73,16 @@ PUB go() | status, pFailedCall
         status := flash.mount()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
-        utils.ShowStats()                               ' should have empty filesystem
-        utils.showFiles()
-
         utils.showChipAndDriverVersion()
+        utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
 
-        testWriteRecords(@testfile, 10, 1, 0)
-        testWriteRecords(@testfile2, 45, 2, 1)          ' tail last record in 2nd block
-        testWriteRecords(@testfile3, 92, 3, 3)          ' tail of last record in 3rd block
+        testWriteRecords(@testfile, FIRST_RECORDS, FIRST_SEED)
+        testWriteRecords(@testfile2, SECOND_RECORDS, SECOND_SEED)          ' tail last record in 2nd block
+        testWriteRecords(@testfile3, THIRD_RECORDS, THIRD_SEED)            ' tail of last record in 3rd block
     else
         utils.showError(pFailedCall, status)
         utils.startTest(@"format() and mount()")        ' a filesystem that did not mount is a failed run
@@ -72,27 +91,50 @@ PUB go() | status, pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_read_write_block_tests")
 
-PRI testWriteRecords(pFilename, recordCount, fileCount, blocksAllocated) | status, handle, testValue, recordNbr, rdLength, expectedFileSize, expectedFileBlocks, calcCRC, sizeUnused, allocatedFileSize
-' ----------------------------------
-' TEST
-'  open file for write
-'  ensure returns a handle that no cog holds
+PRI testWriteRecords(pFilename, recordCount, seed)
+' Write a file of records inside an audit, then read it back, then end the group.
 
+' @param pFilename - address of zstring with the file name
+' @param recordCount - records the file holds
+' @param seed - the pattern's seed
+
+    utils.startTestGroup(pFilename)
+    writeRecords(pFilename, recordCount, seed)
+    checkUnused(pFilename, recordCount * RECORD_LEN)
+    readRecords(pFilename, recordCount, seed)
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI writeRecords(pFilename, recordCount, seed) | status, handle, recordNbr, writeLength, expectedFileSize
+' Write the records of a seed's pattern with "w" inside an audit that expects the file new, steering each allocation to a free block.
+
+' @param pFilename - address of zstring with the file name
+' @param recordCount - records to write
+' @param seed - the pattern's seed
+
+' Local Variables:
+' @local status - the last status
+' @local handle - handle of the file being written
+' @local recordNbr - number of the record being written, from 1
+' @local writeLength - what write() returned
+' @local expectedFileSize - the file's length
+
+    expectedFileSize := recordCount * RECORD_LEN
+    audit.auditBegin()
+    ' ----------------------------------
+    ' TEST
+    '  open file for write
+    '  ensure returns a handle that no cog holds
     utils.startTest(@"Open File for write")
-    handle := flash.open(pFilename,"w")
+    handle := flash.open(pFilename, flash.FILEMODE_WRITE)
     utils.evaluateHandle(handle, @"open(,'w')")
 
     utils.startTest(@"Write Records")
-    utils.setCheckCountPerTest(2)
     status := flash.SUCCESS
     repeat recordNbr from 1 TO recordCount
-        testValue := $40 + recordNbr                    ' A, B, C, etc.
-        recordId := recordNbr
-        bytefill(@recordData, testValue, RECORD_DATA_LEN)
-        recordCRC := utils.record_crc(@record, RECORD_LEN)
-        ' debug("* write rcd #", udec_(recordNbr), " of 10")
-        ' utils.dbgMemDump(@"Record", @record, RECORD_LEN)
-        writeLength := flash.write(handle, @record, RECORD_LEN)
+        audit.patternFill(@writeRecord, (recordNbr - 1) * RECORD_LEN, RECORD_LEN, seed)
+        audit.steer()                                   ' the block this write may allocate is named, so that no block moves
+        writeLength := flash.write(handle, @writeRecord, RECORD_LEN)
         utils.evaluateSubValue(writeLength, @"write()", RECORD_LEN)
         status := flash.error()
         utils.evaluateSubStatus(status, @"write()", flash.SUCCESS)
@@ -102,81 +144,79 @@ PRI testWriteRecords(pFilename, recordCount, fileCount, blocksAllocated) | statu
     utils.startTest(@"ensure no errors on Record writes")
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
-
     '  close file
     utils.startTest(@"Close written file")
-    status := utils.closeHandle(handle)
+    status := audit.closeFile(handle, TRUE)
+    utils.releaseHandle(handle)
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
-{
-    ' AUGH dump head block to see if content is correct
-    pBlock := flash.TEST_getHead4kBlock(pFilename)
-    ' reuse status for a minute
-    status := ((4 * RECORD_LEN + 64) + 32) & $FFFF_FFF0            ' ensure multiple of 16 bytes
-    utils.dbgMemDump(@"Records file Head block", pBlock, status)
-    status := flash.SUCCESS ' clear our temp use
-'}
-    expectedFileSize := recordCount * RECORD_LEN
-
-    expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-
-    '  get filesystem stats and verify against expectation
+    audit.unsteer()
+    ' the audit proves the file's blocks and bytes on the flash
     utils.startTest(@"Ensure expected file system changes")
-    utils.evaluateFSStats(@"post file write", fileCount, expectedFileBlocks + blocksAllocated)
+    audit.expectNewFile(pFilename, seed, expectedFileSize)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the file", TRUE)
 
-    '  get single file stats and verify against expectation
     utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(pFilename, expectedFileBlocks, expectedFileSize)
+    utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", expectedFileSize)
+
+PRI checkUnused(pFilename, expectedFileSize) | sizeUnused, allocatedFileSize
+' Check the unused bytes of the file's last block against the blocks its length needs.
+
+' @param pFilename - address of zstring with the file name
+' @param expectedFileSize - the file's length
+
+' Local Variables:
+' @local sizeUnused - what file_size_unused() returned
+' @local allocatedFileSize - the bytes the file's blocks hold
 
     utils.startTest(@"Ensure expected unused bytes stats")
     sizeUnused := flash.file_size_unused(pFilename)
-
-    expectedFileSize := recordCount * RECORD_LEN
-    allocatedFileSize := flash.BYTES_IN_HEAD_BLOCK
-    if expectedFileBlocks > 2
-        allocatedFileSize += (flash.BYTES_IN_BODY_BLOCK * 2)
-    elseif expectedFileBlocks > 1
-        allocatedFileSize += flash.BYTES_IN_BODY_BLOCK
+    allocatedFileSize := audit.FORMAT_HEAD_BYTES + ((audit.formatBlockCount(expectedFileSize) - 1) * audit.FORMAT_BODY_BYTES)
     utils.evaluateSingleValue(sizeUnused, @"file_size_unused()", allocatedFileSize - expectedFileSize)
 
     utils.startTest(@"Ensure no error on size unused call")
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    utils.evaluateResultNegError(flash.error(), flash.SUCCESS)
 
-    ' debug("* holding...")
-    ' repeat ' hold here
+PRI readRecords(pFilename, recordCount, seed) | status, handle, recordNbr, rdLength
+' Read the file back record by record, each record compared with the pattern and its CRC with the CRC of the pattern's bytes.
+
+' @param pFilename - address of zstring with the file name
+' @param recordCount - records the file holds
+' @param seed - the pattern's seed
+
+' Local Variables:
+' @local status - the last status
+' @local handle - handle of the file being read
+' @local recordNbr - number of the record being read, from 1
+' @local rdLength - what read() returned
 
     '  open file for read
     utils.startTest(@"Open File for read")
-    handle := flash.open(pFilename,"r")
+    handle := flash.open(pFilename, flash.FILEMODE_READ)
     utils.evaluateHandle(handle, @"open(,'r')")
-    '    seek to various locations and read longs validating for correct value
+    status := flash.SUCCESS
 
     utils.startTest(@"read expected RECORDs")
-    utils.setCheckCountPerTest(3)
     repeat recordNbr from 1 TO recordCount
-        rdLength := flash.read(handle, @record, RECORD_LEN)
+        audit.patternFill(@expectRecord, (recordNbr - 1) * RECORD_LEN, RECORD_LEN, seed)
+        bytefill(@readRecord, 0, RECORD_LEN)
+        rdLength := flash.read(handle, @readRecord, RECORD_LEN)
         if rdLength <> RECORD_LEN
             status := flash.error()
             quit
         ' ensure length is same as expected
         utils.evaluateSubValue(rdLength, @"read()", RECORD_LEN)
-        ' ensure record ID is same as expected
-        utils.evaluateSubValue(recordId, @"recordId", recordNbr)
-        ' ensure record CRC is same as expected
-        calcCRC := utils.record_crc(@record, RECORD_LEN)
-        utils.evaluateSubValue(calcCRC, @"recordCRC", recordCRC)
+        ' ensure the record is the bytes written
+        utils.evaluateSubValue(utils.record_crc(@readRecord, RECORD_LEN), @"record CRC", utils.record_crc(@expectRecord, RECORD_LEN))
+        utils.evaluateSubValue(audit.firstMismatch(@expectRecord, @readRecord, RECORD_LEN), @"first byte of the record that differs", audit.AUDIT_NO_MISMATCH)
 
     utils.startTest(@"ensure no errors on reads")
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
     '  read past end of file to verify read returns error
     utils.startTest(@"BAD: read one more Record than written")
-    utils.setCheckCountPerTest(2)
-    rdLength := flash.read(handle, @record, RECORD_LEN)
-    utils.evaluateSubValue(rdLength, @"read()", 0)
+    rdLength := flash.read(handle, @readRecord, RECORD_LEN)
+    utils.evaluateSubValue(rdLength, @"read()", NO_BYTES)
     status := flash.error()
     utils.evaluateSubStatus(status, @"read()", flash.E_END_OF_FILE)
 
@@ -184,8 +224,6 @@ PRI testWriteRecords(pFilename, recordCount, fileCount, blocksAllocated) | statu
     utils.startTest(@"Close read file")
     status := utils.closeHandle(handle)
     utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    utils.showFiles()
 
 CON { license }
 
