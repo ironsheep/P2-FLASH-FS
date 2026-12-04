@@ -2,27 +2,33 @@
 ''
 ''   File....... RT_single_handle_smoke_tests.spin2
 ''   Purpose.... This object checks that the flash filesystem works with whatever MAX_FILES_OPEN it was
-''               built with: a driver with no handle refuses to mount, and a driver with one or more
-''               handles writes a file and reads it back through one handle and then holds every handle
-''               it has at once
+''               built with: a driver with no handle refuses to mount and changes no byte of the flash,
+''               and a driver with one or more handles writes a file and reads it back through one
+''               handle, each change to the flash audited on the flash, and then holds every handle it
+''               has at once
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 24 NOV 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
 
 { The program declares the driver without an override and passes in every build: it adapts to the
-  MAX_FILES_OPEN the driver was built with.
+  MAX_FILES_OPEN the driver was built with, and the audit object and the checker take the same value,
+  so one driver serves the program, the audit and the checker.
 
   MAX_FILES_OPEN below 1: mount(), format() and can_mount() each refuse with E_NO_HANDLE and nothing
-  is mounted.  The program shows its RESULT line after those checks.
+  is mounted.  The flash is read whole before the three calls and after them, and its digest must be
+  the same: the refusals change no byte.  The program shows its RESULT line after those checks.
 
   MAX_FILES_OPEN of 1 or more: format() mounts a clean filesystem, a file is written through one
   handle and read back through one handle, and every call returns SUCCESS and the bytes read are the
-  bytes written.  Then every handle is held open at once, the next open() returns E_NO_HANDLE, and
-  every handle is closed.
+  bytes written.  The change the write and the close make is audited on the flash: the file the close
+  commits is the only change, and its bytes are the bytes the seeded pattern generates.  Then every
+  handle is held open at once, the next open() returns E_NO_HANDLE, and every handle is closed; the
+  audit shows that none of those calls changed a block.  The group ends with the full audit, whose
+  unmount and mount change nothing.
 }
 
 CON
@@ -40,16 +46,23 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON ' ---- Test Geometry ----
 
+    ' TRUE when the driver this program was built with is the driver the audit object declares: an OBJ line cannot
+    ' take another object's constant, so a build that sets MAX_FILES_OPEN or HANDLE_BASE gives the audit a driver
+    ' instance of its own. The audit then only reads the flash (its raw reads need no mount), and the calls that
+    ' use a driver instance are made here, on this program's own
+    SHARED_DRIVER     = flash.MAX_FILES_OPEN == audit.AUDIT_FILES_OPEN AND flash.HANDLE_BASE == audit.AUDIT_HANDLE_BASE
+
     HANDLE_SLOTS      = flash.MAX_FILES_OPEN #> 1                   ' handles the cases record as held
     PATTERN_BYTES     = 100                                         ' bytes of the file the round trip writes and reads back
-    PATTERN_BASE      = $A5                                         ' value of the first byte of the pattern
-    BYTE_MASK         = $FF                                         ' keeps a value to one byte
+    PATTERN_SEED      = $A5                                         ' seed of the pattern: the value of its first byte
     UNREAD_FILL       = $EE                                         ' value the read buffer holds before the read
-    NO_MISMATCH       = -1                                          ' firstMismatch() result when the buffers agree
+    NO_MISMATCH       = audit.AUDIT_NO_MISMATCH                     ' firstMismatch() result when the buffers agree
     NAME_DIGIT_RADIX  = 10                                          ' radix of the numbers in the names of the files that fill the handles
     FILL_TENS_OFFSET  = 4                                           ' offset of the tens digit in the fill file name
     FILL_ONES_OFFSET  = 5                                           ' offset of the ones digit in the fill file name
@@ -79,15 +92,18 @@ PUB go()
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_single_handle_smoke_tests")
 
-PRI testNoHandles() | status, errCode, bAnswer
-' A driver built with no handle refuses to mount, to format and to check a mount, and mounts nothing.
+PRI testNoHandles() | status, errCode, bAnswer, digestBefore
+' A driver built with no handle refuses to mount, to format and to check a mount, and mounts nothing; the flash is the same byte for byte after the three calls.
 
 ' Local Variables:
 ' @local status - what the call returned
 ' @local errCode - error() after the call
 ' @local bAnswer - what can_mount() returned
+' @local digestBefore - the digest of every block of the flash before the three calls
 
     utils.startTestGroup(@"a driver built with MAX_FILES_OPEN below 1")
+    audit.runCheck(TRUE)                                ' the flash as it is: whatever it holds, it is read, not repaired
+    digestBefore := fsck.flash_digest()
 
     utils.startTest(@"mount() has no handle to give")
     status := flash.mount()
@@ -109,8 +125,12 @@ PRI testNoHandles() | status, errCode, bAnswer
     utils.evaluateSubStatus(errCode, @"error() after format()", flash.E_NO_HANDLE)
     utils.evaluateSubValue(flash.mounted(), @"mounted()", FALSE)
 
+    utils.startTest(@"the three refused calls changed no byte of the flash")
+    utils.evaluateSubValue(audit.runCheck(TRUE), @"check_full() after the calls", TRUE)
+    utils.evaluateSubValue(fsck.flash_digest(), @"digest of every block", digestBefore)
+
 PRI testRoundTrip() | status, errCode, HANDLE, byteCount, mismatchIdx
-' Write a known pattern to a new file through one handle, then read it back through one handle.
+' Write a known pattern to a new file through one handle, audit the commit on the flash, then read it back through one handle.
 
 ' Local Variables:
 ' @local status - what the call returned
@@ -120,16 +140,19 @@ PRI testRoundTrip() | status, errCode, HANDLE, byteCount, mismatchIdx
 ' @local mismatchIdx - offset of the first byte that differs between what was written and what was read
 
     utils.startTestGroup(@"a file written and read back through one handle")
-    fillPattern()
+    audit.patternFill(@writeBuf, 0, PATTERN_BYTES, PATTERN_SEED)
 
     utils.startTest(@"format() leaves a mounted, empty filesystem")
     status := flash.FORMAT()
     errCode := flash.error()
+    audit.auditForget()                                 ' format() changed every block outside any audit
+    audit.steerReset()                                  ' the blocks the audited calls are steered to start at the top
     utils.evaluateSubStatus(status, @"format()", flash.SUCCESS)
     utils.evaluateSubStatus(errCode, @"error() after format()", flash.SUCCESS)
     utils.evaluateSubValue(flash.mounted(), @"mounted()", TRUE)
 
     utils.startTest(@"open(,w) of a new file")
+    audit.auditBegin()                                  ' the audit runs from here to the close() that commits the file
     HANDLE := openChecked(@roundTripFile, flash.FILEMODE_WRITE)
 
     utils.startTest(@"write() of the pattern")
@@ -139,7 +162,14 @@ PRI testRoundTrip() | status, errCode, HANDLE, byteCount, mismatchIdx
     utils.evaluateSubStatus(errCode, @"error() after write()", flash.SUCCESS)
 
     utils.startTest(@"close() of the written file")
-    closeChecked(HANDLE)
+    flash.TEST_setTargetBlock(audit.pickFreeAddr(flash.BLOCKS - 1))     ' a free block is named for the block the close writes, so no block moves
+    status := flash.close(HANDLE)
+    errCode := flash.error()
+    flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+    utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+    utils.evaluateSubStatus(errCode, @"error() after close()", flash.SUCCESS)
+    audit.expectNewFile(@roundTripFile, PATTERN_SEED, PATTERN_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the close changed exactly the new file's block", TRUE)
 
     utils.startTest(@"open(,r) of the file")
     HANDLE := openChecked(@roundTripFile, flash.FILEMODE_READ)
@@ -148,7 +178,7 @@ PRI testRoundTrip() | status, errCode, HANDLE, byteCount, mismatchIdx
     bytefill(@readBuf, UNREAD_FILL, PATTERN_BYTES)
     byteCount := flash.read(HANDLE, @readBuf, PATTERN_BYTES)
     errCode := flash.error()
-    mismatchIdx := firstMismatch(@writeBuf, @readBuf, PATTERN_BYTES)
+    mismatchIdx := audit.firstMismatch(@writeBuf, @readBuf, PATTERN_BYTES)
     utils.evaluateSubValue(byteCount, @"bytes read", PATTERN_BYTES)
     utils.evaluateSubStatus(errCode, @"error() after read()", flash.SUCCESS)
     utils.evaluateSubValue(mismatchIdx, @"offset of the first byte that differs", NO_MISMATCH)
@@ -156,8 +186,10 @@ PRI testRoundTrip() | status, errCode, HANDLE, byteCount, mismatchIdx
     utils.startTest(@"close() of the file that was read")
     closeChecked(HANDLE)
 
+    groupEnd()
+
 PRI testEveryHandle() | slotIdx, status, errCode
-' Hold every handle the driver has at once, find the next open() refused, and give every handle back.
+' Hold every handle the driver has at once, find the next open() refused, and give every handle back; no call changes a block.
 
 ' Local Variables:
 ' @local slotIdx - number of the handle slot being used
@@ -165,6 +197,7 @@ PRI testEveryHandle() | slotIdx, status, errCode
 ' @local errCode - error() after that open()
 
     utils.startTestGroup(@"every handle held at once")
+    audit.auditBegin()                                  ' the audit runs from the first open() to the last close()
 
     repeat flash.MAX_FILES_OPEN with slotIdx
         utils.startTest(@"open(,w) takes a handle while one is free")
@@ -182,6 +215,38 @@ PRI testEveryHandle() | slotIdx, status, errCode
         utils.startTest(@"close() gives a handle back")
         closeChecked(heldHandles[slotIdx])
 
+    utils.startTest(@"opening every handle, the refused open() and closing every handle with nothing written changed no block")
+    audit.expectNoChange()                              ' a file opened with "w" and closed with nothing written leaves no file
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): no block changed", TRUE)
+
+    groupEnd()
+
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
+
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    if SHARED_DRIVER
+        utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+    else
+        utils.evaluateSubValue(ownGroupEnd(), @"the flash is whole and the unmount and mount change no byte", TRUE)
+
+PRI ownGroupEnd() : bPassed | digestBefore
+' The full tier with this program's own driver instance: check_full() finds no violation, an unmount, can_mount() and a mount change no byte, and check_full() finds none again.
+
+' @returns bPassed - TRUE when every check held
+
+' Local Variables:
+' @local digestBefore - the digest of every block before the unmount
+
+    bPassed := audit.runCheck(TRUE) AND fsck.violation_count() == 0
+    digestBefore := fsck.flash_digest()
+    bPassed := bPassed AND flash.unmount() == flash.SUCCESS
+    bPassed := bPassed AND flash.can_mount()
+    bPassed := bPassed AND flash.mount() == flash.SUCCESS
+    bPassed := bPassed AND audit.runCheck(TRUE) AND fsck.violation_count() == 0
+    bPassed := bPassed AND fsck.flash_digest() == digestBefore
+    audit.auditForget()                                 ' this program's mount() ran on its own driver instance: the audit's chain is the flash as the check above read it
+
 PRI openChecked(pFilename, mode) : HANDLE | errCode
 ' Open a file inside a running test, and check open() returned a handle in the range of handles and error() holds SUCCESS.
 
@@ -194,7 +259,7 @@ PRI openChecked(pFilename, mode) : HANDLE | errCode
 
     HANDLE := flash.open(pFilename, mode)
     errCode := flash.error()
-    utils.evaluateSubValue(isUsableHandle(HANDLE), @"open() returned a handle in the range of handles", TRUE)
+    utils.evaluateSubValue(audit.isUsableHandle(HANDLE), @"open() returned a handle in the range of handles", TRUE)
     utils.evaluateSubStatus(errCode, @"error() after open()", flash.SUCCESS)
 
 PRI closeChecked(HANDLE) | status, errCode
@@ -210,14 +275,6 @@ PRI closeChecked(HANDLE) | status, errCode
     errCode := flash.error()
     utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
     utils.evaluateSubStatus(errCode, @"error() after close()", flash.SUCCESS)
-
-PRI isUsableHandle(HANDLE) : bUsable
-' Tell whether a value is one of the handles open() hands out.
-
-' @param handle - value open() returned
-' @returns bUsable - TRUE when the value is inside the range of handles
-
-    bUsable := HANDLE >= flash.HANDLE_BASE AND HANDLE < flash.HANDLE_BASE + flash.MAX_FILES_OPEN
 
 PRI isNewHandle(slotIdx) : bNew | priorIdx
 ' Tell whether the handle held in a slot differs from the handles held in the slots before it.
@@ -242,33 +299,6 @@ PRI setFillName(slotIdx)
 
     BYTE[@fillFile][FILL_TENS_OFFSET] := "0" + (slotIdx / NAME_DIGIT_RADIX)
     BYTE[@fillFile][FILL_ONES_OFFSET] := "0" + (slotIdx +// NAME_DIGIT_RADIX)
-
-PRI fillPattern() | byteIdx
-' Fill the write buffer with the pattern the round trip writes.
-
-' Local Variables:
-' @local byteIdx - number of the byte being filled
-
-    repeat PATTERN_BYTES with byteIdx
-        BYTE[@writeBuf][byteIdx] := (PATTERN_BASE + byteIdx) & BYTE_MASK
-
-PRI firstMismatch(pFirst, pSecond, byteCount) : mismatchIdx | byteIdx
-' Find the first byte at which two buffers differ.
-
-' @param pFirst - address of the first buffer
-' @param pSecond - address of the second buffer
-' @param byteCount - number of bytes to compare
-' @returns mismatchIdx - offset of the first differing byte, or NO_MISMATCH when the buffers agree
-
-' Local Variables:
-' @local byteIdx - number of the byte being compared
-
-    mismatchIdx := NO_MISMATCH
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        if BYTE[pFirst][byteIdx] <> BYTE[pSecond][byteIdx]
-            mismatchIdx := byteIdx
-            quit
 
 CON { license }
 

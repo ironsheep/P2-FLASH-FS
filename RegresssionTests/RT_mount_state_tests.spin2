@@ -12,7 +12,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 03 DEC 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
 
@@ -64,6 +64,17 @@
   - Before an unmount every entry of the lock election is given the lowest count an earlier mount can
     leave in it.  A mount() from another cog after the unmount must still return.  This case runs last;
     after it the election entries are put back as they are at power-up, and no lock is held.
+  - Every group after the format runs on audited flash.  A race is audited at its join, never while a
+    cog runs: the flash is checked before the workers are released and again once each has returned,
+    and no block may have changed, so the cog whose call was refused, or that found the filesystem
+    mounted already, left nothing behind.  The audit is not made when a worker has not returned in time,
+    because a cog that is stopped inside a call may hold the driver's lock, which would stop the audit's
+    own raw reads; that case fails on the worker, and the run goes on.  Each file a case needs is written
+    inside an audit, the commit of an unmount with a writer open is audited, and each group ends with
+    the full audit.  The first group runs before any format, on whatever the flash holds, and its mount()
+    calls are not audited.  The writes of the format group are not audited, because the opener runs while
+    they are made; the flash its last format leaves is checked at the join to hold a whole filesystem
+    with no file.
 }
 
 CON
@@ -81,6 +92,7 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
     audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
@@ -91,11 +103,12 @@ CON ' ---- Test Geometry ----
     OVERWRITE_BYTES   = 50                                          ' bytes the read-modify-write writer replaces, from the first byte
     CIRC_LIMIT_BYTES  = 1000                                        ' limit of a circular handle, more than any file of the cases holds
     DATA_BUF_BYTES    = BASE_BYTES + FILE_BYTES                     ' bytes the largest file of the cases holds
-    BASE_SEED         = 1                                           ' first data byte of a file written before a case
-    WRITER_SEED       = $40                                         ' first data byte a writer writes
-    BYTE_MASK         = $FF                                         ' keeps a value to one byte
-    NO_SOURCE         = 0                                           ' block image address of a block hook operation that programs no image
-    NO_CYCLE          = 0                                           ' lifecycle of a block hook operation that writes no lifecycle
+    BASE_SEED         = 1                                           ' seed of a file written before a case
+    WRITER_SEED       = $40                                         ' seed of the bytes a writer writes
+    FILE_START        = 0                                           ' file offset of the first byte of a file
+    ONE_BLOCK         = 1                                           ' blocks the read-modify-write writer rewrites
+    CORRUPT_OFFSET    = 0                                           ' offset in the block of the byte the can_mount() case damages
+    NO_BLOCK          = audit.AUDIT_NO_BLOCK                        ' block address of a file the check did not find
     HANDLE_SLOTS      = flash.MAX_FILES_OPEN #> 1                   ' handles the pool cases record as held
     NAME_DIGIT_RADIX  = 10                                          ' radix of the number in the names of the pool files
     POOL_TENS_OFFSET  = 4                                           ' offset of the tens digit in the pool file name
@@ -278,6 +291,8 @@ PUB go() | status, pFailedCall
         status := flash.MOUNT()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
         utils.showChipAndDriverVersion()
@@ -406,6 +421,33 @@ PRI unusedCog(usedCount) : cogNum | candidate, workerIdx, bUsed
             cogNum := candidate
             quit
 
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
+
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI joinEnd(bJoined, pTitle)
+' End the audit of a group at its join: every worker has returned or been stopped, and no call of the group changed a block. An audit is not run while a worker that has not returned may hold the driver's lock, which would stop the audit's own reads.
+
+' @param bJoined - TRUE when every worker returned before the time limit
+' @param pTitle - address of zstring naming the test
+
+    utils.startTest(pTitle)
+    joinCheck(bJoined)
+
+PRI joinCheck(bJoined)
+' End the audit of a test at its join, in the test running: every worker has returned or been stopped, and no call of the test changed a block. The audit is not run while a worker that has not returned may hold the driver's lock.
+
+' @param bJoined - TRUE when every worker returned before the time limit
+
+    utils.evaluateSubValue(bJoined, @"every worker returned, so none can hold the lock", TRUE)
+    if bJoined
+        audit.expectNoChange()
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): no block changed", TRUE)
+    else
+        audit.auditForget()                             ' the flash is left unaudited: a worker that has not returned may hold the lock
+
 PRI testMountedAndNull() | pending, status
 ' mounted() follows mount() and unmount(), and null() changes neither mounted() nor a pending error().
 
@@ -414,6 +456,7 @@ PRI testMountedAndNull() | pending, status
 ' @local status - what unmount() and mount() returned
 
     utils.startTestGroup(@"mounted() and null()")
+    audit.auditBegin()                                  ' the audit runs over the whole group: none of its calls changes a block
 
     utils.startTest(@"mounted() is TRUE after mount()")
     utils.evaluateSubValue(flash.mounted(), @"mounted()", TRUE)
@@ -434,6 +477,9 @@ PRI testMountedAndNull() | pending, status
     mountAndCheck(flash.SUCCESS)
     utils.evaluateSubValue(flash.mounted(), @"mounted()", TRUE)
 
+    joinEnd(TRUE, @"the calls of the group changed no block")
+    groupEnd()
+
 PRI testRemountFromCogs() | status, startedCount, readyCount, doneCount
 ' mount(), unmount() and mount() again from the main cog, then an unmount() and a mount() from another cog.
 
@@ -444,6 +490,7 @@ PRI testRemountFromCogs() | status, startedCount, readyCount, doneCount
 ' @local doneCount - workers whose mount() returned before the time limit
 
     utils.startTestGroup(@"mount, unmount and mount again from the same cog and from another cog")
+    audit.auditBegin()                                  ' the audit is made before the worker is released and after it has returned, never while it runs
 
     utils.startTest(@"unmount() and mount() again from the main cog")
     status := flash.UNMOUNT()
@@ -462,6 +509,9 @@ PRI testRemountFromCogs() | status, startedCount, readyCount, doneCount
     utils.evaluateSubStatus(raceStatus[0], @"mount() of the worker", flash.SUCCESS)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the worker's mount()", TRUE)
 
+    joinEnd(doneCount == SOLO_WORKERS, @"the unmounts and the mounts of the group, from the main cog and from another cog, changed no block")
+    groupEnd()
+
 PRI testCanMount() | bCanMount, status
 ' can_mount() while mounted, on a clean unmounted flash, and on a flash with a block whose CRC does not match.
 
@@ -470,6 +520,7 @@ PRI testCanMount() | bCanMount, status
 ' @local status - what unmount() returned
 
     utils.startTestGroup(@"can_mount()")
+    audit.auditBegin()                                  ' the audit runs over the two cases that change no block
 
     utils.startTest(@"can_mount() is TRUE while the filesystem is mounted")
     bCanMount := flash.can_mount()                      ' a mount() of a mounted filesystem changes no block
@@ -484,31 +535,31 @@ PRI testCanMount() | bCanMount, status
     utils.evaluateSubValue(flash.mounted(), @"the filesystem is still not mounted", FALSE)
     mountAndCheck(flash.SUCCESS)
 
+    joinEnd(TRUE, @"can_mount() on a mounted and on a clean unmounted filesystem changed no block")
+
     setUpCrcBlock()
     corruptCrcBlock()
     repairCrcBlock()
+    groupEnd()
 
-PRI setUpCrcBlock() | bWritten, pBuff, pBuff2
-' Write the one-block file and find its block, as one test; bCrcSetUp tells the later steps whether it worked.
+PRI setUpCrcBlock() | bWritten
+' Write the one-block file inside an audit and find its block, as one test; bCrcSetUp tells the later steps whether it worked.
 
 ' Local Variables:
-' @local bWritten - TRUE when the file was written and closed
-' @local pBuff - buffer of the file's first block the block hook returned
-' @local pBuff2 - buffer of the file's second block, 0 when it has none
+' @local bWritten - TRUE when the file was written and the audit passed
 
-    utils.startTest(@"set up: write a one-block file and find its block")
-    fillPattern(@writeBuf, FILE_BYTES, BASE_SEED)
-    bWritten := writeNewFile(@crcFile, @writeBuf, FILE_BYTES)
-    pBuff, pBuff2, crcHeadAddr, _ := flash.TEST_get4kBlockAndNextAtOffset(@crcFile, 0)
-    bCrcSetUp := bWritten AND pBuff > 0 AND pBuff2 == 0
-    utils.evaluateSubValue(bWritten, @"the file is written", TRUE)
+    utils.startTest(@"set up: write a one-block file, audited, and find its block")
+    bWritten := audit.auditedWrite(@crcFile, FILE_BYTES, BASE_SEED)
+    crcHeadAddr := audit.fileBlock(@crcFile, audit.AUDIT_HEAD_PLACE)
+    bCrcSetUp := bWritten AND crcHeadAddr <> NO_BLOCK AND audit.fileBlock(@crcFile, audit.AUDIT_FIRST_BODY_PLACE) == NO_BLOCK
+    utils.evaluateSubValue(bWritten, @"the file is written and the audit passed", TRUE)
     utils.evaluateSubValue(bCrcSetUp, @"the file has one block", TRUE)
 
 PRI corruptCrcBlock() | status, pBlock, bCanMount
 ' Unmount, clear a reserved bit of the one-block file's block and read it back, then check can_mount() is FALSE, as one test.
 
 ' Local Variables:
-' @local status - what unmount() and the block hook returned
+' @local status - what unmount() and the raw clear returned
 ' @local pBlock - address of the block as read back, or an error code
 ' @local bCanMount - what can_mount() returned
 
@@ -517,9 +568,10 @@ PRI corruptCrcBlock() | status, pBlock, bCanMount
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
     utils.evaluateSubValue(bCrcSetUp, @"the file was set up", TRUE)
     if bCrcSetUp
-        status := flash.TEST_changeBlock(flash.TEST_BLK_CORRUPT, crcHeadAddr, NO_SOURCE, NO_CYCLE)
+        status := flash.raw_clear_bits(crcHeadAddr, CORRUPT_OFFSET, flash.TEST_CORRUPT_BIT)    ' a reserved bit of the first byte, which the block CRC covers
+        audit.auditForget()                             ' the damage changed the flash outside any audit
         utils.evaluateSubStatus(status, @"clear a reserved bit of the block", flash.SUCCESS)
-        pBlock := flash.TEST_readBlock(crcHeadAddr)
+        pBlock := flash.raw_read_block(crcHeadAddr)
         utils.evaluateSubValue(pBlock > 0, @"the block was read back", TRUE)
         if pBlock > 0
             utils.evaluateSubValue((BYTE[pBlock] & flash.TEST_CORRUPT_BIT) == 0, @"the reserved bit of the block is clear", TRUE)
@@ -528,14 +580,25 @@ PRI corruptCrcBlock() | status, pBlock, bCanMount
         utils.evaluateSubValue(flash.mounted(), @"the filesystem is still not mounted", FALSE)
 
 PRI repairCrcBlock() | status, bCanMount
-' mount() cancels the block whose CRC does not match and reports it, then a further can_mount() is TRUE, as one test.
+' mount() cancels the block whose CRC does not match and reports it, audited across it, then a further can_mount() is TRUE, as one test.
 
 ' Local Variables:
-' @local status - what unmount() returned
+' @local status - what auditBeginFaulted() and unmount() returned
 ' @local bCanMount - what can_mount() returned
 
-    utils.startTest(@"mount() removes the block, then can_mount() is TRUE")
-    mountAndCheck(flash.E_BAD_BLOCKS_REMOVED)           ' a block whose CRC does not match is cancelled and reported
+    utils.startTest(@"mount() removes the block, audited across it, then can_mount() is TRUE")
+    utils.evaluateSubValue(bCrcSetUp, @"the file was set up", TRUE)
+    if bCrcSetUp
+        audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
+        audit.addExpect(fsck.V2_BLOCK_CRC, crcHeadAddr)             ' the one violation: the block of the one-block file, whose head it is
+        status := audit.auditBeginFaulted()
+        utils.evaluateSubStatus(status, @"auditBeginFaulted()", flash.SUCCESS)
+        utils.evaluateSubValue(audit.expectViolations(), @"check() finds exactly the damage", TRUE)
+        audit.expectStateRepairs()
+        mountAndCheck(flash.E_BAD_BLOCKS_REMOVED)       ' a block whose CRC does not match is cancelled and reported
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): exactly that block cancelled, nothing else changed", TRUE)
+    else
+        mountAndCheck(flash.E_BAD_BLOCKS_REMOVED)
     utils.evaluateSubValue(flash.exists(@crcFile), @"the file of the removed block is gone", FALSE)
     status := flash.UNMOUNT()
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
@@ -554,23 +617,23 @@ PRI testHandlePool() | modeIdx
     repeat POOL_MODES with modeIdx
         poolModeCase(modeIdx)
     poolRefillCase()
+    groupEnd()
 
 PRI setUpPoolFiles() | slotIdx, bWritten
-' Write a one-block file for each handle, as one test.
+' Write a one-block file for each handle, each inside an audit, as one test.
 
 ' Local Variables:
 ' @local slotIdx - number of the handle the file is for
-' @local bWritten - TRUE when the file was written and closed
+' @local bWritten - TRUE when the file was written and the audit passed
 
-    utils.startTest(@"set up: write a file for each handle")
-    fillPattern(@writeBuf, FILE_BYTES, BASE_SEED)
+    utils.startTest(@"set up: write a file for each handle, each audited")
     repeat flash.MAX_FILES_OPEN with slotIdx
         setPoolName(slotIdx)
-        bWritten := writeNewFile(@poolFile, @writeBuf, FILE_BYTES)
-        utils.evaluateSubValue(bWritten, @"a pool file is written", TRUE)
+        bWritten := audit.auditedWrite(@poolFile, FILE_BYTES, BASE_SEED)
+        utils.evaluateSubValue(bWritten, @"a pool file is written and the audit passed", TRUE)
 
 PRI poolModeCase(modeIdx) | slotIdx, status
-' Open a pool file with every handle in one mode, then close every one, as one test.
+' Open a pool file with every handle in one mode, then close every one, as one test. No mode changes a block but "w" and "w+" closed with nothing written, which delete the file they replace; "w" runs before the files are gone, and "w+" finds none.
 
 ' @param modeIdx - the open mode, one of the POOL_ values
 
@@ -579,14 +642,22 @@ PRI poolModeCase(modeIdx) | slotIdx, status
 ' @local status - what close() returned
 
     utils.startTest(poolModeName(modeIdx))
+    audit.auditBegin()
     repeat flash.MAX_FILES_OPEN with slotIdx
         setPoolName(slotIdx)
         heldHandles[slotIdx] := openPoolMode(@poolFile, modeIdx)
-        utils.evaluateSubValue(isUsableHandle(heldHandles[slotIdx]), @"the open returned a usable handle", TRUE)
+        utils.evaluateSubValue(audit.isUsableHandle(heldHandles[slotIdx]), @"the open returned a usable handle", TRUE)
         utils.evaluateSubValue(isNewHandle(slotIdx), @"the handle differs from the handles already held", TRUE)
     repeat flash.MAX_FILES_OPEN with slotIdx
         status := utils.closeHandle(heldHandles[slotIdx])
         utils.evaluateSubStatus(status, @"close() gives the handle back", flash.SUCCESS)
+    if modeIdx == POOL_WRITE
+        repeat flash.MAX_FILES_OPEN with slotIdx
+            setPoolName(slotIdx)
+            audit.expectFileRemoved(@poolFile)          ' open(,w) of a file that exists, closed with nothing written, deletes it
+    else
+        audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the mode changed exactly what it should", TRUE)
 
 PRI poolRefillCase() | slotIdx, handle, status
 ' Open a file with every handle once more, check one further open finds no handle, then close every one, as one test.
@@ -597,16 +668,19 @@ PRI poolRefillCase() | slotIdx, handle, status
 ' @local status - what close() returned
 
     utils.startTest(@"after every mode, MAX_FILES_OPEN opens succeed again and one more finds no handle")
+    audit.auditBegin()
     repeat flash.MAX_FILES_OPEN with slotIdx
         setPoolName(slotIdx)
         heldHandles[slotIdx] := flash.open(@poolFile, flash.FILEMODE_APPEND)
-        utils.evaluateSubValue(isUsableHandle(heldHandles[slotIdx]), @"open(,a) returned a usable handle", TRUE)
+        utils.evaluateSubValue(audit.isUsableHandle(heldHandles[slotIdx]), @"open(,a) returned a usable handle", TRUE)
         utils.evaluateSubValue(isNewHandle(slotIdx), @"the handle differs from the handles already held", TRUE)
     handle := flash.open(@spareFile, flash.FILEMODE_APPEND)                     ' every handle is in use, so this open finds none
     utils.evaluateSubStatus(handle, @"open(,a) with every handle in use", flash.E_NO_HANDLE)
     repeat flash.MAX_FILES_OPEN with slotIdx
         status := utils.closeHandle(heldHandles[slotIdx])
         utils.evaluateSubStatus(status, @"close() gives the handle back", flash.SUCCESS)
+    audit.expectNoChange()                              ' an open(,a) of a name no file has, closed with nothing written, leaves no file
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): no block changed", TRUE)
 
 PRI testUnmountWriters()
 ' unmount() with a writer of each kind still open, then mount(): every byte the writer wrote is in the file.
@@ -616,9 +690,10 @@ PRI testUnmountWriters()
     unmountWriterCase(@"unmount() with an open(,a) writer of an existing file open", @writerAddFile, WRITER_APPEND)
     unmountWriterCase(@"unmount() with an open(,r+) writer of an existing file open", @writerModFile, WRITER_MODIFY)
     unmountWriterCase(@"unmount() with an open_circular(,a) writer of a new file open", @writerCircFile, WRITER_CIRCULAR)
+    groupEnd()
 
-PRI unmountWriterCase(pTitle, pFilename, writerKind) | bReady, writeCount, handle, writtenCount, status, fileBytes
-' Open one writer and write to it, unmount with it still open, mount, and check the file holds every byte written, as one test.
+PRI unmountWriterCase(pTitle, pFilename, writerKind) | bReady, writeCount, startOffset, handle, writtenCount, status, fileBytes
+' Open one writer and write to it, unmount with it still open, mount, and check the file holds every byte written, as one test; the unmount's commit is audited.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pFilename - address of zstring with the file name
@@ -627,6 +702,7 @@ PRI unmountWriterCase(pTitle, pFilename, writerKind) | bReady, writeCount, handl
 ' Local Variables:
 ' @local bReady - TRUE when the file the writer starts from is in place
 ' @local writeCount - bytes the writer writes
+' @local startOffset - the file offset of the writer's first byte
 ' @local handle - handle of the writer
 ' @local writtenCount - what write() returned
 ' @local status - what unmount() and mount() returned
@@ -635,22 +711,38 @@ PRI unmountWriterCase(pTitle, pFilename, writerKind) | bReady, writeCount, handl
     utils.startTest(pTitle)
     bReady := TRUE
     if writerKind == WRITER_APPEND OR writerKind == WRITER_MODIFY
-        fillPattern(@writeBuf, BASE_BYTES, BASE_SEED)
-        bReady := writeNewFile(pFilename, @writeBuf, BASE_BYTES)
-    utils.evaluateSubValue(bReady, @"the file the writer starts from is in place", TRUE)
+        bReady := audit.auditedWrite(pFilename, BASE_BYTES, BASE_SEED)
+    utils.evaluateSubValue(bReady, @"the file the writer starts from is in place and the audit passed", TRUE)
 
     writeCount := writerKind == WRITER_MODIFY ? OVERWRITE_BYTES : FILE_BYTES
-    fillPattern(@writeBuf, writeCount, WRITER_SEED)
+    startOffset := writerKind == WRITER_APPEND ? BASE_BYTES : FILE_START
+    audit.auditBegin()                                  ' the audit runs from the open of the writer to the mount that follows the unmount
     handle := openWriter(pFilename, writerKind)
     writtenCount := 0
-    if isUsableHandle(handle)
+    if audit.isUsableHandle(handle)
+        audit.steer()                                   ' a free block is named for the block the commit writes
+        audit.patternFill(@writeBuf, startOffset, writeCount, WRITER_SEED)
         writtenCount := flash.write(handle, @writeBuf, writeCount)
-    utils.evaluateSubValue(isUsableHandle(handle), @"the writer opened", TRUE)
+    utils.evaluateSubValue(audit.isUsableHandle(handle), @"the writer opened", TRUE)
     utils.evaluateSubValue(writtenCount, @"bytes write() took", writeCount)
 
+    audit.steer()                                       ' the commit of the unmount takes the block named
     status := flash.UNMOUNT()                           ' the writer is still open
+    audit.unsteer()
     utils.evaluateSubStatus(status, @"unmount() with the writer open", flash.SUCCESS)
     mountAndCheck(flash.SUCCESS)
+    utils.releaseHandle(handle)                         ' the unmount closed the writer's handle
+
+    case writerKind
+        WRITER_APPEND:
+            audit.expectAppended(pFilename, WRITER_SEED, BASE_BYTES, FILE_BYTES)
+        WRITER_MODIFY:
+            audit.expectRun(FILE_START, BASE_BYTES, BASE_SEED)
+            audit.expectRun(FILE_START, OVERWRITE_BYTES, WRITER_SEED)               ' the later run replaces the bytes of the earlier
+            audit.expectBlocksRewritten(pFilename, ONE_BLOCK)
+        other:
+            audit.expectNewFile(pFilename, WRITER_SEED, FILE_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the commit of the unmount changed exactly what the writer wrote", TRUE)
 
     fileBytes := expectWriterFile(writerKind)
     utils.evaluateSubValue(flash.file_size(pFilename), @"file_size() after the mount", fileBytes)
@@ -677,15 +769,15 @@ PRI expectWriterFile(writerKind) : fileBytes
 
     case writerKind
         WRITER_APPEND:
-            fillPattern(@expectBuf, BASE_BYTES, BASE_SEED)
-            fillPattern(@expectBuf + BASE_BYTES, FILE_BYTES, WRITER_SEED)
+            audit.patternFill(@expectBuf, FILE_START, BASE_BYTES, BASE_SEED)
+            audit.patternFill(@expectBuf + BASE_BYTES, BASE_BYTES, FILE_BYTES, WRITER_SEED)
             fileBytes := BASE_BYTES + FILE_BYTES
         WRITER_MODIFY:
-            fillPattern(@expectBuf, BASE_BYTES, BASE_SEED)
-            fillPattern(@expectBuf, OVERWRITE_BYTES, WRITER_SEED)
+            audit.patternFill(@expectBuf, FILE_START, BASE_BYTES, BASE_SEED)
+            audit.patternFill(@expectBuf, FILE_START, OVERWRITE_BYTES, WRITER_SEED)
             fileBytes := BASE_BYTES
         other:
-            fillPattern(@expectBuf, FILE_BYTES, WRITER_SEED)
+            audit.patternFill(@expectBuf, FILE_START, FILE_BYTES, WRITER_SEED)
             fileBytes := FILE_BYTES
 
 PRI testHandleReuse()
@@ -719,7 +811,7 @@ PRI reuseCase(pTitle, dropKind, staleKind, reuseKind) | bReady, staleHandle, bDr
     bReady := prepareFlash()
     if bReady
         staleHandle := openStaleHandle(staleKind)
-        if isUsableHandle(staleHandle)
+        if audit.isUsableHandle(staleHandle)
             if dropKind == DROP_FAULT
                 bDropped := dropByFault(staleHandle)
             else
@@ -808,13 +900,13 @@ PRI openStaleHandle(staleKind) : handle | bFillers, writeCount, seekPos
     case staleKind
         STALE_WRITE:
             handle := flash.open(@reuseTargetName, flash.FILEMODE_READ_EXTENDED)
-            if isUsableHandle(handle)
+            if audit.isUsableHandle(handle)
                 BYTE[@staleByte] := audit.patternByte(REUSE_FILE_START, REUSE_TARGET_SEED)             ' the byte the file holds, so the rewrite changes no data
                 writeCount := flash.write(handle, @staleByte, REUSE_ONE_BYTE)
                 utils.evaluateSubValue(writeCount, @"write() of the first byte of the file", REUSE_ONE_BYTE)
         STALE_SEEK:
             handle := flash.open(@reuseTargetName, flash.FILEMODE_READ)
-            if isUsableHandle(handle)
+            if audit.isUsableHandle(handle)
                 seekPos := flash.seek(handle, REUSE_SEEK_POS, flash.SK_FILE_START)
                 utils.evaluateSubValue(seekPos, @"seek() into the file", REUSE_SEEK_POS)
         other:
@@ -952,24 +1044,22 @@ PRI testConcurrentMount()
     setUpRace()
     soloMountCase()
     raceCase()
+    groupEnd()
 
-PRI setUpRace() | bWritten, pBuff, pBuff2, stateBits, status
-' Write the one-block file the sampler watches, find its head block and its table state, then unmount, as one test.
+PRI setUpRace() | bWritten, stateBits, status
+' Write the one-block file the sampler watches inside an audit, find its head block and its table state, then unmount, as one test.
 
 ' Local Variables:
-' @local bWritten - TRUE when the file was written and closed
-' @local pBuff - buffer of the file's first block the block hook returned
-' @local pBuff2 - buffer of the file's second block, 0 when it has none
+' @local bWritten - TRUE when the file was written and the audit passed
 ' @local stateBits - table state of the head block while mounted
 ' @local status - what unmount() returned
 
-    utils.startTest(@"set up: write a one-block file, find its head block, then unmount")
-    fillPattern(@writeBuf, FILE_BYTES, BASE_SEED)
-    bWritten := writeNewFile(@raceFile, @writeBuf, FILE_BYTES)
-    pBuff, pBuff2, raceHeadAddr, _ := flash.TEST_get4kBlockAndNextAtOffset(@raceFile, 0)
-    stateBits := flash.TEST_blockStateOf(raceHeadAddr)
-    utils.evaluateSubValue(bWritten, @"the file is written", TRUE)
-    utils.evaluateSubValue(pBuff > 0 AND pBuff2 == 0, @"the file has one block", TRUE)
+    utils.startTest(@"set up: write a one-block file, audited, find its head block, then unmount")
+    bWritten := audit.auditedWrite(@raceFile, FILE_BYTES, BASE_SEED)
+    raceHeadAddr := audit.fileBlock(@raceFile, audit.AUDIT_HEAD_PLACE)
+    stateBits := flash.TEST_blockStateOf(raceHeadAddr)                          ' the sampler reads this very table entry
+    utils.evaluateSubValue(bWritten, @"the file is written and the audit passed", TRUE)
+    utils.evaluateSubValue(raceHeadAddr <> NO_BLOCK AND audit.fileBlock(@raceFile, audit.AUDIT_FIRST_BODY_PLACE) == NO_BLOCK, @"the file has one block", TRUE)
     utils.evaluateSubValue(stateBits, @"table state of its head block while mounted", flash.B_HEAD)
     status := flash.UNMOUNT()
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
@@ -985,6 +1075,7 @@ PRI soloMountCase() | startedCount, readyCount, doneCount, bLeftAny
 ' @local bLeftAny - TRUE when a sample of the head block's entry was not B_HEAD
 
     utils.startTest(@"the table sampler sees one mount() from another cog build the tables")
+    audit.auditBegin()                                                          ' the flash is audited before the worker is released and after it has returned
     flash.TEST_setElectionCounts(flash.TEST_COUNT_UNSET)                        ' a lock election, if one runs, is as at power-up, so the worker wins it
     startedCount, readyCount, doneCount, bLeftAny, _ := runMountWorkers(SOLO_WORKERS, NEWCOG)
     utils.evaluateSubValue(startedCount, @"worker cogs started", SOLO_WORKERS)
@@ -994,6 +1085,7 @@ PRI soloMountCase() | startedCount, readyCount, doneCount, bLeftAny
     utils.evaluateSubValue(bLeftAny, @"the head block's entry changed while the tables were built", TRUE)
     utils.evaluateSubValue(flash.TEST_blockStateOf(raceHeadAddr), @"table state of the head block after the mount", flash.B_HEAD)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the worker's mount()", TRUE)
+    joinCheck(doneCount == SOLO_WORKERS)
 
 PRI raceCase() | status, startedCount, readyCount, doneCount, bLeftAfterFirst, workerIdx
 ' Two cogs released together call mount() after an unmount, both finding it not mounted: only one may build the tables, as one test.
@@ -1007,6 +1099,7 @@ PRI raceCase() | status, startedCount, readyCount, doneCount, bLeftAfterFirst, w
 ' @local workerIdx - number of the worker whose status is checked
 
     utils.startTest(@"two cogs released together call mount(): the tables are built once")
+    audit.auditBegin()                                                          ' the flash is audited before the workers are released and after both have returned
     status := flash.UNMOUNT()
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
     flash.TEST_setElectionCounts(flash.TEST_COUNT_UNSET)                        ' a lock election, if one runs, is as at power-up, so one of the two wins it
@@ -1020,6 +1113,7 @@ PRI raceCase() | status, startedCount, readyCount, doneCount, bLeftAfterFirst, w
     utils.evaluateSubValue(bLeftAfterFirst, @"the head block's entry changed after the first mount() returned", FALSE)
     utils.evaluateSubValue(flash.TEST_blockStateOf(raceHeadAddr), @"table state of the head block after both mounts", flash.B_HEAD)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the workers' mount()", TRUE)
+    joinCheck(doneCount == RACE_WORKERS)                ' the loser of the race refused nothing and changed nothing: the flash is as it was
 
 PRI testUnmountWithWaiters() | status, startedCount, callingCount, unmountStatus, doneCount, workerIdx
 ' unmount() while every other cog waits for the lock in a different locked method: each waiter returns E_NOT_MOUNTED.
@@ -1035,6 +1129,7 @@ PRI testUnmountWithWaiters() | status, startedCount, callingCount, unmountStatus
     utils.startTestGroup(@"unmount() while every other cog waits for the lock")
     utils.startTest(@"unmount() while seven cogs wait for the lock: each waiter returns E_NOT_MOUNTED and none hangs")
     dirBlockId := 0
+    audit.auditBegin()                                  ' the flash is audited before the lock is taken and after every waiter has returned
     status := flash.TEST_holdLock()                     ' the main cog holds the lock, so each waiter's call stops at it
     utils.evaluateSubStatus(status, @"the main cog takes the driver's lock", flash.SUCCESS)
     startedCount, callingCount, unmountStatus, doneCount := runLockWaiters()
@@ -1047,6 +1142,8 @@ PRI testUnmountWithWaiters() | status, startedCount, callingCount, unmountStatus
         utils.evaluateSubStatus(raceStatus[workerIdx], @"error() a waiter's call left", flash.E_NOT_MOUNTED)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the waiters returned", FALSE)
     mountAndCheck(flash.SUCCESS)
+    joinCheck(doneCount == LOCK_WAITERS)                ' each waiter's call was refused with E_NOT_MOUNTED and changed nothing
+    groupEnd()
 
 PRI testFormatWhileOpening() | roundIdx, bEnded
 ' format() from the main cog while another cog loops on open() of a file that exists before each format, as one test.
@@ -1083,6 +1180,18 @@ PRI testFormatWhileOpening() | roundIdx, bEnded
         DEBUG("* the last such open() returned ", sdec_(openerHalfValue))
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the last format", TRUE)
 
+    ' the opener has returned: the flash is read at the join, never while it runs. format() erases every block and the format
+    ' file each round wrote is gone, so the join finds a whole filesystem that holds no file
+    audit.auditForget()                                 ' every format() changed every block outside any audit
+    audit.steerReset()
+    utils.startTest(@"after the last format the flash holds a whole filesystem with no file")
+    utils.evaluateSubValue(bEnded, @"the opener returned, so it cannot hold the lock", TRUE)
+    if bEnded
+        utils.evaluateSubValue(audit.runCheck(TRUE), @"check_full() read every block", TRUE)
+        utils.evaluateSubValue(fsck.violation_count(), @"violations the check found", 0)
+        utils.evaluateSubValue(fsck.file_count(), @"files on the flash", 0)
+    groupEnd()
+
 PRI formatRound() | bWritten, priorOpened, status
 ' Write the format file, let the opener open it, hold the opener, take the lock, release the opener into a call that stops
 ' at the lock, then format; wait until a call begun after format() returned has returned.
@@ -1093,8 +1202,8 @@ PRI formatRound() | bWritten, priorOpened, status
 ' @local status - what the lock hook and format() returned
 
     priorOpened := openerOpened
-    fillPattern(@writeBuf, FILE_BYTES, BASE_SEED)
-    bWritten := writeNewFile(@formatFile, @writeBuf, FILE_BYTES)
+    audit.patternFill(@writeBuf, FILE_START, FILE_BYTES, BASE_SEED)
+    bWritten := writeNewFile(@formatFile, @writeBuf, FILE_BYTES)                ' not audited: the opener runs, and no audit is made while a cog races; the format below erases the file
     utils.evaluateSubValue(bWritten, @"the format file is written", TRUE)
     ' the opener is given a handle to the file before the format, so a call that ran on the old tables would return one
     utils.evaluateSubValue(waitForChange(@openerOpened, priorOpened, WORKER_WAIT_MS), @"the opener opened the file before the format", TRUE)
@@ -1127,6 +1236,7 @@ PRI testMountFromOtherCog() | status, startedCount, readyCount, doneCount
 
     utils.startTestGroup(@"mount() from another cog after an unmount")
     utils.startTest(@"mount() from another cog after an unmount returns")
+    audit.auditBegin()                                                          ' the flash is audited before the worker is released and after it has returned
     flash.TEST_setElectionCounts(flash.TEST_COUNT_LOWEST)                       ' every entry holds the lowest count an earlier mount can leave in it
     status := flash.UNMOUNT()
     utils.evaluateSubStatus(status, @"unmount() from the main cog", flash.SUCCESS)
@@ -1137,6 +1247,8 @@ PRI testMountFromOtherCog() | status, startedCount, readyCount, doneCount
     utils.evaluateSubStatus(raceStatus[0], @"mount() of the worker", flash.SUCCESS)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the worker's mount()", TRUE)
     flash.TEST_setElectionCounts(flash.TEST_COUNT_UNSET)                        ' leave the election as it is at power-up
+    joinCheck(doneCount == SOLO_WORKERS)
+    groupEnd()
 
 PRI runMountWorkers(workerCount, firstCog) : startedCount, readyCount, doneCount, bLeftAny, bLeftAfterFirst | workerIdx, waitLimit, bLeft
 ' Start worker cogs that each call mount() once, release them together, and sample the head block's table entry until every
@@ -1259,7 +1371,7 @@ PRI openerWorker() | callPhase, handle
             if callPhase == PHASE_FORMATTING
                 openerArmed := TRUE
             handle := flash.open(@formatFile, flash.FILEMODE_READ)
-            if isUsableHandle(handle)
+            if audit.isUsableHandle(handle)
                 flash.close(handle)                     ' a format abandons the handle, so this close may find it free already
             if callPhase == PHASE_FORMATTING
                 openerJudged++
@@ -1270,7 +1382,7 @@ PRI openerWorker() | callPhase, handle
                     openerHalfValue := handle
             elseif callPhase == PHASE_FORMATTED
                 openerSawAfter := TRUE
-            elseif isUsableHandle(handle)
+            elseif audit.isUsableHandle(handle)
                 openerOpened++
     openerDone := TRUE
 
@@ -1446,14 +1558,6 @@ PRI setPoolName(slotIdx)
     BYTE[@poolFile][POOL_TENS_OFFSET] := "0" + (slotIdx / NAME_DIGIT_RADIX)
     BYTE[@poolFile][POOL_ONES_OFFSET] := "0" + (slotIdx +// NAME_DIGIT_RADIX)
 
-PRI isUsableHandle(handle) : bUsable
-' Tell whether a value is one of the handles open() hands out.
-
-' @param handle - value open() returned
-' @returns bUsable - TRUE when the value is inside the range of handles
-
-    bUsable := handle >= utils.FIRST_HANDLE AND handle < utils.FIRST_HANDLE + flash.MAX_FILES_OPEN
-
 PRI isNewHandle(slotIdx) : bNew | priorIdx
 ' Tell whether the handle held in a slot differs from the handles held in the slots before it.
 
@@ -1485,7 +1589,7 @@ PRI writeNewFile(pFilename, pBuffer, byteCount) : bWritten | handle, writeCount,
 
     bWritten := FALSE
     handle := flash.open(pFilename, flash.FILEMODE_WRITE)
-    if isUsableHandle(handle)
+    if audit.isUsableHandle(handle)
         writeCount := flash.write(handle, pBuffer, byteCount)
         status := utils.closeHandle(handle)
         bWritten := writeCount == byteCount AND status == flash.SUCCESS
@@ -1506,7 +1610,7 @@ PRI fileHolds(pFilename, byteCount) : bHolds | handle, readCount, byteIdx
     if flash.file_size(pFilename) == byteCount
         bytefill(@readBuf, 0, DATA_BUF_BYTES)
         handle := flash.open(pFilename, flash.FILEMODE_READ)
-        if isUsableHandle(handle)
+        if audit.isUsableHandle(handle)
             readCount := flash.read(handle, @readBuf, byteCount)
             utils.closeHandle(handle)
             bHolds := readCount == byteCount
@@ -1515,20 +1619,6 @@ PRI fileHolds(pFilename, byteCount) : bHolds | handle, readCount, byteIdx
                 if readBuf[byteIdx] <> expectBuf[byteIdx]
                     bHolds := FALSE
                     quit
-
-PRI fillPattern(pDest, byteCount, seed) | byteIdx
-' Fill a buffer with the pattern of the cases: each byte is the seed plus its offset, kept to one byte.
-
-' @param pDest - address of the buffer to fill
-' @param byteCount - bytes to fill
-' @param seed - value of the first byte
-
-' Local Variables:
-' @local byteIdx - offset of the byte being filled
-
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        BYTE[pDest][byteIdx] := (seed + byteIdx) & BYTE_MASK
 
 CON { license }
 

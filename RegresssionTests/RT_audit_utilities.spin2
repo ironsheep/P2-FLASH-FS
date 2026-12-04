@@ -301,10 +301,11 @@ CON ' ---- Expectations ----
     '  KIND_REPAIR           - expectRepair()
     '  KIND_DAMAGED          - expectDamaged()
     '  KIND_TRIMMED          - expectTrimmed()
+    '  KIND_FORK_CANCELLED   - expectForkCancelled()
     #0, KIND_NONE, KIND_NEW_FILE, KIND_FILE_UNCHANGED, KIND_FILE_REPLACED, KIND_APPENDED, KIND_FILE_REMOVED
     KIND_RENAMED, KIND_BLOCKS_REWRITTEN, KIND_MOVED, KIND_NO_CHANGE, KIND_OPEN_WRITER, KIND_REPAIR, KIND_DAMAGED
-    KIND_TRIMMED
-    KIND_LAST = KIND_TRIMMED                                        ' the highest kind
+    KIND_TRIMMED, KIND_FORK_CANCELLED
+    KIND_LAST = KIND_FORK_CANCELLED                                 ' the highest kind
 
     AUDIT_MAX_EXPECTATIONS = 16                                     ' expectations one audit holds; more fail the audit
     AUDIT_MAX_RUNS         = 128                                    ' data runs one audit holds; more fail the audit
@@ -415,7 +416,7 @@ DAT ' ---- Expectation Names ----
 
     ' The name of each kind of expectation, indexed by kind; the last entry names a value that is no kind
     kindTexts           LONG    @textNone, @textNewFile, @textUnchanged, @textReplaced, @textAppended, @textRemoved
-                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textTrimmed, @textNotKind
+                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textTrimmed, @textForkCancelled, @textNotKind
 
     textNone            BYTE    "no expectation", 0
     textNewFile         BYTE    "expectNewFile()", 0
@@ -431,6 +432,7 @@ DAT ' ---- Expectation Names ----
     textRepair          BYTE    "expectRepair()", 0
     textDamaged         BYTE    "expectDamaged()", 0
     textTrimmed         BYTE    "expectTrimmed()", 0
+    textForkCancelled   BYTE    "expectForkCancelled()", 0
     textNotKind         BYTE    "not an expectation", 0
 
 DAT ' ---- The Ring ----
@@ -636,6 +638,19 @@ PUB expectTrimmed(pName, seed, oldLength, addLength, limit, startOffset) | entry
     if entryIdx < AUDIT_MAX_EXPECTATIONS
         expectLimits[entryIdx] := limit
         expectStarts[entryIdx] := startOffset
+
+PUB expectForkCancelled(pName)
+'' Expect a writer's uncommitted blocks cancelled and the file as at its last commit, as a close() that finds
+'' no free block for the last block leaves them (THEOPSv2.md, "Behavior: Writing, Overwriting, Appending"):
+'' the file of the name, or no file of it when it was new, exactly as at the begin, and each block that
+'' changed and was free at the begin (or whose block a move took away) cancelled and holding no active ID but
+'' the committed one the writer copied. A writer with nothing programmed leaves no cancelled block, and any
+'' other block that changed is a finding of the audit, as with every expectation. It names no bytes and takes
+'' no runs
+''
+'' @param pName - address of zstring with the file name
+
+    recordExpectation(KIND_FORK_CANCELLED, pName, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, AUDIT_NO_COUNT, AUDIT_NO_COUNT)
 
 PUB expectFileRemoved(pName)
 '' Expect a file deleted: every block of it cancelled
@@ -1815,6 +1830,8 @@ PRI checkExpectations() | entryIdx, pName, pOtherName, declaredMoves
                     auditDamaged(entryIdx)
                 KIND_TRIMMED:
                     auditTrimmed(entryIdx, pName)
+                KIND_FORK_CANCELLED:
+                    auditForkCancelled(entryIdx, pName)
     contextText := kindText(KIND_MOVED)
     checkMoves(declaredMoves)
     accountCopies()
@@ -1844,6 +1861,40 @@ PRI auditNewFile(entryIdx, pName) | byteCount, headAddr, blockCnt, byteCnt, snap
     if headAddr <> AUDIT_NO_BLOCK
         blockCnt, byteCnt, _, _ := walkFile(entryIdx, KIND_NEW_FILE, pName, headAddr, AUDIT_NO_COUNT, AUDIT_NO_COUNT)
         checkLength(pName, blockCnt, byteCnt, byteCount)
+
+PRI auditForkCancelled(entryIdx, pName) | snapHead, blockAddr, blockId, activeAddr, bFreeBefore
+' Prove a writer's blocks cancelled: the file of the name unchanged, or absent when it had none at the begin, and every block that changed, was free before and is cancelled now holding no active ID but the committed block of it the writer copied.
+
+' @param entryIdx - the expectation
+' @param pName - address of zstring with its name
+
+' Local Variables:
+' @local snapHead - the head of a file of the name at the begin, or AUDIT_NO_BLOCK
+' @local blockAddr - the block taken
+' @local blockId - its ThisID
+' @local activeAddr - the block that holds that ID now, or AUDIT_NO_ADDR
+' @local bFreeBefore - TRUE when the block was free at the begin, or a move took its block away
+
+    snapHead, _, _ := snapshotFindFile(pName)
+    if snapHead == AUDIT_NO_BLOCK
+        if fsck.find_file(pName) >= 0
+            noteFinding(@"the name had no file at the begin: a file of it is on the flash", AUDIT_NO_BLOCK, pName)
+    else
+        auditUnchanged(entryIdx, pName)
+    repeat flash.BLOCKS with blockAddr
+        if accountedMarks[blockAddr] == AUDIT_MARK_NONE and fsck.block_differs(@snapshotImage, blockAddr)
+            blockId := formatId(fsck.block_first_long(blockAddr))
+            if fsck.block_class(blockAddr) == fsck.CLASS_CANCELLED
+                bFreeBefore := beforeClass(blockAddr) <> fsck.CLASS_ACTIVE
+                if bFreeBefore == FALSE
+                    activeAddr := idMapNow[formatId(beforeFirst(blockAddr))]
+                    bFreeBefore := activeAddr <> AUDIT_NO_ADDR and activeAddr <> blockAddr and isMovedCopy(activeAddr)
+                if bFreeBefore
+                    activeAddr := idMapNow[blockId]
+                    if activeAddr == AUDIT_NO_ADDR or activeAddr == idMapBefore[blockId]
+                        accountedMarks[blockAddr] := AUDIT_MARK_ACCOUNTED
+                    else
+                        noteFinding(@"a block of the writer is cancelled but an active block other than the committed one holds its ID", blockAddr, pName)
 
 PRI headOf(pName) : headAddr | fileIdx
 ' Find the head of a file now with the checker's find_file(), noting a finding when it is not on the flash.

@@ -1,14 +1,32 @@
 '' =================================================================================================
 ''
 ''   File....... RT_mount_handle_basics_tests.spin2
-''   Purpose.... This object exercises the flash filesystem basic out-of-order-op detection
+''   Purpose.... This object exercises the flash filesystem basic out-of-order-op detection: every
+''               call made before the first mount() is refused and changes no byte of the flash, the
+''               three raw block methods refuse a block or an offset outside the filesystem and send
+''               nothing to the flash, and every call made with no handle left or with a handle that
+''               is no handle is refused and changes no block on the audited flash
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 19 DEC 2023
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
+
+{ The first group runs before any mount(), with the driver in the state it has at power-up: no cog has
+  created its lock.  The flash is read whole before the first call and after the last, through a second
+  driver instance of this program that has a lock of its own, so that reading it leaves the driver
+  under test as it was.  A flash can only have bits cleared by a program and be set again by an erase,
+  and no refused call erases, so the digest of every block being the same after all the calls shows
+  that no call changed a byte.  The group ends with the raw block methods, whose documented
+  behavior is that they work whether or not the filesystem is mounted, and refuse a block outside
+  0..BLOCKS-1 and an offset outside the block with E_TEST_BAD_BLOCK_ARG, sending nothing to the flash.
+
+  The later groups run on the audited flash: after a format() the opens and the closes with nothing
+  written change no block, and each call made with a handle that is no handle is audited as a call
+  that changes no block.  Each group that runs on the audited flash ends with the full audit.
+}
 
 CON
 
@@ -25,7 +43,26 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    reader      : "flash_fs" | HANDLE_BASE = 1                      ' a second instance with a lock of its own: it reads the flash while the driver under test has made no call
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
+
+CON ' ---- Test Geometry ----
+
+    BAD_HANDLE_VALUE  = $1234                                       ' a value that is no handle
+    NAME_BYTES        = flash.FILENAME_SIZE + 1                     ' bytes of the name buffer directory() fills
+    CIRC_LIMIT_BYTES  = 8192                                        ' limit the circular opens are given
+    READ_COUNT        = 6                                           ' bytes the read calls ask for
+    SEEK_POSITION     = 25                                          ' position the seek calls ask for
+    BELOW_FIRST_BLOCK = -1                                          ' a block address below the filesystem
+    PAST_LAST_BLOCK   = flash.BLOCKS                                ' the block address one past the filesystem
+    BELOW_FIRST_BYTE  = -1                                          ' an offset below the block
+    PAST_LAST_BYTE    = flash.BLOCK_SIZE                            ' the offset one past the block
+    FIRST_BLOCK_ADDR  = 0                                           ' the first block of the filesystem
+    CLEAR_ONE_BIT     = $01                                         ' the mask the raw_clear_bits() refusals are given
+    DIGEST_SEED       = $FFFF_FFFF                                  ' start of the digest of the flash
+    DIGEST_UNREAD     = 0                                           ' the digest of a flash a block of which could not be read
 
 DAT
 
@@ -33,36 +70,48 @@ DAT
     testfile2       BYTE    "otherTest.bin", 0
     testfile3       BYTE    "yetAnotherTest.bin", 0
 
-    usedBlocks      LONG    0
-    freeBlocks      LONG    0
-    fileCount       LONG    0
-    handle          LONG    0
-    handle1         LONG    0
-    noHandle        LONG    0
-    closeResult     LONG    0
-    badHandle       LONG    0
-    status          LONG    0
-    desiredId       LONG    0
-    fileSize        LONG    0
-    rdCount         LONG    0
-    rdValue         LONG    0
-    snHi            LONG    0
-    snLo            LONG    0
-    endPosition     LONG    0
-    writeLength     LONG    0
-    filename        BYTE    0[127+1]
-    pBlock          LONG    0
-    pBlock2         LONG    0
-    blkAddr1        LONG    0
-    blkAddr2        LONG    0
-    sigCount        LONG    0
-    sigBuffer       LONG    0[utils.SIG_BUFFER_LONGS]
+    desiredId       LONG    0                                       ' block ID directory() continues from
+    fileSize        LONG    0                                       ' size of the file directory() found
+    digestBefore    LONG    0                                       ' the digest of the flash before the unmounted calls
+    filename        BYTE    0[NAME_BYTES]                           ' the name directory() reports and the read calls fill
+    rawImage        BYTE    0[flash.BLOCK_SIZE]                     ' the image raw_write_block() is given and must not write
 
 PUB go()
+'' Run every check, then show the result.
+''
+
     utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
-    ' Ensure all handle calls fail before mounted
+    testUnmounted()
+    testNoHandles()
+    testBadHandle()
+
+    DEBUG("* Test Complete")
+    utils.ShowTestResult(@"RT_mount_handle_basics_tests")
+
+PRI testUnmounted() | status, snHi, snLo, usedBlocks, freeBlocks, fileCount, badHandle, endPosition, writeLength, rdValue, rdCount, pBuffer
+' Ensure all handle calls fail before mounted, and that the raw block methods refuse what they must and send nothing to the flash.
+
+' Local Variables:
+' @local status - what the call returned
+' @local snHi - high long of the serial number
+' @local snLo - low long of the serial number
+' @local usedBlocks - first value stats() returned
+' @local freeBlocks - second value stats() returned
+' @local fileCount - third value stats() returned
+' @local badHandle - the value that is no handle
+' @local endPosition - what seek() returned
+' @local writeLength - what write() returned
+' @local rdValue - what a read call returned
+' @local rdCount - what read() or rd_str() returned
+' @local pBuffer - what raw_read_block() returned
+
     utils.startTestGroup(@"Attempting things while not mounted")
+
+    utils.startTest(@"the flash is read whole before any call")
+    digestBefore := flashDigest()
+    utils.evaluateSubValue(digestBefore <> DIGEST_UNREAD, @"every block of the flash was read", TRUE)
+
     utils.startTest(@"Unmount()")
     status := flash.unmount()
     utils.evaluateResultNegError(status, flash.E_NOT_MOUNTED)
@@ -82,7 +131,7 @@ PUB go()
     utils.evaluateResultNegError(status, flash.E_NOT_MOUNTED)
 
     utils.startTest(@"open_circular()")
-    status := flash.open_circular(@testfile2, "r", 8192)
+    status := flash.open_circular(@testfile2, "r", CIRC_LIMIT_BYTES)
     utils.evaluateResultNegError(status, flash.E_NOT_MOUNTED)
 
     utils.startTest(@"rename()")
@@ -96,7 +145,7 @@ PUB go()
     utils.startTest(@"exists()")
     utils.setCheckCountPerTest(2)
     status := flash.exists(@testfile)
-    utils.evaluateSubValue(status, @"exists()", false)
+    utils.evaluateSubValue(status, @"exists()", FALSE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"exists()", flash.E_NOT_MOUNTED)
 
@@ -119,7 +168,7 @@ PUB go()
     status := flash.error()
     utils.evaluateSubStatus(status, @"stats()", flash.E_NOT_MOUNTED)
 
-    badHandle := $1234                                  ' ignored when filesystem not mounted
+    badHandle := BAD_HANDLE_VALUE                       ' ignored when filesystem not mounted
 
     utils.startTest(@"flush()")
     status := flash.flush(badHandle)
@@ -140,7 +189,7 @@ PUB go()
     utils.evaluateSubStatus(status, @"create_file()", flash.E_NOT_MOUNTED)
 
     utils.startTest(@"seek()")
-    endPosition := flash.seek(badHandle, 25, flash.SK_FILE_START)
+    endPosition := flash.seek(badHandle, SEEK_POSITION, flash.SK_FILE_START)
     utils.evaluateSubStatus(endPosition, @"seek()", flash.E_NOT_MOUNTED)
     status := flash.error()
     utils.evaluateSubStatus(status, @"seek()", flash.E_NOT_MOUNTED)
@@ -176,7 +225,7 @@ PUB go()
     utils.evaluateSubStatus(status, @"wr_str()", flash.E_NOT_MOUNTED)
 
     utils.startTest(@"read()")
-    rdCount := flash.read(badHandle, @filename, 6)
+    rdCount := flash.read(badHandle, @filename, READ_COUNT)
     utils.evaluateSubStatus(rdCount, @"read()", 0)
     status := flash.error()
     utils.evaluateSubStatus(status, @"read()", flash.E_NOT_MOUNTED)
@@ -200,53 +249,76 @@ PUB go()
     utils.evaluateSubStatus(status, @"rd_long()", flash.E_NOT_MOUNTED)
 
     utils.startTest(@"rd_str()")
-    rdCount := flash.rd_str(badHandle, @filename, 127+1)
+    rdCount := flash.rd_str(badHandle, @filename, NAME_BYTES)
     utils.evaluateSubStatus(rdCount, @"rd_str()", 0)
     status := flash.error()
     utils.evaluateSubStatus(status, @"rd_str()", flash.E_NOT_MOUNTED)
 
-    ' the test hooks read the driver's tables, so each must refuse to run while not mounted
-    utils.startTest(@"TEST_getHead4kBlock()")
-    pBlock := flash.TEST_getHead4kBlock(@testfile)
-    utils.evaluateSubStatus(pBlock, @"TEST_getHead4kBlock()", flash.E_NOT_MOUNTED)
+    ' the raw block methods read and program the flash directly and use none of the driver's tables, so they
+    ' work with the filesystem not mounted and refuse a block or an offset outside the filesystem or the block
+    utils.startTest(@"raw_read_block() of a block below the filesystem")
+    pBuffer := flash.raw_read_block(BELOW_FIRST_BLOCK)
+    utils.evaluateSubStatus(pBuffer, @"raw_read_block()", flash.E_TEST_BAD_BLOCK_ARG)
     status := flash.error()
-    utils.evaluateSubStatus(status, @"TEST_getHead4kBlock()", flash.E_NOT_MOUNTED)
+    utils.evaluateSubStatus(status, @"raw_read_block()", flash.E_TEST_BAD_BLOCK_ARG)
 
-    utils.startTest(@"TEST_get4kBlockAndNextAtOffset()")
-    pBlock, pBlock2, blkAddr1, blkAddr2 := flash.TEST_get4kBlockAndNextAtOffset(@testfile, 0)
-    utils.evaluateSubValue(pBlock, @"TEST_get4kBlockAndNextAtOffset()", 0)
+    utils.startTest(@"raw_read_block() of the block one past the filesystem")
+    pBuffer := flash.raw_read_block(PAST_LAST_BLOCK)
+    utils.evaluateSubStatus(pBuffer, @"raw_read_block()", flash.E_TEST_BAD_BLOCK_ARG)
     status := flash.error()
-    utils.evaluateSubStatus(status, @"TEST_get4kBlockAndNextAtOffset()", flash.E_NOT_MOUNTED)
+    utils.evaluateSubStatus(status, @"raw_read_block()", flash.E_TEST_BAD_BLOCK_ARG)
 
-    utils.startTest(@"TEST_getTail4kBlock()")
-    pBlock := flash.TEST_getTail4kBlock(@testfile)
-    utils.evaluateSubStatus(pBlock, @"TEST_getTail4kBlock()", flash.E_NOT_MOUNTED)
-    status := flash.error()
-    utils.evaluateSubStatus(status, @"TEST_getTail4kBlock()", flash.E_NOT_MOUNTED)
+    utils.startTest(@"raw_write_block() of a block outside the filesystem sends nothing to the flash")
+    bytefill(@rawImage, 0, flash.BLOCK_SIZE)
+    status := flash.raw_write_block(BELOW_FIRST_BLOCK, @rawImage)
+    utils.evaluateSubStatus(status, @"raw_write_block() below the filesystem", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.error(), @"error() after it", flash.E_TEST_BAD_BLOCK_ARG)
+    status := flash.raw_write_block(PAST_LAST_BLOCK, @rawImage)
+    utils.evaluateSubStatus(status, @"raw_write_block() one past the filesystem", flash.E_TEST_BAD_BLOCK_ARG)
+    utils.evaluateSubStatus(flash.error(), @"error() after it", flash.E_TEST_BAD_BLOCK_ARG)
 
-    utils.startTest(@"TEST_getFileBlockSignatures()")
-    sigCount := flash.TEST_getFileBlockSignatures(@testfile, @sigBuffer)
-    utils.evaluateSubValue(sigCount, @"TEST_getFileBlockSignatures()", 0)
-    status := flash.error()
-    utils.evaluateSubStatus(status, @"TEST_getFileBlockSignatures()", flash.E_NOT_MOUNTED)
+    utils.startTest(@"raw_clear_bits() of a block or an offset outside the filesystem sends nothing to the flash")
+    status := flash.raw_clear_bits(BELOW_FIRST_BLOCK, 0, CLEAR_ONE_BIT)
+    utils.evaluateSubStatus(status, @"raw_clear_bits() below the filesystem", flash.E_TEST_BAD_BLOCK_ARG)
+    status := flash.raw_clear_bits(PAST_LAST_BLOCK, 0, CLEAR_ONE_BIT)
+    utils.evaluateSubStatus(status, @"raw_clear_bits() one past the filesystem", flash.E_TEST_BAD_BLOCK_ARG)
+    status := flash.raw_clear_bits(FIRST_BLOCK_ADDR, BELOW_FIRST_BYTE, CLEAR_ONE_BIT)
+    utils.evaluateSubStatus(status, @"raw_clear_bits() below the block", flash.E_TEST_BAD_BLOCK_ARG)
+    status := flash.raw_clear_bits(FIRST_BLOCK_ADDR, PAST_LAST_BYTE, CLEAR_ONE_BIT)
+    utils.evaluateSubStatus(status, @"raw_clear_bits() one past the block", flash.E_TEST_BAD_BLOCK_ARG)
 
-    utils.startTest(@"TEST_getCommitBlockSignatures()")
-    sigCount := flash.TEST_getCommitBlockSignatures(badHandle, @sigBuffer)
-    utils.evaluateSubValue(sigCount, @"TEST_getCommitBlockSignatures()", 0)
-    status := flash.error()
-    utils.evaluateSubStatus(status, @"TEST_getCommitBlockSignatures()", flash.E_NOT_MOUNTED)
+    utils.startTest(@"raw_read_block() of a block of the filesystem works while not mounted")
+    pBuffer := flash.raw_read_block(FIRST_BLOCK_ADDR)
+    utils.evaluateSubValue(pBuffer > 0, @"raw_read_block() returned a buffer", TRUE)
+    utils.evaluateSubStatus(flash.error(), @"error() after raw_read_block()", flash.SUCCESS)
+    utils.evaluateSubValue(flash.mounted(), @"mounted()", FALSE)
 
     utils.startTest(@"TEST_getBlockAddressForId()")
-    blkAddr1 := flash.TEST_getBlockAddressForId(1, -1)
-    utils.evaluateSubValue(blkAddr1, @"TEST_getBlockAddressForId()", 0)
+    status := flash.TEST_getBlockAddressForId(1, -1)
+    utils.evaluateSubValue(status, @"TEST_getBlockAddressForId()", 0)
     status := flash.error()
     utils.evaluateSubStatus(status, @"TEST_getBlockAddressForId()", flash.E_NOT_MOUNTED)
 
-    ' Ensure all open calls fail when no more handles
+    utils.startTest(@"the calls made while not mounted changed no byte of the flash")
+    utils.evaluateSubValue(flashDigest(), @"the digest of every block of the flash", digestBefore)
+
+PRI testNoHandles() | handle, handle1, noHandle, closeResult, status, rdCount
+' Ensure all open calls fail when no more handles are left, and that opening and closing change no block.
+
+' Local Variables:
+' @local handle - handle of the file opened with "A"
+' @local handle1 - handle of the circular file opened with "A"
+' @local noHandle - what open() returned when no handle was left
+' @local closeResult - what close() returned
+' @local status - what the call returned
+' @local rdCount - length of the name directory() found
+
     utils.startTestGroup(@"Attempting file ops with no more handles")
 
     utils.startTest(@"format()")
     status := flash.format()                            ' Comment out this line to not erase all files
+    audit.auditForget()                                 ' format() changed every block outside any audit
+    audit.steerReset()
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
     utils.startTest(@"mount()")
@@ -256,6 +328,7 @@ PUB go()
     utils.showChipAndDriverVersion()
 
     utils.startTest(@"open() OK")
+    audit.auditBegin()                                  ' the audit runs from here to the last close()
     handle := flash.open(@testfile, "A")
     status := flash.error()
     utils.evaluateResultNegError(status, flash.SUCCESS)
@@ -264,7 +337,7 @@ PUB go()
     utils.evaluateHandle(handle, @"open(,'A')")
 
     utils.startTest(@"open_circular() OK")
-    handle1 := flash.open_circular(@testfile2, "A", 8192)
+    handle1 := flash.open_circular(@testfile2, "A", CIRC_LIMIT_BYTES)
     status := flash.error()
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
@@ -279,7 +352,7 @@ PUB go()
     utils.evaluateSubStatus(status, @"open()", flash.E_NO_HANDLE)
 
     utils.startTest(@"open_circular() No handles")
-    noHandle := flash.open_circular(@testfile3, "R", 8192)
+    noHandle := flash.open_circular(@testfile3, "R", CIRC_LIMIT_BYTES)
     status := flash.error()
     utils.evaluateSubStatus(noHandle, @"open_circular()", flash.E_NO_HANDLE)
     utils.evaluateSubStatus(status, @"open_circular()", flash.E_NO_HANDLE)
@@ -296,6 +369,10 @@ PUB go()
     utils.evaluateSubStatus(closeResult, @"close()", flash.SUCCESS)
     utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
 
+    utils.startTest(@"the opens, the refused opens and the closes with nothing written changed no block")
+    audit.expectNoChange()                              ' a file opened with "A" and closed with nothing written leaves no file
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): no block changed", TRUE)
+
     utils.startTest(@"directory() should be empty if no files")
     desiredId := 0                                      ' get first file found
     status := flash.directory(@desiredId, @filename, @fileSize)
@@ -303,95 +380,159 @@ PUB go()
     utils.evaluateSubValue(rdCount, @"directory()", 0)
     utils.evaluateSubStatus(status, @"directory()", flash.SUCCESS)
 
-    ' all these ops should fail with illegal handle
+    groupEnd()
+
+PRI testBadHandle() | status, endPosition, writeLength, rdValue, rdCount, badHandle
+' All these ops should fail with an illegal handle, and each changes no block.
+
+' Local Variables:
+' @local status - what the call returned
+' @local endPosition - what seek() returned
+' @local writeLength - what write() returned
+' @local rdValue - what a read call returned
+' @local rdCount - what read() or rd_str() returned
+' @local badHandle - the value that is no handle
+
     utils.startTestGroup(@"Attempting file ops with bad handle $1234")
-    badHandle := $1234
+    badHandle := BAD_HANDLE_VALUE
 
     utils.startTest(@"flush()")
+    audit.auditBegin()
     status := flash.flush(badHandle)
     utils.evaluateSubStatus(status, @"flush()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"flush()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"close()")
+    audit.auditBegin()
     status := flash.close(badHandle)
     utils.evaluateSubStatus(status, @"close()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"close()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"seek()")
-    endPosition := flash.seek(badHandle, 25, flash.SK_FILE_START)
+    audit.auditBegin()
+    endPosition := flash.seek(badHandle, SEEK_POSITION, flash.SK_FILE_START)
     utils.evaluateSubStatus(endPosition, @"seek()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"seek()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"write()")
+    audit.auditBegin()
     writeLength := flash.write(badHandle, @"TEST", 4)
     utils.evaluateSubStatus(writeLength, @"write()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"write()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"wr_byte()")
+    audit.auditBegin()
     status := flash.wr_byte(badHandle, 4)
     utils.evaluateSubStatus(status, @"wr_byte()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"wr_byte()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"wr_word()")
+    audit.auditBegin()
     status := flash.wr_word(badHandle, $fc0)
     utils.evaluateSubStatus(status, @"wr_word()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"wr_word()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"wr_long()")
+    audit.auditBegin()
     status := flash.wr_long(badHandle, $ffff_ece0)
     utils.evaluateSubStatus(status, @"wr_long()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"wr_long()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"wr_str()")
+    audit.auditBegin()
     status := flash.wr_str(badHandle, @"dummy string")
     utils.evaluateSubStatus(status, @"wr_str()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"wr_str()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"read()")
-    rdCount := flash.read(badHandle, @filename, 6)
+    audit.auditBegin()
+    rdCount := flash.read(badHandle, @filename, READ_COUNT)
     utils.evaluateSubValue(rdCount, @"read()", 0)
     status := flash.error()
     utils.evaluateSubStatus(status, @"read()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"rd_byte()")
+    audit.auditBegin()
     rdValue := flash.rd_byte(badHandle)
     utils.evaluateSubStatus(rdValue, @"rd_byte()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"rd_byte()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"rd_word()")
+    audit.auditBegin()
     rdValue := flash.rd_word(badHandle)
     utils.evaluateSubStatus(rdValue, @"rd_word()", flash.E_BAD_HANDLE)
     status := flash.error()
     utils.evaluateSubStatus(status, @"rd_word()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"rd_long()")
+    audit.auditBegin()
     rdValue := flash.rd_long(badHandle)
     utils.evaluateSubValue(rdValue, @"rd_long()", 0)
     status := flash.error()
     utils.evaluateSubStatus(status, @"rd_long()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.startTest(@"rd_str()")
-    rdCount := flash.rd_str(badHandle, @filename, 127+1)
+    audit.auditBegin()
+    rdCount := flash.rd_str(badHandle, @filename, NAME_BYTES)
     utils.evaluateSubValue(rdCount, @"rd_str()", 0)
     status := flash.error()
     utils.evaluateSubStatus(status, @"rd_str()", flash.E_BAD_HANDLE)
+    endCall()
 
     utils.showSubTestResults()
 
-    utils.ShowStats()                                   ' should have empty filesystem
-    utils.showFiles()
+    groupEnd()
 
-    DEBUG("* Test Complete")
-    utils.ShowTestResult(@"RT_mount_handle_basics_tests")
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, an unmount and a mount change nothing, and the filesystem holds no file.
+
+    utils.startTest(@"the group's flash is whole and mount-stable, and holds no file")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+    utils.evaluateSubValue(fsck.file_count(), @"files on the audited flash", 0)
+
+PRI endCall()
+' End the audit of one call that must change no block.
+
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the call changed no block", TRUE)
+
+PRI flashDigest() : digestValue | blockAddr, pBlock
+' Read every block of the filesystem through the second driver instance and fold the CRC of each into one digest: the same digest of the same bytes, and a different one when a byte of a block differs.
+
+' @returns digestValue - the digest, or DIGEST_UNREAD when a block could not be read
+
+' Local Variables:
+' @local blockAddr - the block being read
+' @local pBlock - the buffer the raw read returned, or its code
+
+    digestValue := DIGEST_SEED
+    repeat blockAddr from 0 to reader.BLOCKS - 1
+        pBlock := reader.raw_read_block(blockAddr)
+        if pBlock < 0                                   ' a hub address is never negative: a negative value is the driver's code
+            digestValue := DIGEST_UNREAD
+            quit
+        digestValue := (digestValue ROL 1) ^ getcrc(pBlock, audit.FORMAT_BLOCK_POLY, flash.BLOCK_SIZE)
 
 CON { license }
 
