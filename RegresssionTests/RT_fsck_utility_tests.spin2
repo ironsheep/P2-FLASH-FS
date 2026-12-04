@@ -16,7 +16,8 @@
 ''               each expectation passes the operation it describes ("w", "a" and "w+" writers
 ''               open and closed, an "r+" rewrite, an append, a replacement, a rename, a remove,
 ''               a block moved by wear leveling, a 1 MB file, a full flash, mount()'s repairs and
-''               a call over a damaged block),
+''               a call over a damaged block, a bound on the moves, and blocks an allocation picks
+''               again in a trimming close and in a rename),
 ''               and a wrong expectation of each kind fails it. The checker's repair() is run on
 ''               planted V4, V6, V8, V9 and V10 faults and audited across, and on a clean flash
 ''               and a full one, which it must not write. Every expected value is computed
@@ -27,7 +28,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... DEC 2026
-''   Updated.... 03 DEC 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
 
@@ -73,6 +74,23 @@
     fail; an "r+" rewrite of the head, which its close writes as a copy, declared with the run
     written, which passes, and with the run's bytes declared by another seed, which must fail; and
     the damaged block changed by raw_clear_bits() inside the audit, which must fail;
+  - re-picked blocks: on a fresh flash, a one-block write that moves no block and one whose
+    allocation moves a block it names, each declared with expectMovedUpTo(1), which passes, and the
+    write that moves a block declared with expectMovedUpTo(0), which must fail.  Then shapes an
+    allocation's random pick can leave, each made from the driver's own call: the call is made
+    outside any audit, the blocks it changed are found against a snapshot taken before it, the call
+    is undone raw (the blocks it wrote cancelled, the blocks it cancelled active again), and inside
+    an audit the shape is replayed raw with the filesystem unmounted.  A trimming close of a
+    two-block circular file whose trim's move takes the old last block the commit cancelled, the
+    append held in that block, the file grown by a block, and the file grown with the last block's
+    copy dropped, each declared with expectTrimmed() and one move, which passes (R4); the old last
+    block rewritten in place one lifecycle on with no move, the old last block holding another
+    file's head, and an append that does not trim whose new block is moved onto the old last block,
+    declared with expectAppended(), each of which must fail.  A rename whose pick takes its own
+    head: the renamed head written at that head's block two lifecycles on and the head's exact copy
+    cancelled in a block free before, declared with expectRenamed() and one move, which passes (R5);
+    the copy with one filler byte of the old name changed, and another file's head as the copy,
+    each of which must fail;
   - audited writers: "w", "a" and "w+" each on a new name and over a file, each audited while open
     (expectOpenWriter(), with the moves a "w+" makes as its file grows), then with no expectation
     while the fork is on the flash, which must fail, then at its close (expectNewFile(),
@@ -151,7 +169,7 @@ OBJ
 CON ' ---- Test Groups ----
 
     ' The groups in the order go() runs them
-    #0, GROUP_CLEAN, GROUP_HARNESS, GROUP_WRITERS, GROUP_REPAIRS, GROUP_OPEN, GROUP_LEFTOVER, GROUP_TRIMS
+    #0, GROUP_CLEAN, GROUP_HARNESS, GROUP_REPICKS, GROUP_WRITERS, GROUP_REPAIRS, GROUP_OPEN, GROUP_LEFTOVER, GROUP_TRIMS
     GROUP_PLANTED, GROUP_FSCK, GROUP_READONLY, GROUP_RAW, GROUP_FULL, GROUP_BOUND, GROUP_COUNT
 
 CON ' ---- Format Specification ----
@@ -364,6 +382,42 @@ CON ' ---- The Audit Harness ----
     HARNESS_TRIM_SECOND_START = HARNESS_TRIM_NEW_BYTES + HARNESS_TRIM_ADD_BYTES - HARNESS_TRIM_LIMIT    ' ..and the second
     HARNESS_TRIM_NO_START = 0                                       ' a pattern offset of a new file's first byte, and the wrong one declared
 
+CON ' ---- Re-picked Blocks ----
+
+    ' How the replay of a close gives the old last block the block the close's trim moved
+    #0, REPLAY_AS_MOVED, REPLAY_ONE_STEP, REPLAY_MOVED_ON, REPLAY_OTHER_FILE
+    '  REPLAY_AS_MOVED   - the moved block, as the move wrote it
+    '  REPLAY_ONE_STEP   - the moved block's bytes, sealed one lifecycle after the old last block's own: a rewrite in place, no move
+    '  REPLAY_MOVED_ON   - the close's last block, sealed one lifecycle on, as a move would write it
+    '  REPLAY_OTHER_FILE - the head of another file, while the moved block stays where the move put it
+
+    ' How the replay of a rename makes the cancelled copy of the head
+    #0, COPY_EXACT, COPY_BYTE, COPY_OTHER
+    '  COPY_EXACT - the head of the begin, sealed one lifecycle on and cancelled
+    '  COPY_BYTE  - the same with one filler byte of its old name changed
+    '  COPY_OTHER - another file's head, sealed one lifecycle on and cancelled
+
+    REPICK_TAIL_BYTES    = 1000                                     ' bytes of the last block of each file the group closes past its limit
+    REPICK_LIMIT         = audit.FORMAT_HEAD_BYTES + REPICK_TAIL_BYTES      ' a two-block file written at its limit
+    REPICK_FIT_BYTES     = 50                                       ' an append the last block holds: the trim moves the block of its copy
+    REPICK_GROW_BYTES    = 3200                                     ' an append that grows the file by a block and keeps the last block's copy: the trim moves the new block
+    REPICK_DROP_BYTES    = 4200                                     ' an append that grows it by a block and drops the last block's copy: the trim moves the new block
+    REPICK_ACTIVES       = 3                                        ' blocks a close of the group writes and leaves active, at most
+    REPICK_FIT_ACTIVES   = 2                                        ' the trimmed head and the last block's copy
+    REPICK_GROW_ACTIVES  = 3                                        ' the trimmed head, the last block's copy and the new block
+    REPICK_DROP_ACTIVES  = 2                                        ' the trimmed head and the new block
+    REPICK_APPEND_ACTIVES = 2                                       ' an append that does not trim: the last block's copy and the new block
+    REPICK_OLD_MAX       = 1                                        ' blocks active before a close, but its old last block, that it cancels: the head a trim rewrites
+    REPICK_SEED          = $B0                                      ' the bytes of the files the group closes past their limit
+    REPICK_BASE_SEED     = $B1                                      ' the two-block file whose body block a write moves
+    UPTO_NONE_SEED       = $B2                                      ' the file whose write moves no block
+    UPTO_ONE_SEED        = $B3                                      ' the file whose write moves one block
+    UPTO_OVER_SEED       = $B4                                      ' the file whose write moves one block more than declared
+    RENAME_BYTES         = 100                                      ' a one-block file renamed
+    RENAME_SEED          = $B5
+    NO_MOVES             = 0
+    FILLER_FLIP          = %1                                       ' the bit flipped in a filler byte
+
 CON ' ---- Audited Writers ----
 
     WPLUS_MOVES          = 2                                        ' a "w+" writer's moves while it writes NEW_BYTES: one for each block it grows into
@@ -440,6 +494,23 @@ DAT ' ---- Names ----
     harnessBesideTwinName BYTE "fh_beside_twin.bin", 0              ' the file written beside it, one violation left undeclared
     harnessTrimName BYTE    "fh_trim.bin", 0                        ' the circular file the trim steps close past its limit
     harnessTrimTwinName BYTE "fh_trim_twin.bin", 0                  ' the circular file declared with a limit one byte too many
+    repickBaseName  BYTE    "fx_base.bin", 0                        ' the two-block file whose body block a write moves
+    upToNoneName    BYTE    "fx_up_none.bin", 0                     ' the file whose write moves no block, declared with expectMovedUpTo()
+    upToOneName     BYTE    "fx_up_one.bin", 0                      ' the file whose write moves one block, declared with expectMovedUpTo()
+    upToOverName    BYTE    "fx_up_over.bin", 0                     ' the file whose write moves one block more than expectMovedUpTo() allows
+    retakeFitName   BYTE    "fx_fit.bin", 0                         ' the circular files whose old last block a move takes again: an append the last block holds..
+    retakeGrowName  BYTE    "fx_grow.bin", 0                        ' ..one that grows the file and keeps the last block's copy..
+    retakeDropName  BYTE    "fx_drop.bin", 0                        ' ..and one that grows it and drops that copy
+    retakeStepName  BYTE    "fx_step.bin", 0                        ' the circular file whose old last block is rewritten in place one step on
+    retakeOtherName BYTE    "fx_other_held.bin", 0                  ' the circular file whose old last block holds another file's head..
+    retakeHeldName  BYTE    "fx_held.bin", 0                        ' ..that one-block file
+    retakeAppendName BYTE   "fx_append.bin", 0                      ' the file appended to without a trim, whose old last block holds its new block moved
+    renameExactFrom BYTE    "fx_named.bin", 0                       ' the files renamed with the pick on their own head: the exact copy..
+    renameExactTo   BYTE    "fx_renamed.bin", 0
+    renameByteFrom  BYTE    "fx_named_byte.bin", 0                  ' ..a copy with one byte changed..
+    renameByteTo    BYTE    "fx_renamed_byte.bin", 0
+    renameOtherFrom BYTE    "fx_named_other.bin", 0                 ' ..and another file's head as the copy
+    renameOtherTo   BYTE    "fx_renamed_other.bin", 0
     repairBgName    BYTE    "fr_background.bin", 0                 ' the file beside the repairs
     repairV3Name    BYTE    "fr_v3_copies.bin", 0                   ' the head planted at two lifecycles
     fullRefusedName BYTE    "ff_refused.bin", 0                     ' the file the full flash refuses
@@ -479,6 +550,18 @@ DAT ' ---- Counts and State ----
     ringLife        LONG    0[RING_FILES]                           ' each ring file's head lifecycle before its rewrites
     damagedCnt      LONG    0                                       ' blocks of the damaged file recorded for harnessDamageErase()
     damagedAddrs    LONG    0[HARNESS_DAMAGE_RECORDS]               ' their addresses: its head, body block and last block, then its head's copy
+    retakeLast      LONG    NO_BLOCK                                ' the old last block of the file a close is replayed for
+    retakeLastLong  LONG    0                                       ' its first long before the close
+    retakeMoved     LONG    NO_BLOCK                                ' the last block of the close's chain, which a trim moves
+    retakeMovedLong LONG    0                                       ' its first long after the close
+    retakeOldCnt    LONG    0                                       ' blocks active before the close, but the old last block, that it cancelled..
+    retakeOld       LONG    0[REPICK_OLD_MAX]                       ' ..their addresses..
+    retakeOldLongs  LONG    0[REPICK_OLD_MAX]                       ' ..and their first longs before it
+    retakeActiveCnt LONG    0                                       ' blocks free before the close that it left active..
+    retakeActives   LONG    0[REPICK_ACTIVES]                       ' ..their addresses..
+    retakeLongs     LONG    0[REPICK_ACTIVES]                       ' ..and their first longs after it
+    retakeDroppedCnt LONG   0                                       ' blocks free before the close that it wrote and cancelled
+    retakeDropped   LONG    NO_BLOCK                                ' the one kept, whose bytes chunkBuf holds across the replay
 
 DAT ' ---- Read-Only Audit State ----
 
@@ -532,6 +615,7 @@ PUB go() | status, pFailedCall, groupIdx
             case groupIdx
                 GROUP_CLEAN:    testCleanShapes()
                 GROUP_HARNESS:  testAuditHarness()
+                GROUP_REPICKS:  testRepicks()
                 GROUP_WRITERS:  testAuditWriters()
                 GROUP_REPAIRS:  testAuditRepairs()
                 GROUP_OPEN:     testOpenWriters()
@@ -1344,6 +1428,425 @@ PRI clearDataBit(blockAddr, fromOffset) : status | pBlock, byteOffset, dataByte
                 quit
         ' a flash program clears bits only: the lowest set bit of the byte, so the block's stored CRC no longer matches
         status := flash.raw_clear_bits(blockAddr, byteOffset, dataByte & -dataByte)
+
+PRI testRepicks()
+' The audit harness where an allocation picks a block again: a bound on the moves, a close whose move takes the old last block its commit cancelled, and a rename whose pick takes its own head, each shape replayed raw from the driver's own close or rename; each passes, and a shape the rules do not account for fails.
+
+    utils.startTestGroup(@"the audit harness over re-picked blocks: a bound on the moves, an old last block taken again, a head a rename takes for itself")
+    if freshFlash()
+        repickBaseStep()
+        upToStep(@"auditEnd() passes a write that moves no block, declared with expectMovedUpTo(1)", @upToNoneName, UPTO_NONE_SEED, FALSE, HARNESS_ONE_MOVE, TRUE)
+        upToStep(@"auditEnd() passes a write that moves one block, declared with expectMovedUpTo(1)", @upToOneName, UPTO_ONE_SEED, TRUE, HARNESS_ONE_MOVE, TRUE)
+        upToStep(@"auditEnd() fails a write that moves one block, declared with expectMovedUpTo(0)", @upToOverName, UPTO_OVER_SEED, TRUE, NO_MOVES, FALSE)
+        retakeStep(@"auditEnd() passes a trimming close whose move takes the old last block, the append in that block (R4)", @retakeFitName, REPICK_FIT_BYTES, TRUE, REPICK_FIT_ACTIVES, NO_BLOCKS, REPLAY_AS_MOVED, TRUE)
+        retakeStep(@"auditEnd() passes a trimming close whose move takes the old last block, the file grown by a block (R4)", @retakeGrowName, REPICK_GROW_BYTES, TRUE, REPICK_GROW_ACTIVES, NO_BLOCKS, REPLAY_AS_MOVED, TRUE)
+        retakeStep(@"auditEnd() passes a trimming close whose move takes the old last block, the file grown and its copy dropped (R4)", @retakeDropName, REPICK_DROP_BYTES, TRUE, REPICK_DROP_ACTIVES, ONE_BLOCK, REPLAY_AS_MOVED, TRUE)
+        retakeStep(@"auditEnd() fails an old last block rewritten in place one lifecycle on, with no move", @retakeStepName, REPICK_FIT_BYTES, TRUE, REPICK_FIT_ACTIVES, NO_BLOCKS, REPLAY_ONE_STEP, FALSE)
+        retakeStep(@"auditEnd() fails an old last block that holds a block of no chain the trim leaves: another file's head", @retakeOtherName, REPICK_FIT_BYTES, TRUE, REPICK_FIT_ACTIVES, NO_BLOCKS, REPLAY_OTHER_FILE, FALSE)
+        retakeStep(@"auditEnd() fails an old last block that holds the new block moved, under expectAppended()", @retakeAppendName, REPICK_GROW_BYTES, FALSE, REPICK_APPEND_ACTIVES, NO_BLOCKS, REPLAY_MOVED_ON, FALSE)
+        renameSelfStep(@"auditEnd() passes a rename whose pick takes its own head, its exact copy cancelled (R5)", @renameExactFrom, @renameExactTo, COPY_EXACT, TRUE)
+        renameSelfStep(@"auditEnd() fails a rename whose cancelled copy differs from the head in one byte", @renameByteFrom, @renameByteTo, COPY_BYTE, FALSE)
+        renameSelfStep(@"auditEnd() fails a rename whose cancelled copy is another file's head", @renameOtherFrom, @renameOtherTo, COPY_OTHER, FALSE)
+
+PRI repickBaseStep() | bWritten
+' Write the two-block file whose body block a write moves, inside an audit that expects it, as one test.
+
+' Local Variables:
+' @local bWritten - TRUE when it was written and its audit passed
+
+    utils.startTest(@"write the base file inside an audit that expects it")
+    bWritten := audit.auditedWrite(@repickBaseName, HARNESS_FILE_BYTES, REPICK_BASE_SEED)
+    utils.evaluateSubValue(bWritten, @"the two-block file is written as declared", TRUE)
+
+PRI upToStep(pTitle, pName, seed, bMove, boundMoves, bExact) | status, fileIdx, targetAddr, nameStatus, bWritten
+' Write a one-block file, steered so that it moves no block, or with the base file's body block named so that its one allocation moves that block, and declare its moves with expectMovedUpTo(): within the bound auditEnd() passes, past it auditEnd() fails, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param pName - address of zstring with the name of the file written
+' @param seed - the seed of its bytes
+' @param bMove - TRUE to name the base file's body block, FALSE to steer the write to a free block
+' @param boundMoves - the most moves expectMovedUpTo() declares
+' @param bExact - TRUE when the moves are within the bound
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local fileIdx - the base file's entry in the begin's file table
+' @local targetAddr - its first body block
+' @local nameStatus - what naming that block returned
+' @local bWritten - TRUE when the file was written and closed
+
+    utils.startTest(pTitle)
+    status := audit.auditBegin()
+    utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+    if bMove
+        fileIdx := fsck.find_file(@repickBaseName)                              ' the begin's check() found it
+        targetAddr := fsck.file_block(fileIdx, FIRST_BODY_PLACE)
+        nameStatus := audit.steerTo(targetAddr)
+        utils.evaluateSubStatus(nameStatus, @"name the base file's body block", flash.SUCCESS)
+    bWritten := audit.writeFile(pName, HARNESS_EXTRA_BYTES, seed, bMove == FALSE)   ' unsteered, its one allocation at close() moves the named block
+    audit.unsteer()
+    utils.evaluateSubValue(bWritten, @"the one-block file is written", TRUE)
+    audit.expectNewFile(pName, seed, HARNESS_EXTRA_BYTES)
+    audit.expectFileUnchanged(@repickBaseName)
+    audit.expectMovedUpTo(boundMoves)
+    harnessVerdict(bExact, @"auditEnd(): the new file and its moves, within the bound declared", @"auditEnd() fails the move past the bound declared")
+
+PRI retakeStep(pTitle, pName, addBytes, bCircular, activeCnt, droppedCnt, replayMode, bExact) | bReady, status, bReplayed
+' Write a two-block file, append to it with the driver's own close outside any audit, undo the close raw, then audit its replay raw with the block the close's trim moved, or another block, written into the old last block the commit cancelled: as R4 states the shape auditEnd() passes; a shape R4 does not account for fails, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param pName - address of zstring with the file name
+' @param addBytes - bytes the close appends
+' @param bCircular - TRUE for a circular file closed past its limit, FALSE for an append that does not trim
+' @param activeCnt - the blocks the close writes and leaves active
+' @param droppedCnt - the blocks the close writes and its trim cancels
+' @param replayMode - one of the REPLAY_ values: what the replay writes into the old last block
+' @param bExact - TRUE when the replay is a shape the rules account for
+
+' Local Variables:
+' @local bReady - TRUE when the close was made and undone as expected
+' @local status - what auditBegin() returned
+' @local bReplayed - TRUE when the replay was written and mounted
+
+    utils.startTest(pTitle)
+    bReady := retakePrepare(pName, addBytes, bCircular, activeCnt, droppedCnt)
+    if bReady
+        status := audit.auditBegin()
+        utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+        bReplayed := retakeReplay(replayMode)
+        utils.evaluateSubValue(bReplayed, @"the close replayed raw, and mount() after it", TRUE)
+        if bCircular
+            audit.expectTrimmed(pName, REPICK_SEED, REPICK_LIMIT, addBytes, REPICK_LIMIT, FILE_START)
+        else
+            audit.expectAppended(pName, REPICK_SEED, REPICK_LIMIT, addBytes)
+        if replayMode <> REPLAY_ONE_STEP
+            audit.expectMoved(HARNESS_ONE_MOVE)
+        ' a shape the rules do not account for must fail: the findings it shows above the verdict, the old last block's, are expected
+        harnessVerdict(bExact, @"auditEnd(): the close, its move into the old last block, exactly and only", @"auditEnd() fails the old last block the rules do not account for")
+
+PRI retakePrepare(pName, addBytes, bCircular, activeCnt, droppedCnt) : bReady | bWritten, status, pSnapshot, handle, fileIdx, placeIdx, blockAddr
+' Write a two-block file inside an audit that expects it, append to it with the driver's own close outside any audit, record the blocks the close changed against a snapshot taken before it, and undo the close raw, as sub-checks.
+
+' @param pName - address of zstring with the file name
+' @param addBytes - bytes the close appends
+' @param bCircular - TRUE for a circular file closed past its limit, FALSE for an append that does not trim
+' @param activeCnt - the blocks the close writes and leaves active
+' @param droppedCnt - the blocks the close writes and its trim cancels
+' @returns bReady - TRUE when the close changed the blocks expected and was undone
+
+' Local Variables:
+' @local bWritten - TRUE when a write and its close succeeded
+' @local status - what snapshot() returned
+' @local pSnapshot - the audit harness's snapshot buffer
+' @local handle - handle of the circular file
+' @local fileIdx - the file's entry in the file table after the close
+' @local placeIdx - the place on its chain read
+' @local blockAddr - the block at that place
+
+    if bCircular
+        bWritten := audit.auditedCircular(pName, REPICK_LIMIT, REPICK_SEED)
+    else
+        bWritten := audit.auditedWrite(pName, REPICK_LIMIT, REPICK_SEED)
+    utils.evaluateSubValue(bWritten, @"the two-block file is written inside an audit that expects it", TRUE)
+    retakeLast := audit.fileBlock(pName, FIRST_BODY_PLACE)                      ' the end's check() found it
+    bReady := bWritten and retakeLast <> NO_BLOCK
+    if bReady
+        bReady := runCheck(FALSE)
+    if bReady
+        retakeLastLong := fsck.block_first_long(retakeLast)
+        pSnapshot := audit.snapshotBuffer()
+        status := fsck.snapshot(pSnapshot)
+        utils.evaluateSubStatus(status, @"snapshot() before the close", flash.SUCCESS)
+        if bCircular
+            handle := flash.open_circular(pName, flash.FILEMODE_APPEND, REPICK_LIMIT)
+            bWritten := audit.writeAndClose(handle, REPICK_LIMIT, addBytes, REPICK_SEED, TRUE)    ' steered: the trim's allocation moves the block the commit's took
+        else
+            bWritten := audit.appendFile(pName, REPICK_LIMIT, addBytes, REPICK_SEED, TRUE)
+        utils.evaluateSubValue(bWritten, @"the bytes are appended and the file closed", TRUE)
+        bReady := bWritten and status == flash.SUCCESS and runCheck(FALSE)
+    if bReady
+        retakeMoved := NO_BLOCK
+        fileIdx := fsck.find_file(pName)
+        placeIdx := HEAD_PLACE
+        blockAddr := fsck.file_block(fileIdx, placeIdx)
+        repeat while blockAddr >= 0 and placeIdx < flash.BLOCKS                 ' the chain's last block is the one the trim moved
+            retakeMoved := blockAddr
+            blockAddr := fsck.file_block(fileIdx, ++placeIdx)
+        retakeChanges(pSnapshot)
+        utils.evaluateSubValue(retakeActiveCnt, @"blocks free before the close that it left active", activeCnt)
+        utils.evaluateSubValue(retakeDroppedCnt, @"blocks free before the close that it wrote and cancelled", droppedCnt)
+        utils.evaluateSubValue(retakeOldCnt, @"blocks active before the close, but the old last block, that it cancelled", bCircular ? ONE_BLOCK : NO_BLOCKS)
+        utils.evaluateSubValue(fsck.block_class(retakeLast), @"the old last block is cancelled", fsck.CLASS_CANCELLED)
+        bReady := retakeActiveCnt == activeCnt and retakeDroppedCnt == droppedCnt and fsck.block_class(retakeLast) == fsck.CLASS_CANCELLED and retakeMoved <> NO_BLOCK
+    if bReady
+        bReady := retakeUndo()
+
+PRI retakeChanges(pSnapshot) | blockAddr, entryBase
+' Record the blocks a close changed against the snapshot taken before it: those active before but the old last block, with their first longs then; those free before and active now, with their first longs now; and those free before and cancelled now, the first of which chunkBuf takes.
+
+' @param pSnapshot - the snapshot taken before the close
+
+' Local Variables:
+' @local blockAddr - the block taken
+' @local entryBase - its entry in the snapshot
+
+    retakeOldCnt := 0
+    retakeActiveCnt := 0
+    retakeDroppedCnt := 0
+    retakeDropped := NO_BLOCK
+    repeat flash.BLOCKS with blockAddr
+        if fsck.block_differs(pSnapshot, blockAddr)
+            entryBase := blockAddr * fsck.BLOCK_ENTRY_LONGS
+            if (LONG[pSnapshot][entryBase + fsck.ENTRY_FLAGS] & fsck.FLAG_CLASS_MASK) == fsck.CLASS_ACTIVE
+                if blockAddr <> retakeLast
+                    if retakeOldCnt < REPICK_OLD_MAX
+                        retakeOld[retakeOldCnt] := blockAddr
+                        retakeOldLongs[retakeOldCnt] := LONG[pSnapshot][entryBase + fsck.ENTRY_FIRST_LONG]
+                    retakeOldCnt++
+            elseif fsck.block_class(blockAddr) == fsck.CLASS_ACTIVE
+                if retakeActiveCnt < REPICK_ACTIVES
+                    retakeActives[retakeActiveCnt] := blockAddr
+                    retakeLongs[retakeActiveCnt] := fsck.block_first_long(blockAddr)
+                    if blockAddr == retakeMoved
+                        retakeMovedLong := retakeLongs[retakeActiveCnt]
+                retakeActiveCnt++
+            else
+                if retakeDroppedCnt == NO_BLOCKS
+                    retakeDropped := blockAddr
+                retakeDroppedCnt++
+
+PRI retakeUndo() : bUndone | status, errorCnt, entryIdx, pBlock
+' Undo a close raw, with the filesystem unmounted: each block it left active cancelled, each block it cancelled active again with its first long before it, and the block it wrote and cancelled kept in chunkBuf and erased; then mount it, as sub-checks.
+
+' @returns bUndone - TRUE when every raw call succeeded and mount() took the flash
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local errorCnt - raw calls that failed
+' @local entryIdx - the block taken from a list
+' @local pBlock - the driver's raw buffer holding the kept block, or its code
+
+    errorCnt := NO_ERRORS
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount() before the undo", flash.SUCCESS)
+    entryIdx := -1
+    repeat while ++entryIdx < (retakeActiveCnt <# REPICK_ACTIVES)
+        if flash.raw_clear_bits(retakeActives[entryIdx], FIRST_LONG_OFFSET, audit.FORMAT_LIFE_BYTE_MASK) <> flash.SUCCESS
+            errorCnt++
+    if retakeDropped <> NO_BLOCK
+        pBlock := flash.raw_read_block(retakeDropped)
+        if pBlock < 0                                                           ' a hub address is never negative: a negative value is the driver's code
+            errorCnt++
+        else
+            bytemove(@chunkBuf, pBlock, CHUNK_BYTES)
+            if eraseBlock(retakeDropped) <> flash.SUCCESS
+                errorCnt++
+    entryIdx := -1
+    repeat while ++entryIdx < (retakeOldCnt <# REPICK_OLD_MAX)                  ' an append that does not trim cancels no such block
+        if restoreBlock(retakeOld[entryIdx], retakeOldLongs[entryIdx]) <> flash.SUCCESS
+            errorCnt++
+    if restoreBlock(retakeLast, retakeLastLong) <> flash.SUCCESS
+        errorCnt++
+    utils.evaluateSubValue(errorCnt, @"the close undone raw", NO_ERRORS)
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount() after the undo", flash.SUCCESS)
+    audit.auditForget()                                                         ' the undo changed the flash outside any audit
+    bUndone := errorCnt == NO_ERRORS and status == flash.SUCCESS
+
+PRI retakeReplay(replayMode) : bReplayed | status, errorCnt, entryIdx, pBlock, lifecycle
+' Replay an undone close raw, with the filesystem unmounted: each block it cancelled cancelled again, each block it left active but the moved one active again, the block it wrote and cancelled written back from chunkBuf, and the old last block given what the mode names; then mount it.
+
+' @param replayMode - one of the REPLAY_ values
+' @returns bReplayed - TRUE when every raw call succeeded and mount() took the flash
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local errorCnt - raw calls that failed
+' @local entryIdx - the block taken from a list
+' @local pBlock - the driver's raw buffer holding the moved block, or its code
+' @local lifecycle - the lifecycle the old last block's new bytes are sealed with
+
+    errorCnt := NO_ERRORS
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount() before the replay", flash.SUCCESS)
+    entryIdx := -1
+    repeat while ++entryIdx < (retakeOldCnt <# REPICK_OLD_MAX)                  ' an append that does not trim cancels no such block
+        if flash.raw_clear_bits(retakeOld[entryIdx], FIRST_LONG_OFFSET, audit.FORMAT_LIFE_BYTE_MASK) <> flash.SUCCESS
+            errorCnt++
+    entryIdx := -1
+    repeat while ++entryIdx < (retakeActiveCnt <# REPICK_ACTIVES)
+        if retakeActives[entryIdx] <> retakeMoved or replayMode == REPLAY_OTHER_FILE
+            if restoreBlock(retakeActives[entryIdx], retakeLongs[entryIdx]) <> flash.SUCCESS
+                errorCnt++
+    if retakeDropped <> NO_BLOCK
+        if flash.raw_write_block(retakeDropped, @chunkBuf) <> flash.SUCCESS
+            errorCnt++
+    if replayMode == REPLAY_OTHER_FILE
+        buildHead(PLANT_ID_FIRST, @retakeHeldName, audit.FORMAT_HEAD_DATA + PLANT_FILE_BYTES, audit.FORMAT_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+        imageSeal(audit.FORMAT_LIFE_FIRST)
+    else
+        pBlock := flash.raw_read_block(retakeMoved)
+        if pBlock < 0                                                           ' a hub address is never negative: a negative value is the driver's code
+            errorCnt++
+        else
+            bytemove(@plantImage, pBlock, audit.FORMAT_BLOCK_BYTES)
+            plantImage[0] := retakeMovedLong
+            case replayMode
+                REPLAY_ONE_STEP:
+                    lifecycle := audit.formatNextLife(audit.formatLife(retakeLastLong))
+                REPLAY_MOVED_ON:
+                    lifecycle := audit.formatNextLife(audit.formatLife(retakeMovedLong))
+                other:
+                    lifecycle := audit.formatLife(retakeMovedLong)
+            imageSeal(lifecycle)
+    if flash.raw_write_block(retakeLast, @plantImage) <> flash.SUCCESS
+        errorCnt++
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount() after the replay", flash.SUCCESS)
+    bReplayed := errorCnt == NO_ERRORS and status == flash.SUCCESS
+
+PRI renameSelfStep(pTitle, pFrom, pTo, copyMode, bExact) | bWritten, headAddr, headLong, pSnapshot, status, renameStatus, renamedAddr, changedCnt, bReady, otherAddr, bReplayed
+' Write a one-block file, rename it with the driver's own rename() outside any audit, undo the rename raw, then audit its replay raw as a rename whose pick took the head itself: the renamed head written at the head's own block two lifecycles on, and a cancelled copy that the mode names in a block free before. With the head's exact copy (R5) auditEnd() passes; with a copy that differs or is no copy of the head it fails, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param pFrom - address of zstring with the file's name
+' @param pTo - address of zstring with its new name
+' @param copyMode - one of the COPY_ values
+' @param bExact - TRUE when the copy is the head's exact copy
+
+' Local Variables:
+' @local bWritten - TRUE when the file was written and its audit passed
+' @local headAddr - its head
+' @local headLong - the head's first long before the rename
+' @local pSnapshot - the audit harness's snapshot buffer
+' @local status - what snapshot() and auditBegin() returned
+' @local renameStatus - what rename() returned
+' @local renamedAddr - the block rename() wrote the renamed head into
+' @local changedCnt - blocks the rename changed
+' @local bReady - TRUE when the rename was made and undone as expected
+' @local otherAddr - the base file's head, whose copy COPY_OTHER writes
+' @local bReplayed - TRUE when the replay was written and mounted
+
+    utils.startTest(pTitle)
+    bWritten := audit.auditedWrite(pFrom, RENAME_BYTES, RENAME_SEED)
+    utils.evaluateSubValue(bWritten, @"the one-block file is written inside an audit that expects it", TRUE)
+    headAddr := audit.fileBlock(pFrom, HEAD_PLACE)                              ' the end's check() found it
+    bReady := bWritten and headAddr <> NO_BLOCK
+    if bReady
+        bReady := runCheck(FALSE)
+    if bReady
+        headLong := fsck.block_first_long(headAddr)
+        pSnapshot := audit.snapshotBuffer()
+        status := fsck.snapshot(pSnapshot)
+        utils.evaluateSubStatus(status, @"snapshot() before the rename", flash.SUCCESS)
+        audit.steer()
+        renameStatus := flash.rename(pFrom, pTo)
+        audit.unsteer()
+        utils.evaluateSubStatus(renameStatus, @"rename(), a free block named for it", flash.SUCCESS)
+        bReady := status == flash.SUCCESS and renameStatus == flash.SUCCESS and runCheck(FALSE)
+    if bReady
+        renamedAddr := audit.fileBlock(pTo, HEAD_PLACE)
+        changedCnt := fsck.diff(pSnapshot)
+        utils.evaluateSubValue(changedCnt, @"blocks the rename changed: the head cancelled, and the renamed head", TWO_BLOCKS)
+        bReady := changedCnt == TWO_BLOCKS and renamedAddr <> NO_BLOCK
+    if bReady
+        bReady := renameUndo(headAddr, headLong, renamedAddr)
+    if bReady
+        status := audit.auditBegin()
+        utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+        otherAddr := audit.fileBlock(@repickBaseName, HEAD_PLACE)               ' the begin's check() found it
+        bReplayed := renameReplay(headAddr, headLong, renamedAddr, pFrom, copyMode, otherAddr)
+        utils.evaluateSubValue(bReplayed, @"the rename replayed raw, and mount() after it", TRUE)
+        audit.expectRenamed(pFrom, pTo)
+        audit.expectMoved(HARNESS_ONE_MOVE)
+        ' a copy that is not the head's exact copy must fail: the findings it shows above the verdict, the head and the copy, are expected
+        harnessVerdict(bExact, @"auditEnd(): the rename, its head moved and written back in place, exactly and only", @"auditEnd() fails the head whose cancelled copy is no exact copy of it")
+
+PRI renameUndo(headAddr, headLong, renamedAddr) : bUndone | status, errorCnt
+' Undo a rename raw, with the filesystem unmounted: the head active again with its first long before it, and the renamed head cancelled; then mount it, as sub-checks.
+
+' @param headAddr - the head
+' @param headLong - its first long before the rename
+' @param renamedAddr - the block holding the renamed head
+' @returns bUndone - TRUE when every raw call succeeded and mount() took the flash
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local errorCnt - raw calls that failed
+
+    errorCnt := NO_ERRORS
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount() before the undo", flash.SUCCESS)
+    if restoreBlock(headAddr, headLong) <> flash.SUCCESS
+        errorCnt++
+    if flash.raw_clear_bits(renamedAddr, FIRST_LONG_OFFSET, audit.FORMAT_LIFE_BYTE_MASK) <> flash.SUCCESS
+        errorCnt++
+    utils.evaluateSubValue(errorCnt, @"the rename undone raw", NO_ERRORS)
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount() after the undo", flash.SUCCESS)
+    audit.auditForget()                                                         ' the undo changed the flash outside any audit
+    bUndone := errorCnt == NO_ERRORS and status == flash.SUCCESS
+
+PRI renameReplay(headAddr, headLong, renamedAddr, pFrom, copyMode, otherAddr) : bReplayed | status, errorCnt, pBlock, lifecycle
+' Replay an undone rename raw, as a rename whose pick took the head itself, with the filesystem unmounted: the renamed head's bytes written at the head's block two lifecycles on, and into the block that held them a cancelled copy that the mode names, one lifecycle on; then mount it.
+
+' @param headAddr - the head
+' @param headLong - its first long before the rename
+' @param renamedAddr - the block holding the renamed head, cancelled
+' @param pFrom - address of zstring with the file's old name
+' @param copyMode - one of the COPY_ values
+' @param otherAddr - the head COPY_OTHER copies
+' @returns bReplayed - TRUE when every raw call succeeded and mount() took the flash
+
+' Local Variables:
+' @local status - what unmount() and mount() returned
+' @local errorCnt - raw calls that failed
+' @local pBlock - the driver's raw buffer holding a block, or its code
+' @local lifecycle - the lifecycle of the head the copy is made from
+
+    errorCnt := NO_ERRORS
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount() before the replay", flash.SUCCESS)
+    pBlock := flash.raw_read_block(copyMode == COPY_OTHER ? otherAddr : headAddr)
+    if pBlock < 0                                                               ' a hub address is never negative: a negative value is the driver's code
+        errorCnt++
+    else
+        bytemove(@chunkBuf, pBlock, CHUNK_BYTES)                                ' the bytes the copy is made from
+    pBlock := flash.raw_read_block(renamedAddr)
+    if pBlock < 0
+        errorCnt++
+    else
+        bytemove(@plantImage, pBlock, audit.FORMAT_BLOCK_BYTES)
+        imageSeal(audit.formatNextLife(audit.formatNextLife(audit.formatLife(headLong))))   ' the renamed head rename() writes over the head the move left
+        if flash.raw_write_block(headAddr, @plantImage) <> flash.SUCCESS
+            errorCnt++
+    bytemove(@plantImage, @chunkBuf, audit.FORMAT_BLOCK_BYTES)
+    lifecycle := audit.formatLife(plantImage[0])
+    if copyMode == COPY_BYTE
+        BYTE[@plantImage][audit.FORMAT_NAME_OFFSET + strsize(pFrom) + audit.FORMAT_TERMINATOR_BYTES] ^= FILLER_FLIP     ' a filler byte after the old name's terminator
+    imageSeal(audit.formatNextLife(lifecycle))                                  ' the copy the move programmed..
+    BYTE[@plantImage] &= !audit.FORMAT_LIFE_BYTE_MASK                           ' ..and cancelled once rename() read it
+    if flash.raw_write_block(renamedAddr, @plantImage) <> flash.SUCCESS
+        errorCnt++
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount() after the replay", flash.SUCCESS)
+    bReplayed := errorCnt == NO_ERRORS and status == flash.SUCCESS
+
+PRI restoreBlock(blockAddr, firstLong) : status | pBlock
+' Program a block again with its bytes as they are and a first long given, so that a block a cancel cleared the lifecycle bits of is active again with its stored CRC; called while the filesystem is not mounted.
+
+' @param blockAddr - the block
+' @param firstLong - its first long
+' @returns status - what raw_write_block() returned, or the code of the read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+
+    status := pBlock := flash.raw_read_block(blockAddr)
+    if pBlock >= 0                                                              ' a hub address is never negative: a negative value is the driver's code
+        bytemove(@plantImage, pBlock, audit.FORMAT_BLOCK_BYTES)
+        plantImage[0] := firstLong
+        status := flash.raw_write_block(blockAddr, @plantImage)
 
 PRI testAuditWriters() | caseIdx
 ' Each writer audited while open, then with no expectation while its fork is on the flash, then at its close.
