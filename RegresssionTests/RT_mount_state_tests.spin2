@@ -118,6 +118,7 @@ CON ' ---- Worker Cogs ----
     FORMAT_ROUNDS       = 3                                         ' formats made while the opener loops on open()
     NO_STATUS           = 1                                         ' a status no call returns, held until a worker records one
     NO_COG              = -1                                        ' cog number of a worker that did not start
+    ELECTION_ROUND_COUNT = 200                                      ' rounds of the first group a build with ELECTION_ROUNDS defined runs
 
     ' The locked method each lock waiter calls, one for each waiter:
     '  WAIT_FILE_SIZE   - file_size() of a missing file
@@ -213,6 +214,7 @@ DAT  ' ---- Worker Flags and Stacks ----
     heldHandles     LONG    0[HANDLE_SLOTS]                         ' handles the pool cases hold
     fillerHandles   LONG    0[HANDLE_SLOTS]                         ' read handles the handle reuse cases hold open before the dropped handle's slot
     heldLocks       LONG    0[HUB_LOCKS]                            ' hub locks the case with no free hub lock holds
+    electionState   LONG    0[flash.TEST_ELECTION_STATE_LONGS]      ' the lock election as the main cog read it when a worker had not returned
     dirBlockId      LONG    0                                       ' block ID the directory() lock waiter starts from
     dirFileSize     LONG    0                                       ' file size the directory() lock waiter is given
     workerStacks    LONG    0[WORKER_STACK_LONGS * MAX_WORKERS]     ' one stack for each worker cog
@@ -264,7 +266,10 @@ PUB go() | status, pFailedCall
 ' @local pFailedCall - address of the name of the call that failed
 
     utils.setCheckCountPerTest(1)                       ' each check of a case is shown on its own
-    testNoFreeLock()                                    ' runs before any other mount(), while no cog has created the driver's lock
+#ifdef ELECTION_ROUNDS
+    repeatNoFreeLock()                                  ' this build runs only the first group, ELECTION_ROUND_COUNT times
+#else
+    testNoFreeLock()                                   ' runs before any other mount(), while no cog has created the driver's lock
 
     pFailedCall := @"format()"
     status := flash.FORMAT()                            ' Comment out this line to not erase all files
@@ -292,6 +297,7 @@ PUB go() | status, pFailedCall
         utils.showError(pFailedCall, status)
         utils.startTest(@"format() and mount()")        ' a filesystem that did not mount is a failed run
         utils.evaluateResultNegError(status, flash.SUCCESS)
+#endif
 
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_mount_state_tests")
@@ -341,6 +347,27 @@ PRI testNoFreeLock() | takenCount, startedCount, readyCount, doneCount, workerId
         repeat while ++lockIdx < takenCount
             LOCKRET(heldLocks[lockIdx])                                         ' give back every hub lock still held
 
+#ifdef ELECTION_ROUNDS
+PRI repeatNoFreeLock() | roundIdx, status
+' Run the first group ELECTION_ROUND_COUNT times. After each round the filesystem is unmounted and the lock election
+' is put back as it is at power-up, the driver's lock returned to the hub, so the next round's first mount() elects
+' again. A worker that has not returned in a round is shown with the election as it stood, then stopped.
+
+' Local Variables:
+' @local roundIdx - number of the round, from 0
+' @local status - what unmount() and the election reset returned
+
+    repeat ELECTION_ROUND_COUNT with roundIdx
+        DEBUG("* election round ", udec_(roundIdx + 1), " of ", udec_(ELECTION_ROUND_COUNT))
+        testNoFreeLock()
+        utils.startTest(@"the round ends unmounted, with the election as at power-up")
+        if flash.mounted()                              ' a round whose worker did not return left the filesystem unmounted
+            status := flash.unmount()
+            utils.evaluateSubStatus(status, @"unmount() after the round", flash.SUCCESS)
+        status := flash.TEST_resetElection()
+        utils.evaluateSubStatus(status, @"TEST_resetElection() after the unmount", flash.SUCCESS)
+
+#endif
 PRI takeFreeLocks() : takenCount | lockId
 ' Take every hub lock LOCKNEW still gives, and keep them in heldLocks.
 
@@ -1316,19 +1343,39 @@ PRI waitForChange(pLong, oldValue, limitMs) : bChanged | waitLimit
             quit
         waitms(WORKER_POLL_MS)
 
-PRI stopUnfinished(workerCount) | workerIdx
-' Stop every worker that started and has not returned from its call.
+PRI stopUnfinished(workerCount) | workerIdx, bShown
+' Stop every worker that started and has not returned from its call; before the first is stopped, show the lock
+' election as it stands, while that worker still waits in it.
 
 ' @param workerCount - workers of the run
 
 ' Local Variables:
 ' @local workerIdx - number of the worker being looked at
+' @local bShown - TRUE once the election has been shown
 
+    bShown := FALSE
     workerIdx := -1
     repeat while ++workerIdx < workerCount
         if raceCogs[workerIdx] <> NO_COG AND NOT raceDone[workerIdx]
+            if NOT bShown
+                showElection()
+                bShown := TRUE
             DEBUG("* worker ", sdec_(workerIdx), " in cog ", sdec_(raceCogs[workerIdx]), " has not returned from its call: stopping it")
             COGSTOP(raceCogs[workerIdx])
+
+PRI showElection() | entryIdx
+' Show the driver's lock election, read without the lock: the lock, the election state and each cog's entry.
+
+' Local Variables:
+' @local entryIdx - number of the entry being shown, its cog
+
+    flash.TEST_electionState(@electionState)
+    DEBUG("* election at count ", uhex_long_(GETCT()), ": lock ",sdec_(electionState[flash.TEST_STATE_LOCK]), ", state ", sdec_(electionState[flash.TEST_STATE_ELECTION]), " (", sdec_(flash.ELECT_NONE), " none, ", sdec_(flash.ELECT_ALLOCATING), " allocating, ", sdec_(flash.ELECT_FAILED), " failed)")
+    repeat flash.TEST_ELECTION_ENTRIES with entryIdx
+        if electionState[flash.TEST_STATE_ENTRIES + entryIdx] == flash.TEST_COUNT_UNSET
+            DEBUG("*   cog ", sdec_(entryIdx), ": not in the election")
+        else
+            DEBUG("*   cog ", sdec_(entryIdx), ": entry ", uhex_long_(electionState[flash.TEST_STATE_ENTRIES + entryIdx]))
 
 PRI countSet(pFlags, flagCount) : setCount | flagIdx
 ' Count the flags of a list of LONG flags that are TRUE.
