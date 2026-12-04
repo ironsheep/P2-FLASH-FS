@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 29 NOV 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -37,6 +37,13 @@
 ''     slots. Exactly MAX_OPEN_DIRS get a listing handle, no two the same, and the rest get E_NO_HANDLE
 ''   - Lock released: after the error runs and after each race, each cog's next file open and directory
 ''     open succeed, and the listing table holds no slot that a failed or refused call left taken
+''
+'' The cogs call at the same moment, so the flash is audited only where no cog runs: before the cogs start
+'' and at the join of each phase. The main cog's own files are made while the workers wait and are audited
+'' as three new names; the files the workers create together are audited at the join as nine new names,
+'' with expectMovedAny() because the allocations of cogs that run together pick blocks at random. Every other
+'' phase and race writes nothing (a name that is opened for writing and closed with no byte written leaves
+'' no file), so each is audited at its join as a change of no block.
 
 CON
 
@@ -164,6 +171,7 @@ CON ' ---- Listing Slots ----
 OBJ
     dfs         : "flash_fs_folders"
     flash       : "flash_fs"
+    audit       : "RT_audit_utilities"
     utils       : "RT_folders_utilities"
 
 DAT  ' ---- Phase State ----
@@ -208,6 +216,9 @@ DAT  ' ---- Buffers and Names ----
     fmtFileB            BYTE                    "b#.dat", 0
     fmtFileC            BYTE                    "s#/c#.dat", 0      ' a file one folder below the owner's
     fmtAbsFileA         BYTE                    "/w#/a#.dat", 0
+    fmtStoredFileA      BYTE                    "w#/a#.dat", 0      ' the stored names of the owner's three files
+    fmtStoredFileB      BYTE                    "w#/b#.dat", 0
+    fmtStoredFileC      BYTE                    "w#/s#/c#.dat", 0
 
     pathRoot            BYTE                    "/", 0
     pathParent          BYTE                    "..", 0
@@ -237,6 +248,8 @@ PUB go() | status
     if status == flash.SUCCESS
         DEBUG(" ")
         DEBUG("* Flash mounted OK")
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()
         run_tests()
     else
         utils.showErrorCode(@"format() and mount()", status)
@@ -629,27 +642,61 @@ PRI list_current_folder(ownerIdx) : matchedMask, extraCount | pNameA, pNameB, pL
         else
             extraCount++
 
-PRI test_current_folders() | rootMask
+PRI test_current_folders() | rootMask, workerIdx
 ' Each cog changes to its own folder and creates files there; then all cogs, the main cog too, read and use their folders at once.
 
 ' Local Variables:
 ' @local rootMask - the owners' folders found in the root listing
+' @local workerIdx - the worker whose files are declared to the audit
 
     utils.startTestGroup(@"Current folder: every cog has its own")
 
+    audit.auditBegin()                                  ' the flash before any cog writes
     make_owner_files(OWNER_MAIN)                        ' the main cog's files are made first: the workers use every driver handle while they write
+    expect_owner_files(OWNER_MAIN)
+    audit.expectMovedAny()                              ' the allocations pick blocks at random, so the moves are not counted
+    utils.auditEndOp(@"the files of the main cog")
+
+    audit.auditBegin()                                  ' the flash as the main cog left it, before the workers write
     run_phase(CMD_CWD_MAKE, @"Every worker created its files under its own folder")
+    ifnot phaseTimedOut
+        repeat WORKER_COUNT with workerIdx
+            expect_owner_files(workerIdx)
+        audit.expectMovedAny()
+        utils.auditEndOp(@"the files of the workers")
 
     ifnot phaseTimedOut
+        audit.auditBegin()
         release_phase(CMD_CWD_CHECK)
         waitct(startTick)
         check_owner_folder(OWNER_MAIN)
         finish_phase(@"Every worker checked its own current folder")
 
     ifnot phaseTimedOut
+        utils.auditEndNoChange(@"the current folder checks of every cog")
         rootMask := root_folder_mask()
         utils.startTest(@"The root lists one folder for each cog and nothing else")
         utils.evaluateSingleValue(rootMask, @"folders listed, one bit for each cog", ROOT_ALL_FOLDERS)
+        utils.auditGroupVerdict()
+
+PRI expect_owner_files(ownerIdx) | pName
+' Declare to the audit the three files an owner created: a new name each, filled with FILL_BYTE, of FILE_A_BASE, FILE_B_BASE and FILE_C_BASE plus the owner's number bytes.
+
+' @param ownerIdx - number of the owner: a worker, or the main cog
+
+' Local Variables:
+' @local pName - the stored name of the file being declared
+
+    pName := scratch_slot(ownerIdx, SLOT_NAME_D)        ' the audit copies the name: one buffer serves the three
+    compose_name(pName, @fmtStoredFileA, ownerIdx)
+    audit.expectRunFill(0, FILE_A_BASE + ownerIdx, FILL_BYTE)
+    audit.expectNewFile(pName, 0, FILE_A_BASE + ownerIdx)
+    compose_name(pName, @fmtStoredFileB, ownerIdx)
+    audit.expectRunFill(0, FILE_B_BASE + ownerIdx, FILL_BYTE)
+    audit.expectNewFile(pName, 0, FILE_B_BASE + ownerIdx)
+    compose_name(pName, @fmtStoredFileC, ownerIdx)
+    audit.expectRunFill(0, FILE_C_BASE + ownerIdx, FILL_BYTE)
+    audit.expectNewFile(pName, 0, FILE_C_BASE + ownerIdx)
 
 PRI root_folder_mask() : folderMask | dirHandle, pEntry, ownerIdx, pFolderName, entryCount
 ' List the root and collect the folders of the owners.
@@ -780,10 +827,13 @@ PRI test_directory_entries() | cogIdx, otherIdx, distinctCount
 
     ifnot phaseTimedOut
         utils.startTestGroup(@"Directory entries: every cog reads its own entry")
+        audit.auditBegin()
         release_phase(CMD_LIST)
         waitct(startTick)
         run_listing(OWNER_MAIN)
         finish_phase(@"Every worker listed its own folder")
+        ifnot phaseTimedOut
+            utils.auditEndNoChange(@"the listings of every cog")
 
         distinctCount := 0
         repeat OWNER_COUNT with cogIdx
@@ -792,6 +842,8 @@ PRI test_directory_entries() | cogIdx, otherIdx, distinctCount
                     distinctCount++
         utils.startTest(@"Every cog's entry text has an address of its own")
         utils.evaluateSingleValue(distinctCount, @"pairs of cogs with different entry addresses", (OWNER_COUNT * (OWNER_COUNT - 1)) / 2)
+        ifnot phaseTimedOut
+            utils.auditGroupVerdict()
 
 ' ======================================================================
 ' error()
@@ -860,6 +912,7 @@ PRI test_error_isolation()
     ifnot phaseTimedOut
         utils.startTestGroup(@"error(): each cog holds its own code")
 
+        audit.auditBegin()
         errorMainRole := FAIL_NOT_DIR
         release_phase(CMD_ERRORS)
         waitct(startTick)
@@ -871,6 +924,9 @@ PRI test_error_isolation()
         waitct(startTick)
         run_errors(errorMainRole)
         finish_phase(@"Every worker finished the run in which the main cog succeeds")
+        ifnot phaseTimedOut
+            utils.auditEndNoChange(@"the failing calls of every cog, each refused")
+            utils.auditGroupVerdict()
 
 ' ======================================================================
 ' The lock after every path
@@ -916,7 +972,11 @@ PRI test_lock_released(pGroupName)
 
     ifnot phaseTimedOut
         utils.startTestGroup(pGroupName)
+        audit.auditBegin()
         run_phase(CMD_LOCKCHECK, @"Every worker opened and closed a file and a directory")
+        ifnot phaseTimedOut
+            utils.auditEndNoChange(@"the opens and closes of every cog")
+            utils.auditGroupVerdict()
 
 ' ======================================================================
 ' Clashing names
@@ -967,9 +1027,13 @@ PRI test_name_clash_race()
 
     ifnot phaseTimedOut
         utils.startTestGroup(@"Clashing names: two cogs create names that clash at the same moment")
+        audit.auditBegin()                              ' no round writes a byte: the winner's file is closed empty and leaves no file
         run_clash_rounds(ROUND_JITTER, RACE_ROUNDS)
         run_clash_rounds(ROUND_A_FIRST, ORDER_ROUNDS)
         run_clash_rounds(ROUND_B_FIRST, ORDER_ROUNDS)
+        ifnot phaseTimedOut
+            utils.auditEndNoChange(@"every round of the clashing names, the winner's empty file closed")
+            utils.auditGroupVerdict()
 
 PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMicro, winnerCount, loserCount, consistentCount, closeOkCount, winnerIdx, overlapRounds, maxLateTicks, shortestCall, lateTicks, callTicks, bAcked, firstIdx, loserCode
 ' Run roundCount rounds of one kind. In each, both contenders are released together with the delays of the kind: a random delay of a few
@@ -1124,6 +1188,7 @@ PRI test_listing_slot_race() | roundIdx, ownerIdx, ticksPerMicro, grantedCount, 
 
     ifnot phaseTimedOut
         utils.startTestGroup(@"Listing slots: more cogs than slots open a listing at the same moment")
+        audit.auditBegin()
         ticksPerMicro := clkfreq +/ MICROS_PER_SECOND
 
         utils.startTest(@"Every round: exactly MAX_OPEN_DIRS cogs get a different handle, the others get E_NO_HANDLE, each cog's error() is its own, every close succeeds")
@@ -1169,6 +1234,9 @@ PRI test_listing_slot_race() | roundIdx, ownerIdx, ticksPerMicro, grantedCount, 
             utils.evaluateSubValue(refusedCount, @"cogs that got E_NO_HANDLE", OWNER_COUNT - dfs.MAX_OPEN_DIRS)
             utils.evaluateSubValue(consistentCount, @"cogs whose error() matches their own call", OWNER_COUNT)
             utils.evaluateSubValue(closeOkCount, @"closes that succeeded", OWNER_COUNT)
+        ifnot phaseTimedOut
+            utils.auditEndNoChange(@"the listings the cogs opened and closed")
+            utils.auditGroupVerdict()
 
 PRI test_table_not_leaked() | openedCount, extraHandle, fillIdx
 ' Take every slot of the listing table: all must open, and one more must be refused. A slot left taken by a race, a

@@ -11,9 +11,15 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 02 DEC 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
+''
+'' Every call that changes a name is audited on the flash by the names it leaves (RT_folders_utilities):
+'' a file made or written is a new name with the bytes of the seeded pattern, a rename or a move a renamed
+'' head block, a delete a removed name, and a call that fails changes no block. A copy that fails is
+'' backed out: the destination as it was and no block of the copy left active, over a flash that holds a
+'' damaged block as well as over a good one. The full flash is filled and audited once whole.
 ''
 '' Tests, by group:
 ''   - Position and size: the driver's seek() to the current position, file_size_for_handle() and a
@@ -44,9 +50,7 @@ CON ' ---- Sizes and Counts ----
 
     ONE_BYTE            = 1
     NO_BYTES            = 0
-    NO_MISMATCH         = -1                                        ' first_mismatch() result when the buffers agree
     BYTE_MASK           = $FF
-    PATTERN_PAGE_SHIFT  = 8                                         ' 256-byte pages: a stale or misplaced page shows as a differing byte
     PATTERN_BYTES       = 8192                                      ' bytes of the pattern buffer, which is also the read buffer size
     CHUNK_BYTES         = 4096                                      ' bytes of one write() of a bulk file
     STR_BUFFER_BYTES    = 32
@@ -122,10 +126,15 @@ CON ' ---- Full Flash ----
     WORK_BYTES          = flash.BYTES_IN_HEAD_BLOCK + ((WORK_BLOCKS - ONE_BLOCK) * flash.BYTES_IN_BODY_BLOCK)  ' bytes that fill the workspace
     MAX_FILL_CHUNKS     = (WORK_BYTES / CHUNK_BYTES) + 3                                                       ' chunks after which a fill that never runs out is given up
     PROGRESS_CHUNKS     = 256                                                                                  ' chunks written between two progress lines
+    CHAIN_PLACES        = 4                                                                                    ' blocks of a file the damage cases look up
+    LAST_PLACE          = COPY_SOURCE_BLOCKS - ONE_BLOCK                                                       ' the place on the chain of the last block of the three-block source
+    DAMAGE_OFFSET       = $800                                                                                 ' the first data byte looked at for a set bit to clear
 
 OBJ
     dfs         : "flash_fs_folders"
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_folders_utilities"
 
 DAT
@@ -198,6 +207,7 @@ DAT
 ' Text the tests write and compare
     textHello           BYTE                    "hello", 0
     textRaw             BYTE                    "abc", 0
+    imageThree          BYTE                    FIRST_BYTE_VALUE, SECOND_BYTE_VALUE, THIRD_BYTE_VALUE
     folderStem          BYTE                    "folder", 0
     fileSuffix          BYTE                    ".dat", 0
 
@@ -226,6 +236,12 @@ ALIGNL
 
     listStored          LONG                    0                   ' entries the latest listing returned, which can exceed MAX_LISTED
     chunkTotal          LONG                    0                   ' bytes the latest fill accepted
+    chainAddrs          LONG                    0[CHAIN_PLACES]     ' the blocks of the file about to be damaged, head first
+
+ALIGNL
+
+' The bytes one write of the fill test puts in the file: the pattern at the file offsets of the chunk
+    chunkBuf            BYTE                    0[CHUNK_BYTES]
 
 PUB go() | status
 '' Run the folder layer fix regression tests.
@@ -246,6 +262,8 @@ PUB go() | status
     if status == flash.SUCCESS
         DEBUG(" ")
         DEBUG("* Flash mounted OK")
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()
         run_tests()
     else
         utils.showErrorCode(@"format() and mount()", status)
@@ -258,7 +276,7 @@ PUB go() | status
 PRI run_tests()
 ' Run every group, each on a flash formatted for it; the full flash group is last.
 
-    fill_pattern(@patternBuf, PATTERN_BYTES, SEED_FILE)
+    audit.patternFill(@patternBuf, 0, PATTERN_BYTES, SEED_FILE)
 
     test_position_group()
     test_path_group()
@@ -287,6 +305,7 @@ PRI test_position_group()
     test_extended_position()
     test_edit_survives_tell()
     test_boundary_edit()
+    utils.auditGroupVerdict()
 
 PRI test_read_position() | status, handle, bytesRead, bEof
 ' In "r" mode neither the end test nor file_size_for_handle() moves the position: the next read continues.
@@ -298,9 +317,9 @@ PRI test_read_position() | status, handle, bytesRead, bEof
 ' @local bEof - what the end test returned
 
     utils.startTest(@"read mode: the end test and file_size_for_handle() leave the position, and the next read continues")
-    status := write_file(@nameBig, @patternBuf, BIG_FILE_BYTES)
+    status := write_file(@nameBig, BIG_FILE_BYTES)
     expect_status(@"write of the two-block file", status, dfs.SUCCESS)
-    handle := dfs.open(@nameBig, dfs.FILEMODE_READ)
+    handle := utils.auditedOpen(@nameBig, dfs.FILEMODE_READ)
     utils.evaluateSubHandle(handle, @"open() for reading")
     if handle >= 0
         bytesRead := flash.read(handle, @readBuf, STEP_BYTES)
@@ -314,7 +333,7 @@ PRI test_read_position() | status, handle, bytesRead, bEof
         bytesRead := flash.read(handle, @readBuf + STEP_BYTES, STEP_BYTES)
         expect_value(@"second read", bytesRead, STEP_BYTES)
         expect_status(@"error() after the second read", flash.error(), dfs.SUCCESS)
-        expect_value(@"the second read holds the next bytes of the file", first_mismatch(@readBuf + STEP_BYTES, @patternBuf + STEP_BYTES, STEP_BYTES), NO_MISMATCH)
+        expect_value(@"the second read holds the next bytes of the file", audit.firstMismatch(@readBuf + STEP_BYTES, @patternBuf + STEP_BYTES, STEP_BYTES), audit.AUDIT_NO_MISMATCH)
         expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
 
 PRI test_write_position() | status, handle, bytesWritten
@@ -326,7 +345,7 @@ PRI test_write_position() | status, handle, bytesWritten
 ' @local bytesWritten - what write() returned
 
     utils.startTest(@"write mode: file_size_for_handle() answers from the bytes written, and the driver's seek() refuses the mode")
-    handle := dfs.open(@nameWrite, dfs.FILEMODE_WRITE)
+    handle := utils.auditedOpen(@nameWrite, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(handle, @"open() for writing")
     if handle >= 0
         bytesWritten := flash.write(handle, @patternBuf, SHORT_FILE_BYTES)
@@ -335,7 +354,7 @@ PRI test_write_position() | status, handle, bytesWritten
         expect_status(@"error() after file_size_for_handle()", flash.error(), dfs.SUCCESS)
         expect_status(@"seek() to the current position: a file open for writing has no position to ask for", flash.seek(handle, 0, flash.SK_CURRENT_POSN), flash.E_FILE_MODE)
         expect_status(@"error() after seek()", flash.error(), flash.E_FILE_MODE)
-        status := flash.close(handle)
+        status := utils.auditedClose(handle, utils.SOURCE_PATTERN, SEED_FILE, 0, SHORT_FILE_BYTES)
         expect_status(@"close()", status, dfs.SUCCESS)
         expect_value(@"file_size() after close()", dfs.file_size(@nameWrite), SHORT_FILE_BYTES)
 
@@ -348,18 +367,18 @@ PRI test_append_position() | status, handle, bytesWritten
 ' @local bytesWritten - what write() returned
 
     utils.startTest(@"append mode: file_size_for_handle() counts the old and the new bytes, also after flush()")
-    status := write_file(@nameAppend, @patternBuf, APPEND_BASE_BYTES)
+    status := write_file(@nameAppend, APPEND_BASE_BYTES)
     expect_status(@"write of the file to append to", status, dfs.SUCCESS)
-    handle := dfs.open(@nameAppend, dfs.FILEMODE_APPEND)
+    handle := utils.auditedOpen(@nameAppend, dfs.FILEMODE_APPEND)
     utils.evaluateSubHandle(handle, @"open() for appending")
     if handle >= 0
-        bytesWritten := flash.write(handle, @patternBuf, APPEND_MORE_BYTES)
+        bytesWritten := flash.write(handle, @patternBuf + APPEND_BASE_BYTES, APPEND_MORE_BYTES)     ' the pattern at the file offsets of the bytes
         expect_value(@"bytes appended", bytesWritten, APPEND_MORE_BYTES)
         expect_value(@"file_size_for_handle()", flash.file_size_for_handle(handle), APPEND_BASE_BYTES + APPEND_MORE_BYTES)
-        expect_status(@"flush()", flash.flush(handle), dfs.SUCCESS)
-        expect_status(@"wr_byte() after flush()", flash.wr_byte(handle, BYTE_MASK), dfs.SUCCESS)
+        expect_status(@"flush()", utils.auditedFlush(handle, utils.SOURCE_PATTERN, SEED_FILE, APPEND_BASE_BYTES, APPEND_MORE_BYTES), dfs.SUCCESS)    ' the byte that follows is appended to the committed file
+        expect_status(@"wr_byte() after flush()", flash.wr_byte(handle, audit.patternByte(APPEND_BASE_BYTES + APPEND_MORE_BYTES, SEED_FILE)), dfs.SUCCESS)
         expect_value(@"file_size_for_handle() after flush() and one more byte", flash.file_size_for_handle(handle), APPEND_BASE_BYTES + APPEND_MORE_BYTES + ONE_BYTE)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_PATTERN, SEED_FILE, APPEND_BASE_BYTES + APPEND_MORE_BYTES, ONE_BYTE), dfs.SUCCESS)
         expect_value(@"file_size() after close()", dfs.file_size(@nameAppend), APPEND_BASE_BYTES + APPEND_MORE_BYTES + ONE_BYTE)
 
 PRI test_extended_position() | handle, bytesWritten, bEof
@@ -371,9 +390,10 @@ PRI test_extended_position() | handle, bytesWritten, bEof
 ' @local bEof - what the end test returned
 
     utils.startTest(@"w+ mode: the position, file_size_for_handle() and the end test follow the writes and a seek")
-    handle := dfs.open(@nameExtended, dfs.FILEMODE_WRITE_EXTENDED)
+    handle := utils.auditedOpen(@nameExtended, dfs.FILEMODE_WRITE_EXTENDED)
     utils.evaluateSubHandle(handle, @"open() for w+")
     if handle >= 0
+        audit.steer()                                   ' the first write of a "w+" file takes a block
         bytesWritten := flash.write(handle, @patternBuf, SHORT_FILE_BYTES)
         expect_value(@"bytes written", bytesWritten, SHORT_FILE_BYTES)
         expect_value(@"the position after the write", flash.seek(handle, 0, flash.SK_CURRENT_POSN), SHORT_FILE_BYTES)
@@ -384,7 +404,7 @@ PRI test_extended_position() | handle, bytesWritten, bEof
         expect_value(@"the position after the seek", flash.seek(handle, 0, flash.SK_CURRENT_POSN), 0)
         bEof := at_end(handle)
         expect_bool(@"the end test after the seek", bEof, FALSE)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_PATTERN, SEED_FILE, 0, SHORT_FILE_BYTES), dfs.SUCCESS)
 
 PRI test_edit_survives_tell() | handle, editByte, beforeOffset
 ' An "r+" edit in the middle of a block is still there after the position, close and reopen.
@@ -395,22 +415,26 @@ PRI test_edit_survives_tell() | handle, editByte, beforeOffset
 ' @local beforeOffset - the offset of the byte before the edit
 
     utils.startTest(@"r+ mode: an edit survives the position, close and reopen")
-    editByte := pattern_byte(MID_EDIT_OFFSET, SEED_FILE) ^ BYTE_MASK
-    handle := dfs.open(@nameBig, dfs.FILEMODE_READ_EXTENDED)
+    editByte := audit.patternByte(MID_EDIT_OFFSET, SEED_FILE) ^ BYTE_MASK
+    handle := utils.auditedOpen(@nameBig, dfs.FILEMODE_READ_EXTENDED)
     utils.evaluateSubHandle(handle, @"open() for r+")
     if handle >= 0
         expect_value(@"seek() to the edit", flash.seek(handle, MID_EDIT_OFFSET, flash.SK_FILE_START), MID_EDIT_OFFSET)
         expect_status(@"wr_byte()", flash.wr_byte(handle, editByte), dfs.SUCCESS)
         expect_value(@"the position after the edit", flash.seek(handle, 0, flash.SK_CURRENT_POSN), MID_EDIT_OFFSET + ONE_BYTE)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
-    handle := dfs.open(@nameBig, dfs.FILEMODE_READ)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_PATTERN, SEED_FILE, 0, 0), dfs.SUCCESS)
+        audit.expectRun(0, BIG_FILE_BYTES, SEED_FILE)                   ' the file as it was, and the byte over the byte at the edit offset
+        audit.expectRunFill(MID_EDIT_OFFSET, ONE_BYTE, editByte)
+        audit.expectBlocksRewritten(@nameBig, ONE_BLOCK)
+        utils.auditEndWriter(@"close() of the r+ writer")
+    handle := utils.auditedOpen(@nameBig, dfs.FILEMODE_READ)
     utils.evaluateSubHandle(handle, @"reopen for reading")
     if handle >= 0
         expect_value(@"seek() to the edit", flash.seek(handle, MID_EDIT_OFFSET, flash.SK_FILE_START), MID_EDIT_OFFSET)
         expect_value(@"the edited byte", flash.rd_byte(handle), editByte)
-        expect_value(@"the byte after the edit", flash.rd_byte(handle), pattern_byte(MID_EDIT_OFFSET + ONE_BYTE, SEED_FILE))
+        expect_value(@"the byte after the edit", flash.rd_byte(handle), audit.patternByte(MID_EDIT_OFFSET + ONE_BYTE, SEED_FILE))
         beforeOffset := flash.seek(handle, MID_EDIT_OFFSET - ONE_BYTE, flash.SK_FILE_START)
-        expect_value(@"the byte before the edit", flash.rd_byte(handle), pattern_byte(beforeOffset, SEED_FILE))
+        expect_value(@"the byte before the edit", flash.rd_byte(handle), audit.patternByte(beforeOffset, SEED_FILE))
         expect_status(@"close() of the reader", flash.close(handle), dfs.SUCCESS)
 
 PRI test_boundary_edit() | status, handle, headEdit, bodyEdit, bEof
@@ -424,33 +448,41 @@ PRI test_boundary_edit() | status, handle, headEdit, bodyEdit, bEof
 ' @local bEof - what the end test returned
 
     utils.startTest(@"r+ mode: an edit in the last byte of a block survives the position at the block boundary, close and reopen")
-    status := write_file(@nameBlocks, @patternBuf, THREE_BLOCK_BYTES)
+    status := write_file(@nameBlocks, THREE_BLOCK_BYTES)
     expect_status(@"write of the three-block file", status, dfs.SUCCESS)
-    headEdit := pattern_byte(HEAD_LAST_OFFSET, SEED_FILE) ^ BYTE_MASK
-    bodyEdit := pattern_byte(BODY_LAST_OFFSET, SEED_FILE) ^ BYTE_MASK
-    handle := dfs.open(@nameBlocks, dfs.FILEMODE_READ_EXTENDED)
+    headEdit := audit.patternByte(HEAD_LAST_OFFSET, SEED_FILE) ^ BYTE_MASK
+    bodyEdit := audit.patternByte(BODY_LAST_OFFSET, SEED_FILE) ^ BYTE_MASK
+    handle := utils.auditedOpen(@nameBlocks, dfs.FILEMODE_READ_EXTENDED)
     utils.evaluateSubHandle(handle, @"open() for r+")
     if handle >= 0
         expect_value(@"seek() to the last byte of the head block", flash.seek(handle, HEAD_LAST_OFFSET, flash.SK_FILE_START), HEAD_LAST_OFFSET)
         expect_status(@"wr_byte() of the last byte of the head block", flash.wr_byte(handle, headEdit), dfs.SUCCESS)
+        audit.steer()                                   ' the position at the end of a block commits the edit: the block it takes is named
         expect_value(@"the position at the end of the head block", flash.seek(handle, 0, flash.SK_CURRENT_POSN), HEAD_LAST_OFFSET + ONE_BYTE)
         expect_status(@"error() after the position call", flash.error(), dfs.SUCCESS)
+        audit.steer()
         expect_value(@"seek() to the last byte of the first body block", flash.seek(handle, BODY_LAST_OFFSET, flash.SK_FILE_START), BODY_LAST_OFFSET)
         expect_status(@"wr_byte() of the last byte of the body block", flash.wr_byte(handle, bodyEdit), dfs.SUCCESS)
+        audit.steer()
         expect_value(@"the position at the end of the body block", flash.seek(handle, 0, flash.SK_CURRENT_POSN), BODY_LAST_OFFSET + ONE_BYTE)
         bEof := at_end(handle)
         expect_bool(@"the end test at the end of the body block", bEof, FALSE)
         expect_value(@"file_size_for_handle()", flash.file_size_for_handle(handle), THREE_BLOCK_BYTES)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
-    handle := dfs.open(@nameBlocks, dfs.FILEMODE_READ)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_PATTERN, SEED_FILE, 0, 0), dfs.SUCCESS)
+        audit.expectRun(0, THREE_BLOCK_BYTES, SEED_FILE)                ' the file as it was, and the two bytes over the last byte of each of its first two blocks
+        audit.expectRunFill(HEAD_LAST_OFFSET, ONE_BYTE, headEdit)
+        audit.expectRunFill(BODY_LAST_OFFSET, ONE_BYTE, bodyEdit)
+        audit.expectBlocksRewritten(@nameBlocks, 2)
+        utils.auditEndWriter(@"close() of the r+ writer")
+    handle := utils.auditedOpen(@nameBlocks, dfs.FILEMODE_READ)
     utils.evaluateSubHandle(handle, @"reopen for reading")
     if handle >= 0
         expect_value(@"seek() to the head block edit", flash.seek(handle, HEAD_LAST_OFFSET, flash.SK_FILE_START), HEAD_LAST_OFFSET)
         expect_value(@"the last byte of the head block", flash.rd_byte(handle), headEdit)
-        expect_value(@"the first byte of the first body block", flash.rd_byte(handle), pattern_byte(HEAD_LAST_OFFSET + ONE_BYTE, SEED_FILE))
+        expect_value(@"the first byte of the first body block", flash.rd_byte(handle), audit.patternByte(HEAD_LAST_OFFSET + ONE_BYTE, SEED_FILE))
         expect_value(@"seek() to the body block edit", flash.seek(handle, BODY_LAST_OFFSET, flash.SK_FILE_START), BODY_LAST_OFFSET)
         expect_value(@"the last byte of the first body block", flash.rd_byte(handle), bodyEdit)
-        expect_value(@"the first byte of the next block", flash.rd_byte(handle), pattern_byte(BODY_LAST_OFFSET + ONE_BYTE, SEED_FILE))
+        expect_value(@"the first byte of the next block", flash.rd_byte(handle), audit.patternByte(BODY_LAST_OFFSET + ONE_BYTE, SEED_FILE))
         expect_status(@"close() of the reader", flash.close(handle), dfs.SUCCESS)
 
 ' ======================================================================
@@ -471,6 +503,7 @@ PRI test_path_group()
     test_limit_direct()
     test_limit_split()
     test_limit_through_folder()
+    utils.auditGroupVerdict()
 
 PRI test_cd_forms()
 ' Every form of a folder path is stored without a leading, trailing, doubled, "." or ".." part.
@@ -514,23 +547,23 @@ PRI test_file_forms() | bFound
 ' @local bFound - what exists() returned
 
     utils.startTest(@"open() refuses a null path and every path that names the root, with E_BAD_FILENAME")
-    expect_handle_code(@"open() of a null path", dfs.open(0, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of the empty path", dfs.open(@pathEmpty, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of /", dfs.open(@pathRoot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of //", dfs.open(@pathDoubleRoot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of .", dfs.open(@pathDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of ..", dfs.open(@pathDotDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of dirA/..", dfs.open(@pathDirADotDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of a null path", utils.auditedOpen(0, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of the empty path", utils.auditedOpen(@pathEmpty, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of /", utils.auditedOpen(@pathRoot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of //", utils.auditedOpen(@pathDoubleRoot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of .", utils.auditedOpen(@pathDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of ..", utils.auditedOpen(@pathDotDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of dirA/..", utils.auditedOpen(@pathDirADotDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
     bFound := dfs.exists(@pathEmpty)
     expect_bool(@"exists() of the empty path", bFound, FALSE)
     expect_status(@"error() after exists() of the empty path", dfs.error(), dfs.E_BAD_FILENAME)
 
     utils.startTest(@"a path with an absolute, a parent or a trailing form names the file the stored form says")
-    expect_status(@"write of /x", write_file(@pathAbsX, @patternBuf, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"write of /x", write_file(@pathAbsX, SHORT_FILE_BYTES), dfs.SUCCESS)
     expect_bool(@"exists() of x", dfs.exists(@pathBareX), TRUE)
-    expect_status(@"write of ../x from the root", write_file(@pathParentX, @patternBuf, STEP_BYTES), dfs.SUCCESS)
+    expect_status(@"write of ../x from the root", write_file(@pathParentX, STEP_BYTES), dfs.SUCCESS)
     expect_value(@"file_size() of x: the second write replaced the first", dfs.file_size(@pathBareX), STEP_BYTES)
-    expect_status(@"write of x/", write_file(@pathTrailingX, @patternBuf, ONE_BYTE), dfs.SUCCESS)
+    expect_status(@"write of x/", write_file(@pathTrailingX, ONE_BYTE), dfs.SUCCESS)
     expect_value(@"file_size() of x: x/ names the file x", dfs.file_size(@pathBareX), ONE_BYTE)
 
 PRI test_doubled_slash() | blockId, fileBytes, status
@@ -542,7 +575,7 @@ PRI test_doubled_slash() | blockId, fileBytes, status
 ' @local status - what directory() returned
 
     utils.startTest(@"a doubled / in a name is one /: the file is in the folder and directory() lists it")
-    expect_status(@"write of a//b.dat", write_file(@pathDoubleName, @patternBuf, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"write of a//b.dat", write_file(@pathDoubleName, SHORT_FILE_BYTES), dfs.SUCCESS)
     expect_bool(@"exists() of a/b.dat", dfs.exists(@pathSingleName), TRUE)
     expect_status(@"changeDirectory() into a", dfs.changeDirectory(@pathFolderA), dfs.SUCCESS)
     blockId := 0
@@ -561,19 +594,19 @@ PRI test_name_rule_in_folder() | handle, bFound
 
     utils.startTest(@"in folder dirA, open() of the empty path, . and x/.. return E_BAD_FILENAME and make no file named dirA")
     dfs.changeDirectory(@pathAbsDirA)
-    expect_handle_code(@"open() of the empty path", dfs.open(@pathEmpty, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of .", dfs.open(@pathDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_handle_code(@"open() of x/..", dfs.open(@pathNameDotDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of the empty path", utils.auditedOpen(@pathEmpty, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of .", utils.auditedOpen(@pathDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of x/..", utils.auditedOpen(@pathNameDotDot, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
     bFound := dfs.exists(@pathAbsDirA)
     expect_bool(@"exists() of a file named dirA at the root", bFound, FALSE)
     expect_status(@"error() after exists()", dfs.error(), dfs.SUCCESS)
 
     utils.startTest(@"in folder dirA, open() of x/ makes the file dirA/x")
-    handle := dfs.open(@pathTrailingX, dfs.FILEMODE_WRITE)
+    handle := utils.auditedOpen(@pathTrailingX, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(handle, @"open() of x/")
     if handle >= 0
         expect_value(@"bytes written", flash.write(handle, @patternBuf, SHORT_FILE_BYTES), SHORT_FILE_BYTES)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_PATTERN, SEED_FILE, 0, SHORT_FILE_BYTES), dfs.SUCCESS)
     dfs.changeDirectory(@pathRoot)
     expect_value(@"file_size() of dirA/x from the root", dfs.file_size(@pathDirAX), SHORT_FILE_BYTES)
     expect_bool(@"exists() of x at the root is untouched by this call", dfs.exists(@pathAbsDirAX), TRUE)
@@ -588,7 +621,7 @@ PRI test_limit_direct() | status, bFound
     utils.startTest(@"a name of 127 characters opens, is found, and lists in full from the root")
     fresh_flash_quiet()
     build_text(@pathText, "a", NAME_LIMIT)
-    status := write_file(@pathText, @patternBuf, SHORT_FILE_BYTES)
+    status := write_file(@pathText, SHORT_FILE_BYTES)
     expect_status(@"write of the 127-character name", status, dfs.SUCCESS)
     expect_bool(@"exists()", dfs.exists(@pathText), TRUE)
     expect_value(@"file_size()", dfs.file_size(@pathText), SHORT_FILE_BYTES)
@@ -599,13 +632,13 @@ PRI test_limit_direct() | status, bFound
 
     utils.startTest(@"a name of 128 characters returns E_BAD_FILENAME from every call that takes a path")
     build_text(@pathText, "a", OVER_LIMIT)
-    expect_handle_code(@"open()", dfs.open(@pathText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open()", utils.auditedOpen(@pathText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
     bFound := dfs.exists(@pathText)
     expect_bool(@"exists()", bFound, FALSE)
     expect_status(@"error() after exists()", dfs.error(), dfs.E_BAD_FILENAME)
     expect_value(@"file_size()", dfs.file_size(@pathText), dfs.E_BAD_FILENAME)
-    expect_status(@"create_file()", dfs.create_file(@pathText, FILL_VALUE, ONE_BYTE), dfs.E_BAD_FILENAME)
-    expect_status(@"deleteFile()", dfs.deleteFile(@pathText), dfs.E_BAD_FILENAME)
+    expect_status(@"create_file()", utils.createFile(@pathText, FILL_VALUE, ONE_BYTE), dfs.E_BAD_FILENAME)
+    expect_status(@"deleteFile()", utils.deleteFile(@pathText), dfs.E_BAD_FILENAME)
     expect_status(@"changeDirectory()", dfs.changeDirectory(@pathText), dfs.E_BAD_FILENAME)
     expect_text(@"the folder is left as it was", cwd_stored(), @pathEmpty)
     expect_handle_code(@"openDirectory()", dfs.openDirectory(@pathText), dfs.E_BAD_FILENAME)
@@ -618,12 +651,12 @@ PRI test_limit_split() | status
 
     utils.startTest(@"a folder and a name of 127 characters in all open and are found; 128 returns E_BAD_FILENAME")
     build_split(@pathText, SPLIT_NAME_CHARS)
-    status := write_file(@pathText, @patternBuf, SHORT_FILE_BYTES)
+    status := write_file(@pathText, SHORT_FILE_BYTES)
     expect_status(@"write of the 127-character path", status, dfs.SUCCESS)
     expect_value(@"file_size()", dfs.file_size(@pathText), SHORT_FILE_BYTES)
     build_split(@pathText, SPLIT_NAME_CHARS + ONE_BYTE)
-    expect_handle_code(@"open() of the 128-character path", dfs.open(@pathText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
-    expect_status(@"create_file() of the 128-character path", dfs.create_file(@pathText, FILL_VALUE, ONE_BYTE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of the 128-character path", utils.auditedOpen(@pathText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_status(@"create_file() of the 128-character path", utils.createFile(@pathText, FILL_VALUE, ONE_BYTE), dfs.E_BAD_FILENAME)
 
 PRI test_limit_through_folder() | status, blockId, fileBytes
 ' A current folder of 100 characters and a relative name that makes exactly 127 open and list; one character more is refused.
@@ -640,7 +673,7 @@ PRI test_limit_through_folder() | status, blockId, fileBytes
     build_text(@bareText, "n", CWD_NAME_CHARS)
     absText[0] := dfs.PATH_SEPARATOR                    ' from the root: without it the path is relative to the long folder
     join_path(@absText + ONE_BYTE, @cwdText, @bareText)
-    status := write_file(@bareText, @patternBuf, SHORT_FILE_BYTES)
+    status := write_file(@bareText, SHORT_FILE_BYTES)
     expect_status(@"write of the relative name", status, dfs.SUCCESS)
     expect_bool(@"exists() of the relative name", dfs.exists(@bareText), TRUE)
     expect_value(@"file_size() of the same file by its full path", dfs.file_size(@absText), SHORT_FILE_BYTES)
@@ -649,13 +682,13 @@ PRI test_limit_through_folder() | status, blockId, fileBytes
     expect_status(@"directory() in the long folder", status, dfs.SUCCESS)
     expect_text(@"the file the folder lists", @dirNameBuf, @bareText)
     build_text(@bareText, "n", CWD_NAME_CHARS + ONE_BYTE)
-    expect_handle_code(@"open() of a relative name that makes 128", dfs.open(@bareText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of a relative name that makes 128", utils.auditedOpen(@bareText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
     expect_bool(@"exists() of that name", dfs.exists(@bareText), FALSE)
     expect_status(@"error() after exists()", dfs.error(), dfs.E_BAD_FILENAME)
-    expect_status(@"create_file() of that name", dfs.create_file(@bareText, FILL_VALUE, ONE_BYTE), dfs.E_BAD_FILENAME)
+    expect_status(@"create_file() of that name", utils.createFile(@bareText, FILL_VALUE, ONE_BYTE), dfs.E_BAD_FILENAME)
     join_path(@absText, @cwdText, @bareText)
     dfs.changeDirectory(@pathRoot)
-    expect_handle_code(@"open() of the same name from the root", dfs.open(@absText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
+    expect_handle_code(@"open() of the same name from the root", utils.auditedOpen(@absText, dfs.FILEMODE_WRITE), dfs.E_BAD_FILENAME)
 
 ' ======================================================================
 ' Directory entries
@@ -669,6 +702,7 @@ PRI test_listing_group()
 
     test_full_names()
     test_many_folders()
+    utils.auditGroupVerdict()
 
 PRI test_full_names() | status, count, dirHandle, pEntry
 ' A name longer than 8.3 lists in full, a name with no extension lists as it is, and a folder lists by its name.
@@ -680,11 +714,11 @@ PRI test_full_names() | status, count, dirHandle, pEntry
 ' @local pEntry - the entry readDirectoryHandle() returned
 
     utils.startTest(@"fileName() returns the full name of an entry, with no 8.3 form and no padding")
-    status := dfs.create_file(@nameSensor, FILL_VALUE, SHORT_FILE_BYTES)
+    status := utils.createFile(@nameSensor, FILL_VALUE, SHORT_FILE_BYTES)
     expect_status(@"create_file() of a name longer than 8.3", status, dfs.SUCCESS)
-    expect_status(@"create_file() of a name with no extension", dfs.create_file(@nameReadme, FILL_VALUE, ONE_BYTE), dfs.SUCCESS)
-    expect_status(@"create_file() of a name with a one-letter extension", dfs.create_file(@nameAC, FILL_VALUE, ONE_BYTE), dfs.SUCCESS)
-    expect_status(@"create_file() in a folder", dfs.create_file(@nameDhSubFile, FILL_VALUE, ONE_BYTE), dfs.SUCCESS)
+    expect_status(@"create_file() of a name with no extension", utils.createFile(@nameReadme, FILL_VALUE, ONE_BYTE), dfs.SUCCESS)
+    expect_status(@"create_file() of a name with a one-letter extension", utils.createFile(@nameAC, FILL_VALUE, ONE_BYTE), dfs.SUCCESS)
+    expect_status(@"create_file() in a folder", utils.createFile(@nameDhSubFile, FILL_VALUE, ONE_BYTE), dfs.SUCCESS)
     count := list_folder(@pathRoot)
     expect_value(@"entries of the root", count, NAME_TEST_ENTRIES)
     expect_value(@"times the long name is listed", times_listed(@nameSensor), ONE_ENTRY)
@@ -725,7 +759,7 @@ PRI test_many_folders() | fileIdx, folderIdx, createFailures, count, shownCount,
     repeat FILES_PER_FOLDER with fileIdx                ' a round of files at a time: the folders alternate in block ID order
         repeat FOLDER_COUNT with folderIdx
             build_folder_file(@pathText, folderIdx, fileIdx)
-            if dfs.create_file(@pathText, FILL_VALUE, ONE_BYTE) <> dfs.SUCCESS
+            if utils.createFile(@pathText, FILL_VALUE, ONE_BYTE) <> dfs.SUCCESS
                 createFailures++
     expect_value(@"files that were not made", createFailures, 0)
     count := list_folder(@pathRoot)
@@ -757,6 +791,7 @@ PRI test_handle_kind_group()
     fresh_flash()
 
     test_same_value_handles()
+    utils.auditGroupVerdict()
 
 PRI test_same_value_handles() | fileHandle, dirHandle, pEntry
 ' A listing handle is 0 .. MAX_OPEN_DIRS - 1 and a file handle starts at FS_HANDLE_BASE: with the default base of 0 the first of each is 0.
@@ -768,7 +803,7 @@ PRI test_same_value_handles() | fileHandle, dirHandle, pEntry
 ' @local pEntry - what readDirectoryHandle() returned
 
     utils.startTest(@"a listing handle and a file handle of the same value are not the same handle: closing one leaves the other open")
-    fileHandle := dfs.open(@nameWrite, dfs.FILEMODE_WRITE)
+    fileHandle := utils.auditedOpen(@nameWrite, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(fileHandle, @"open() for writing")
     dirHandle := dfs.openDirectory(@pathRoot)
     utils.evaluateSubHandle(dirHandle, @"openDirectory()")
@@ -777,16 +812,16 @@ PRI test_same_value_handles() | fileHandle, dirHandle, pEntry
         expect_value(@"bytes written", flash.write(fileHandle, @patternBuf, STEP_BYTES), STEP_BYTES)
         dfs.closeDirectoryHandle(dirHandle)
         expect_status(@"error() after closeDirectoryHandle()", dfs.error(), dfs.SUCCESS)
-        expect_value(@"bytes written after the listing closed", flash.write(fileHandle, @patternBuf, STEP_BYTES), STEP_BYTES)
+        expect_value(@"bytes written after the listing closed", flash.write(fileHandle, @patternBuf + STEP_BYTES, STEP_BYTES), STEP_BYTES)
         pEntry := dfs.readDirectoryHandle(dirHandle)
         expect_value(@"readDirectoryHandle() of the closed listing", pEntry, 0)
         expect_status(@"error() after readDirectoryHandle(): the file's handle is not a listing", dfs.error(), dfs.E_BAD_HANDLE)
-        expect_status(@"close() of the file handle", flash.close(fileHandle), dfs.SUCCESS)
+        expect_status(@"close() of the file handle", utils.auditedClose(fileHandle, utils.SOURCE_PATTERN, SEED_FILE, 0, STEP_BYTES + STEP_BYTES), dfs.SUCCESS)
         expect_value(@"file_size() after close(): both writes were committed", dfs.file_size(@nameWrite), STEP_BYTES + STEP_BYTES)
     elseif dirHandle >= 0
         dfs.closeDirectoryHandle(dirHandle)
     elseif fileHandle >= 0
-        flash.close(fileHandle)
+        utils.auditedClose(fileHandle, utils.SOURCE_PATTERN, SEED_FILE, 0, 0)
 
 ' ======================================================================
 ' moveFile
@@ -802,6 +837,7 @@ PRI test_move_group()
     test_move_leading_slash()
     test_move_exact_limit()
     test_move_over_limit()
+    utils.auditGroupVerdict()
 
 PRI test_move_over_long() | status
 ' A destination folder that makes the moved name too long is refused and the file stays where it was.
@@ -810,9 +846,9 @@ PRI test_move_over_long() | status
 ' @local status - the status of a call
 
     utils.startTest(@"moveFile() to a folder of 120 characters with a 20-character name returns E_BAD_FILENAME and leaves the file")
-    expect_status(@"create_file()", dfs.create_file(@nameLongMove, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"create_file()", utils.createFile(@nameLongMove, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
     build_text(@destText, "d", LONG_FOLDER_CHARS)
-    status := dfs.moveFile(@nameLongMove, @destText)
+    status := utils.moveFile(@nameLongMove, @destText)
     expect_status(@"moveFile()", status, dfs.E_BAD_FILENAME)
     expect_status(@"error()", dfs.error(), dfs.E_BAD_FILENAME)
     expect_bool(@"the file is still at its name", dfs.exists(@nameLongMove), TRUE)
@@ -825,10 +861,10 @@ PRI test_move_leading_slash() | count
 ' @local count - the entries of the root
 
     utils.startTest(@"moveFile() to /dirB and to //dirB// stores dirB/name, with no leading or doubled /")
-    expect_status(@"create_file() of the first file", dfs.create_file(@nameLead, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
-    expect_status(@"create_file() of the second file", dfs.create_file(@nameLead2, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
-    expect_status(@"moveFile() to /dirB", dfs.moveFile(@nameLead, @pathAbsDirB), dfs.SUCCESS)
-    expect_status(@"moveFile() to //dirB//", dfs.moveFile(@nameLead2, @pathAbsDirBGap), dfs.SUCCESS)
+    expect_status(@"create_file() of the first file", utils.createFile(@nameLead, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"create_file() of the second file", utils.createFile(@nameLead2, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"moveFile() to /dirB", utils.moveFile(@nameLead, @pathAbsDirB), dfs.SUCCESS)
+    expect_status(@"moveFile() to //dirB//", utils.moveFile(@nameLead2, @pathAbsDirBGap), dfs.SUCCESS)
     expect_value(@"file_size() of dirB/lead.dat", dfs.file_size(@nameDirBLead), SHORT_FILE_BYTES)
     expect_value(@"file_size() of dirB/lead2.dat", dfs.file_size(@nameDirBLead2), SHORT_FILE_BYTES)
     expect_bool(@"exists() of lead.dat at the root", dfs.exists(@nameLead), FALSE)
@@ -844,14 +880,14 @@ PRI test_move_exact_limit() | status
 ' @local status - the status of a call
 
     utils.startTest(@"moveFile() whose stored name is exactly 127 characters succeeds, with the destination F and /F")
-    expect_status(@"create_file() of the first file", dfs.create_file(@nameMoveA, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
-    expect_status(@"create_file() of the second file", dfs.create_file(@nameMoveB, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"create_file() of the first file", utils.createFile(@nameMoveA, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"create_file() of the second file", utils.createFile(@nameMoveB, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
     build_text(@destText, "f", MOVE_FIT_CHARS)
     build_text(@pathText, "/", ONE_BYTE)
     bytemove(@pathText + ONE_BYTE, @destText, MOVE_FIT_CHARS + ONE_BYTE)
-    status := dfs.moveFile(@nameMoveA, @destText)
+    status := utils.moveFile(@nameMoveA, @destText)
     expect_status(@"moveFile() to F", status, dfs.SUCCESS)
-    status := dfs.moveFile(@nameMoveB, @pathText)
+    status := utils.moveFile(@nameMoveB, @pathText)
     expect_status(@"moveFile() to /F", status, dfs.SUCCESS)
     join_path(@absText, @destText, @nameMoveA)
     expect_value(@"file_size() of F/mva.dat", dfs.file_size(@absText), SHORT_FILE_BYTES)
@@ -866,14 +902,14 @@ PRI test_move_over_limit() | status
 ' @local status - the status of a call
 
     utils.startTest(@"moveFile() whose stored name would be 128 characters returns E_BAD_FILENAME, with the destination F and /F")
-    expect_status(@"create_file() of the first file", dfs.create_file(@nameMoveC, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
-    expect_status(@"create_file() of the second file", dfs.create_file(@nameMoveD, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"create_file() of the first file", utils.createFile(@nameMoveC, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"create_file() of the second file", utils.createFile(@nameMoveD, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
     build_text(@destText, "f", MOVE_OVER_CHARS)
     build_text(@pathText, "/", ONE_BYTE)
     bytemove(@pathText + ONE_BYTE, @destText, MOVE_OVER_CHARS + ONE_BYTE)
-    status := dfs.moveFile(@nameMoveC, @destText)
+    status := utils.moveFile(@nameMoveC, @destText)
     expect_status(@"moveFile() to F", status, dfs.E_BAD_FILENAME)
-    status := dfs.moveFile(@nameMoveD, @pathText)
+    status := utils.moveFile(@nameMoveD, @pathText)
     expect_status(@"moveFile() to /F", status, dfs.E_BAD_FILENAME)
     expect_bool(@"mvc.dat is still at the root", dfs.exists(@nameMoveC), TRUE)
     expect_bool(@"mvd.dat is still at the root", dfs.exists(@nameMoveD), TRUE)
@@ -892,6 +928,7 @@ PRI test_error_group()
     test_short_reads()
     test_format_mounts()
     test_unmount_commits()
+    utils.auditGroupVerdict()
 
 PRI test_rd_str_codes() | handle, bytesRead
 ' A string that does not fit the buffer, or ends the file before its zero, puts its code in error().
@@ -901,32 +938,32 @@ PRI test_rd_str_codes() | handle, bytesRead
 ' @local bytesRead - what rd_str() returned
 
     utils.startTest(@"rd_str() puts E_TRUNCATED_STRING and E_INCOMPLETE_STRING in error()")
-    handle := dfs.open(@nameTextHello, dfs.FILEMODE_WRITE)
+    handle := utils.auditedOpen(@nameTextHello, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(handle, @"open() of the string file")
     if handle >= 0
         expect_status(@"wr_str()", flash.wr_str(handle, @textHello), dfs.SUCCESS)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
-    handle := dfs.open(@nameTextRaw, dfs.FILEMODE_WRITE)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_BYTES, @textHello, 0, strsize(@textHello) + ONE_BYTE), dfs.SUCCESS)
+    handle := utils.auditedOpen(@nameTextRaw, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(handle, @"open() of the file with no zero")
     if handle >= 0
         expect_value(@"bytes written", flash.write(handle, @textRaw, RAW_TEXT_BYTES), RAW_TEXT_BYTES)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_BYTES, @textRaw, 0, RAW_TEXT_BYTES), dfs.SUCCESS)
 
-    handle := dfs.open(@nameTextHello, dfs.FILEMODE_READ)
+    handle := utils.auditedOpen(@nameTextHello, dfs.FILEMODE_READ)
     utils.evaluateSubHandle(handle, @"open() for reading")
     if handle >= 0
         bytesRead := flash.rd_str(handle, @strBuf, SMALL_BUFFER)
         expect_status(@"error() after a read into a buffer that is too small", flash.error(), dfs.E_TRUNCATED_STRING)
         expect_value(@"characters placed", bytesRead, strsize(@strBuf))
         expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
-    handle := dfs.open(@nameTextRaw, dfs.FILEMODE_READ)
+    handle := utils.auditedOpen(@nameTextRaw, dfs.FILEMODE_READ)
     utils.evaluateSubHandle(handle, @"open() of the file with no zero for reading")
     if handle >= 0
         bytesRead := flash.rd_str(handle, @strBuf, STR_BUFFER_BYTES)
         expect_status(@"error() after a read of a string the file ends before", flash.error(), flash.E_INCOMPLETE_STRING)
         expect_value(@"characters placed", bytesRead, RAW_TEXT_BYTES)
         expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
-    handle := dfs.open(@nameTextHello, dfs.FILEMODE_READ)
+    handle := utils.auditedOpen(@nameTextHello, dfs.FILEMODE_READ)
     utils.evaluateSubHandle(handle, @"open() for a whole read")
     if handle >= 0
         bytesRead := flash.rd_str(handle, @strBuf, STR_BUFFER_BYTES)
@@ -944,14 +981,14 @@ PRI test_short_reads() | handle, longValue, wordValue
 ' @local wordValue - what rd_word() returned
 
     utils.startTest(@"rd_long() and rd_word() with too few bytes left put E_END_OF_FILE in error()")
-    handle := dfs.open(@nameThree, dfs.FILEMODE_WRITE)
+    handle := utils.auditedOpen(@nameThree, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(handle, @"open() of the three-byte file")
     if handle >= 0
         expect_status(@"wr_byte() 1", flash.wr_byte(handle, FIRST_BYTE_VALUE), dfs.SUCCESS)
         expect_status(@"wr_byte() 2", flash.wr_byte(handle, SECOND_BYTE_VALUE), dfs.SUCCESS)
         expect_status(@"wr_byte() 3", flash.wr_byte(handle, THIRD_BYTE_VALUE), dfs.SUCCESS)
-        expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
-    handle := dfs.open(@nameThree, dfs.FILEMODE_READ)
+        expect_status(@"close()", utils.auditedClose(handle, utils.SOURCE_BYTES, @imageThree, 0, THREE_BYTE_FILE), dfs.SUCCESS)
+    handle := utils.auditedOpen(@nameThree, dfs.FILEMODE_READ)
     utils.evaluateSubHandle(handle, @"open() for reading")
     if handle >= 0
         longValue := flash.rd_long(handle)
@@ -972,12 +1009,12 @@ PRI test_format_mounts() | status
 ' @local status - what format() returned
 
     utils.startTest(@"format() leaves the flash mounted and the next calls are served")
-    status := flash.format()
+    status := utils.formatFlash()
     expect_status(@"format()", status, dfs.SUCCESS)
     expect_bool(@"mounted() after format()", flash.mounted(), TRUE)
     expect_bool(@"exists() after format()", dfs.exists(@nameWrite), FALSE)
     expect_status(@"error() after exists(): not E_NOT_MOUNTED", dfs.error(), dfs.SUCCESS)
-    expect_status(@"a file is made after format()", write_file(@nameWrite, @patternBuf, STEP_BYTES), dfs.SUCCESS)
+    expect_status(@"a file is made after format()", write_file(@nameWrite, STEP_BYTES), dfs.SUCCESS)
     expect_value(@"file_size()", dfs.file_size(@nameWrite), STEP_BYTES)
 
 PRI test_unmount_commits() | status, newHandle, editHandle, editByte
@@ -990,23 +1027,30 @@ PRI test_unmount_commits() | status, newHandle, editHandle, editByte
 ' @local editByte - the byte written over the byte at the edit offset
 
     utils.startTest(@"unmount() commits a new file and an r+ edit that are still open, and frees their handles")
-    expect_status(@"write of the file to edit", write_file(@nameEdited, @patternBuf, BIG_FILE_BYTES), dfs.SUCCESS)
-    editByte := pattern_byte(MID_EDIT_OFFSET, SEED_FILE) ^ BYTE_MASK
-    newHandle := dfs.open(@namePending, dfs.FILEMODE_WRITE)
+    expect_status(@"write of the file to edit", write_file(@nameEdited, BIG_FILE_BYTES), dfs.SUCCESS)
+    editByte := audit.patternByte(MID_EDIT_OFFSET, SEED_FILE) ^ BYTE_MASK
+    newHandle := utils.auditedOpen(@namePending, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(newHandle, @"open() of the new file")
-    editHandle := dfs.open(@nameEdited, dfs.FILEMODE_READ_EXTENDED)
+    editHandle := utils.auditedOpen(@nameEdited, dfs.FILEMODE_READ_EXTENDED)
     utils.evaluateSubHandle(editHandle, @"open() of the file to edit")
     if newHandle >= 0 AND editHandle >= 0
         expect_value(@"bytes written to the new file", flash.write(newHandle, @patternBuf, SHORT_FILE_BYTES), SHORT_FILE_BYTES)
         expect_value(@"seek() to the edit", flash.seek(editHandle, MID_EDIT_OFFSET, flash.SK_FILE_START), MID_EDIT_OFFSET)
         expect_status(@"wr_byte() of the edit", flash.wr_byte(editHandle, editByte), dfs.SUCCESS)
+        audit.steer()                                   ' the unmount commits both handles: the first block it takes is named
         status := flash.unmount()
+        audit.unsteer()
         expect_status(@"unmount()", status, dfs.SUCCESS)
         expect_bool(@"mounted() after unmount()", flash.mounted(), FALSE)
         expect_status(@"mount()", flash.mount(), dfs.SUCCESS)
+        audit.expectRun(0, BIG_FILE_BYTES, SEED_FILE)                   ' the edited file as it was, and the byte over the byte at the edit offset
+        audit.expectRunFill(MID_EDIT_OFFSET, ONE_BYTE, editByte)
+        audit.expectBlocksRewritten(@nameEdited, ONE_BLOCK)
+        audit.expectMovedAny()                          ' the unmount takes a block for each handle, and only the first is named
+        utils.auditWriterCommitted(utils.SOURCE_PATTERN, SEED_FILE, 0, SHORT_FILE_BYTES)
         expect_value(@"file_size() of the new file", dfs.file_size(@namePending), SHORT_FILE_BYTES)
         expect_value(@"the new file holds what was written", read_back(@namePending, SHORT_FILE_BYTES), SHORT_FILE_BYTES)
-        expect_value(@"first byte that differs in the new file", first_mismatch(@readBuf, @patternBuf, SHORT_FILE_BYTES), NO_MISMATCH)
+        expect_value(@"first byte that differs in the new file", audit.firstMismatch(@readBuf, @patternBuf, SHORT_FILE_BYTES), audit.AUDIT_NO_MISMATCH)
         expect_value(@"the edited file is still the size it was", dfs.file_size(@nameEdited), BIG_FILE_BYTES)
         expect_value(@"the edited file holds what was written", read_back(@nameEdited, BIG_FILE_BYTES), BIG_FILE_BYTES)
         expect_value(@"the edited byte", BYTE[@readBuf][MID_EDIT_OFFSET], editByte)
@@ -1022,52 +1066,78 @@ PRI test_failed_copy_group()
 
     utils.startTestGroup(@"a copy that fails")
     fresh_flash()
+    test_copy_fixture()
+    utils.auditGroupVerdict()                           ' the source and the destination are on a good flash: whole, and the same after an unmount and a mount
+    test_damage_source()
     test_copy_damaged_over()
-    test_copy_damaged_new()
+    test_copy_damaged_new()                             ' the flash is left damaged: the next group formats it
 
-PRI test_copy_damaged_over() | pBuff, pBuff2, lastAddr, freeBefore, idsBefore
-' Damage the last block of a three-block source and copy it over an existing two-block file: E_BAD_BLOCK, and the file reads back as it was, with the free blocks and IDs as before the copy.
+PRI test_copy_fixture()
+' Write the three-block source and the two-block destination of the copies that fail, each inside an audit.
+
+    utils.startTest(@"the three-block source and the two-block destination are written")
+    expect_status(@"create_file() of the source", utils.createFile(@nameCase, FILL_VALUE, bytes_for(COPY_SOURCE_BLOCKS)), dfs.SUCCESS)
+    expect_status(@"write of the existing destination", write_file(@nameOther, BIG_FILE_BYTES), dfs.SUCCESS)
+
+PRI test_damage_source() | blockCnt
+' Find the blocks of the source with the checker and damage the last of them in place: its stored CRC no longer matches its bytes.
 
 ' Local Variables:
-' @local pBuff - the first body block of the source, as the block hook read it
-' @local pBuff2 - the last block of the source, as the block hook read it
-' @local lastAddr - the block address of the last block of the source
+' @local blockCnt - the blocks the checker finds on the chain of the source
+
+    utils.startTest(@"the last block of the source is found with the checker and damaged")
+    audit.runCheck(FALSE)                               ' the checker's tables hold the flash as the last audit left it
+    blockCnt := audit.recordChain(@nameCase, @chainAddrs, CHAIN_PLACES)
+    expect_value(@"blocks on the chain of the source", blockCnt, COPY_SOURCE_BLOCKS)
+    expect_status(@"damageDataByte() of the last block", audit.damageDataByte(chainAddrs[LAST_PLACE], DAMAGE_OFFSET), flash.SUCCESS)
+
+PRI declare_damage()
+' Declare to the audit the violations the damaged last block leaves, which a call made over it must leave in place: V5 at the head and at each block
+' the chain reaches before the damage, and V2 at the damaged block; nothing follows it, so there is no V7.
+
+    audit.expectDamaged(fsck.V5_BROKEN_CHAIN, chainAddrs[0])
+    audit.expectDamaged(fsck.V5_BROKEN_CHAIN, chainAddrs[1])
+    audit.expectDamaged(fsck.V2_BLOCK_CRC, chainAddrs[LAST_PLACE])
+
+PRI test_copy_damaged_over() | freeBefore
+' Copy the source, whose last block is damaged, over an existing two-block file: E_BAD_BLOCK, and the audit finds the file as it was, every block the copy wrote
+' cancelled, and the damage left in place; the file reads back as it was.
+
+' Local Variables:
 ' @local freeBefore - the free blocks before the copy
-' @local idsBefore - the free block IDs before the copy
 
     utils.startTest(@"copyFile() from a source with a damaged block over an existing file returns E_BAD_BLOCK, and the file is unchanged")
-    expect_status(@"create_file() of the source", dfs.create_file(@nameCase, FILL_VALUE, bytes_for(COPY_SOURCE_BLOCKS)), dfs.SUCCESS)
-    expect_status(@"write of the existing destination", write_file(@nameOther, @patternBuf, BIG_FILE_BYTES), dfs.SUCCESS)
-    pBuff, pBuff2, _, lastAddr := flash.TEST_get4kBlockAndNextAtOffset(@nameCase, flash.BYTES_IN_HEAD_BLOCK)
-    expect_bool(@"the last block of the source is found", pBuff <> 0 AND pBuff2 <> 0, TRUE)
-    if pBuff <> 0 AND pBuff2 <> 0
-        expect_status(@"TEST_damageBlock() of that block", flash.TEST_damageBlock(lastAddr), dfs.SUCCESS)
     freeBefore := free_blocks()
-    idsBefore := flash.TEST_freeBlockIdCount()
+    audit.auditBegin()
     expect_status(@"copyFile()", dfs.copyFile(@nameCase, @nameOther), dfs.E_BAD_BLOCK)
     expect_status(@"error() after copyFile()", dfs.error(), dfs.E_BAD_BLOCK)
+    declare_damage()
+    audit.expectForkCancelled(@nameOther)
+    audit.expectMovedAny()                              ' the copy allocates more than once, and no block is named
+    expect_value(@"auditEnd(): the destination as it was, the copy's blocks cancelled, the damage left", audit.auditEnd(), TRUE)
     expect_value(@"file_size() of the destination", dfs.file_size(@nameOther), BIG_FILE_BYTES)
     expect_value(@"bytes read back from the destination", read_back(@nameOther, PATTERN_BYTES), BIG_FILE_BYTES)
-    expect_value(@"first byte of the destination that is not what it held", first_mismatch(@readBuf, @patternBuf, BIG_FILE_BYTES), NO_MISMATCH)
+    expect_value(@"first byte of the destination that is not what it held", audit.firstMismatch(@readBuf, @patternBuf, BIG_FILE_BYTES), audit.AUDIT_NO_MISMATCH)
     expect_value(@"free blocks after the copy", free_blocks(), freeBefore)
-    expect_value(@"free block IDs after the copy", flash.TEST_freeBlockIdCount(), idsBefore)
 
-PRI test_copy_damaged_new() | freeBefore, idsBefore
-' Copy the damaged source to a new name: E_BAD_BLOCK, no file of that name, and the free blocks and IDs as before the copy.
+PRI test_copy_damaged_new() | freeBefore
+' Copy the damaged source to a new name: E_BAD_BLOCK, and the audit finds no file of that name, every block the copy wrote cancelled, and the damage left in place.
 
 ' Local Variables:
 ' @local freeBefore - the free blocks before the copy
-' @local idsBefore - the free block IDs before the copy
 
     utils.startTest(@"copyFile() from a source with a damaged block to a new name returns E_BAD_BLOCK, and no file is made")
     expect_bool(@"the damaged source is there", dfs.exists(@nameCase), TRUE)
     freeBefore := free_blocks()
-    idsBefore := flash.TEST_freeBlockIdCount()
+    audit.auditBegin()
     expect_status(@"copyFile()", dfs.copyFile(@nameCase, @nameCopy), dfs.E_BAD_BLOCK)
     expect_status(@"error() after copyFile()", dfs.error(), dfs.E_BAD_BLOCK)
+    declare_damage()
+    audit.expectForkCancelled(@nameCopy)
+    audit.expectMovedAny()
+    expect_value(@"auditEnd(): no file of the new name, the copy's blocks cancelled, the damage left", audit.auditEnd(), TRUE)
     expect_bool(@"exists() of the new name", dfs.exists(@nameCopy), FALSE)
     expect_value(@"free blocks after the copy", free_blocks(), freeBefore)
-    expect_value(@"free block IDs after the copy", flash.TEST_freeBlockIdCount(), idsBefore)
 
 PRI test_full_flash_group()
 ' Fill the flash once, leaving the workspace blocks, then make every call that can report E_DRIVE_FULL.
@@ -1084,6 +1154,7 @@ PRI test_full_flash_group()
     test_create_full()
     test_copy_full()
     test_unmount_full()
+    utils.auditGroupVerdict()
 
 PRI test_fill_main() | freeNow, mainBlocks, status
 ' Write the main file, so that exactly the workspace blocks stay free.
@@ -1094,7 +1165,7 @@ PRI test_fill_main() | freeNow, mainBlocks, status
 ' @local status - the status of the write
 
     utils.startTest(@"a file of every free block but the workspace blocks is written")
-    expect_status(@"a survivor file is made", dfs.create_file(@nameSurvivor, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
+    expect_status(@"a survivor file is made", utils.createFile(@nameSurvivor, FILL_VALUE, SHORT_FILE_BYTES), dfs.SUCCESS)
     freeNow := free_blocks()
     mainBlocks := freeNow - WORK_BLOCKS
     DEBUG("* Main file: ", udec_(freeNow), " blocks free, ", udec_(mainBlocks), " blocks")
@@ -1115,13 +1186,15 @@ PRI test_write_fills_flash() | handle, written, chunkIdx, fullError, closeStatus
     utils.startTest(@"write() that fills the flash returns the bytes that fitted and E_DRIVE_FULL in error()")
     clear_workspace()
     expect_value(@"free blocks before the write", free_blocks(), WORK_BLOCKS)
-    handle := dfs.open(@nameCase, dfs.FILEMODE_WRITE)
+    handle := utils.auditedOpen(@nameCase, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(handle, @"open() for writing")
     if handle >= 0
         chunkTotal := 0
         chunkIdx := 0
         repeat
-            written := flash.write(handle, @patternBuf, CHUNK_BYTES)
+            audit.patternFill(@chunkBuf, chunkTotal, CHUNK_BYTES, SEED_FILE)    ' the pattern at the file offsets of the chunk
+            audit.steer()                               ' the block this write takes is named, so no block is moved
+            written := flash.write(handle, @chunkBuf, CHUNK_BYTES)
             fullError := flash.error()
             if written > 0
                 chunkTotal += written
@@ -1140,7 +1213,7 @@ PRI test_write_fills_flash() | handle, written, chunkIdx, fullError, closeStatus
         expect_status(@"error() after write()", flash.error(), dfs.E_DRIVE_FULL)
         expect_status(@"wr_byte()", flash.wr_byte(handle, BYTE_MASK), dfs.E_DRIVE_FULL)
         expect_status(@"error() after wr_byte()", flash.error(), dfs.E_DRIVE_FULL)
-        closeStatus := flash.close(handle)
+        closeStatus := utils.auditedClose(handle, utils.SOURCE_PATTERN, SEED_FILE, 0, chunkTotal)
         expect_status(@"close() keeps the bytes that were accepted", closeStatus, dfs.SUCCESS)
         expect_value(@"file_size() of the file", dfs.file_size(@nameCase), WORK_BYTES)
 
@@ -1155,7 +1228,7 @@ PRI test_open_full() | status
     status := pad_to(NO_BLOCKS)
     expect_status(@"pad of the workspace", status, dfs.SUCCESS)
     expect_value(@"free blocks", free_blocks(), NO_BLOCKS)
-    expect_handle_code(@"open() for writing", dfs.open(@nameOther, dfs.FILEMODE_WRITE), dfs.E_DRIVE_FULL)
+    expect_handle_code(@"open() for writing", utils.auditedOpen(@nameOther, dfs.FILEMODE_WRITE), dfs.E_DRIVE_FULL)
     expect_status(@"error() after open()", dfs.error(), dfs.E_DRIVE_FULL)
 
 PRI test_close_full() | handle, status, closeStatus
@@ -1168,21 +1241,24 @@ PRI test_close_full() | handle, status, closeStatus
 
     utils.startTest(@"close() of a file open for writing over an existing file, with no free block for its last block, returns E_DRIVE_FULL")
     clear_workspace()
-    expect_status(@"write of the existing file", write_file(@nameCase, @patternBuf, CASE_BYTES), dfs.SUCCESS)
-    handle := dfs.open(@nameCase, dfs.FILEMODE_WRITE)
+    expect_status(@"write of the existing file", write_file(@nameCase, CASE_BYTES), dfs.SUCCESS)
+    handle := dfs.open(@nameCase, dfs.FILEMODE_WRITE)   ' opened outside an audit: the pad below is an audited call of its own, and the open changes no block
     utils.evaluateSubHandle(handle, @"open() over the existing file")
     if handle >= 0
         expect_value(@"bytes written: they stay in the buffer", flash.write(handle, @patternBuf, CASE_BYTES), CASE_BYTES)
         status := pad_to(NO_BLOCKS)
         expect_status(@"pad of the workspace", status, dfs.SUCCESS)
+        audit.auditBegin()
         closeStatus := flash.close(handle)
+        audit.expectForkCancelled(@nameCase)            ' no block was free for the last block: the file stays as it was and nothing of the write is left
+        utils.auditEndOp(@"close() with no free block")
         expect_status(@"close()", closeStatus, dfs.E_DRIVE_FULL)
         expect_status(@"error() after close()", flash.error(), dfs.E_DRIVE_FULL)
         expect_value(@"file_size() of the file the close did not replace", dfs.file_size(@nameCase), CASE_BYTES)
 
     utils.startTest(@"a new file open for writing holds its head block's ID, so it closes when no other new file can open")
     clear_workspace()
-    handle := dfs.open(@nameOther, dfs.FILEMODE_WRITE)
+    handle := dfs.open(@nameOther, dfs.FILEMODE_WRITE)  ' opened outside an audit: the pad below is an audited call of its own, and the open changes no block
     utils.evaluateSubHandle(handle, @"open() of the new file")
     if handle >= 0
         expect_value(@"bytes written: they stay in the buffer", flash.write(handle, @patternBuf, CASE_BYTES), CASE_BYTES)
@@ -1190,34 +1266,50 @@ PRI test_close_full() | handle, status, closeStatus
         status := pad_to(ONE_BLOCK)
         expect_status(@"pad of the workspace", status, dfs.SUCCESS)
         expect_value(@"free blocks", free_blocks(), ONE_BLOCK)
-        expect_handle_code(@"open() of another new file: no ID is left for its head", dfs.open(@nameCase, dfs.FILEMODE_WRITE), dfs.E_DRIVE_FULL)
+        expect_handle_code(@"open() of another new file: no ID is left for its head", utils.auditedOpen(@nameCase, dfs.FILEMODE_WRITE), dfs.E_DRIVE_FULL)
+        audit.auditBegin()
+        audit.steer()                                   ' the one free block is the block the close takes
         closeStatus := flash.close(handle)
+        audit.unsteer()
+        audit.expectRun(0, CASE_BYTES, SEED_FILE)
+        audit.expectNewFile(@nameOther, SEED_FILE, CASE_BYTES)
+        utils.auditEndOp(@"close() of the new file")
         expect_status(@"close() of the new file", closeStatus, dfs.SUCCESS)
         expect_value(@"file_size() of the new file", dfs.file_size(@nameOther), CASE_BYTES)
 
-PRI test_flush_full() | handle, status
+PRI test_flush_full() | handle, status, closeStatus
 ' A flush that finds no free block returns E_DRIVE_FULL and keeps the handle open, for flush() and sync().
 
 ' Local Variables:
 ' @local handle - the handle of the file
 ' @local status - the status of a call
+' @local closeStatus - what close() returned
 
     utils.startTest(@"flush() and sync() with no free block return E_DRIVE_FULL and keep the file open")
     clear_workspace()
-    expect_status(@"write of the existing file", write_file(@nameCase, @patternBuf, CASE_BYTES), dfs.SUCCESS)
-    handle := dfs.open(@nameCase, dfs.FILEMODE_WRITE)
+    expect_status(@"write of the existing file", write_file(@nameCase, CASE_BYTES), dfs.SUCCESS)
+    handle := dfs.open(@nameCase, dfs.FILEMODE_WRITE)   ' opened outside an audit: the pad below is an audited call of its own, and the open changes no block
     utils.evaluateSubHandle(handle, @"open() over the existing file")
     if handle >= 0
         expect_value(@"bytes written: they stay in the buffer", flash.write(handle, @patternBuf, CASE_BYTES), CASE_BYTES)
         status := pad_to(NO_BLOCKS)
         expect_status(@"pad of the workspace", status, dfs.SUCCESS)
+        audit.auditBegin()
         expect_status(@"flush()", flash.flush(handle), dfs.E_DRIVE_FULL)
         expect_status(@"error() after flush()", flash.error(), dfs.E_DRIVE_FULL)
         expect_status(@"sync()", flash.sync(), dfs.E_DRIVE_FULL)
         expect_status(@"error() after sync()", flash.error(), dfs.E_DRIVE_FULL)
+        audit.expectForkCancelled(@nameCase)            ' neither call found a block: the file as it was, and no block of the write left
+        utils.auditEndOp(@"flush() and sync() with no free block")
         expect_value(@"file_size() of the file the flush did not replace", dfs.file_size(@nameCase), CASE_BYTES)
-        expect_status(@"deleteFile() of the pad file frees its blocks", dfs.deleteFile(@namePad), dfs.SUCCESS)
-        expect_status(@"close() once a block is free", flash.close(handle), dfs.SUCCESS)
+        expect_status(@"deleteFile() of the pad file frees its blocks", utils.deleteFile(@namePad), dfs.SUCCESS)
+        audit.auditBegin()
+        audit.steer()                                   ' the close takes the block named
+        closeStatus := flash.close(handle)
+        audit.unsteer()
+        audit.expectFileReplaced(@nameCase, SEED_FILE, CASE_BYTES)
+        utils.auditEndOp(@"close() once a block is free")
+        expect_status(@"close() once a block is free", closeStatus, dfs.SUCCESS)
 
 PRI test_rename_full() | status
 ' A rename needs one free block; with none it returns E_DRIVE_FULL and the file keeps its name.
@@ -1227,10 +1319,10 @@ PRI test_rename_full() | status
 
     utils.startTest(@"rename() with no free block returns E_DRIVE_FULL and leaves the file as it was")
     clear_workspace()
-    expect_status(@"write of the file", write_file(@nameCase, @patternBuf, CASE_BYTES), dfs.SUCCESS)
+    expect_status(@"write of the file", write_file(@nameCase, CASE_BYTES), dfs.SUCCESS)
     status := pad_to(NO_BLOCKS)
     expect_status(@"pad of the workspace", status, dfs.SUCCESS)
-    expect_status(@"rename()", dfs.rename(@nameCase, @nameOther), dfs.E_DRIVE_FULL)
+    expect_status(@"rename()", utils.renameFile(@nameCase, @nameOther), dfs.E_DRIVE_FULL)
     expect_status(@"error() after rename()", dfs.error(), dfs.E_DRIVE_FULL)
     expect_bool(@"exists() of the old name", dfs.exists(@nameCase), TRUE)
     expect_bool(@"exists() of the new name", dfs.exists(@nameOther), FALSE)
@@ -1246,7 +1338,7 @@ PRI test_create_full() | status
     status := pad_to(CREATE_BLOCKS)
     expect_status(@"pad of the workspace", status, dfs.SUCCESS)
     expect_value(@"free blocks", free_blocks(), CREATE_BLOCKS)
-    expect_status(@"create_file()", dfs.create_file(@nameOther, FILL_VALUE, bytes_for(CREATE_BLOCKS) + ONE_BYTE), dfs.E_DRIVE_FULL)
+    expect_status(@"create_file()", utils.createFile(@nameOther, FILL_VALUE, bytes_for(CREATE_BLOCKS) + ONE_BYTE), dfs.E_DRIVE_FULL)
     expect_status(@"error() after create_file()", dfs.error(), dfs.E_DRIVE_FULL)
     expect_bool(@"exists() of the file", dfs.exists(@nameOther), FALSE)
     expect_value(@"free blocks after the refused call", free_blocks(), CREATE_BLOCKS)
@@ -1259,11 +1351,11 @@ PRI test_copy_full() | status
 
     utils.startTest(@"copyFile() into one free block, from a file of three blocks, returns E_DRIVE_FULL and commits none of the copy")
     clear_workspace()
-    expect_status(@"create_file() of the file to copy", dfs.create_file(@nameCase, FILL_VALUE, bytes_for(COPY_SOURCE_BLOCKS)), dfs.SUCCESS)
+    expect_status(@"create_file() of the file to copy", utils.createFile(@nameCase, FILL_VALUE, bytes_for(COPY_SOURCE_BLOCKS)), dfs.SUCCESS)
     status := pad_to(ONE_BLOCK)
     expect_status(@"pad of the workspace", status, dfs.SUCCESS)
     expect_value(@"free blocks", free_blocks(), ONE_BLOCK)
-    expect_status(@"copyFile()", dfs.copyFile(@nameCase, @nameOther), dfs.E_DRIVE_FULL)
+    expect_status(@"copyFile()", utils.copyFile(@nameCase, @nameOther, utils.SOURCE_FILL, FILL_VALUE, bytes_for(COPY_SOURCE_BLOCKS)), dfs.E_DRIVE_FULL)
     expect_status(@"error() after copyFile()", dfs.error(), dfs.E_DRIVE_FULL)
     expect_bool(@"the file to copy is still there", dfs.exists(@nameCase), TRUE)
     expect_bool(@"exists() of the copy's name: the part copied is not committed", dfs.exists(@nameOther), FALSE)
@@ -1271,10 +1363,10 @@ PRI test_copy_full() | status
 
     utils.startTest(@"copyFile() with no free block returns E_DRIVE_FULL")
     clear_workspace()
-    expect_status(@"write of the file to copy", write_file(@nameCase, @patternBuf, CASE_BYTES), dfs.SUCCESS)
+    expect_status(@"write of the file to copy", write_file(@nameCase, CASE_BYTES), dfs.SUCCESS)
     status := pad_to(NO_BLOCKS)
     expect_status(@"pad of the workspace", status, dfs.SUCCESS)
-    expect_status(@"copyFile()", dfs.copyFile(@nameCase, @nameOther), dfs.E_DRIVE_FULL)
+    expect_status(@"copyFile()", utils.copyFile(@nameCase, @nameOther, utils.SOURCE_PATTERN, SEED_FILE, CASE_BYTES), dfs.E_DRIVE_FULL)
     expect_status(@"error() after copyFile()", dfs.error(), dfs.E_DRIVE_FULL)
 
 PRI test_unmount_full() | writeHandle, readHandle, status
@@ -1287,19 +1379,22 @@ PRI test_unmount_full() | writeHandle, readHandle, status
 
     utils.startTest(@"unmount() with a pending write that finds no free block returns E_DRIVE_FULL, keeps the old file and frees every handle")
     clear_workspace()
-    expect_status(@"write of the existing file", write_file(@nameCase, @patternBuf, CASE_BYTES), dfs.SUCCESS)
-    writeHandle := dfs.open(@nameCase, dfs.FILEMODE_WRITE)
+    expect_status(@"write of the existing file", write_file(@nameCase, CASE_BYTES), dfs.SUCCESS)
+    writeHandle := dfs.open(@nameCase, dfs.FILEMODE_WRITE)  ' opened outside an audit: the pad below is an audited call of its own, and the open changes no block
     utils.evaluateSubHandle(writeHandle, @"open() over the existing file")
     if writeHandle >= 0
         expect_value(@"bytes written: they stay in the buffer", flash.write(writeHandle, @patternBuf, CASE_BYTES), CASE_BYTES)
         status := pad_to(NO_BLOCKS)
         expect_status(@"pad of the workspace", status, dfs.SUCCESS)
-        readHandle := dfs.open(@nameSurvivor, dfs.FILEMODE_READ)
+        readHandle := utils.auditedOpen(@nameSurvivor, dfs.FILEMODE_READ)
         utils.evaluateSubHandle(readHandle, @"open() of the survivor for reading")
+        audit.auditBegin()
         expect_status(@"unmount()", flash.unmount(), dfs.E_DRIVE_FULL)
         expect_status(@"error() after unmount()", flash.error(), dfs.E_DRIVE_FULL)
         expect_bool(@"mounted() after unmount()", flash.mounted(), FALSE)
         expect_status(@"mount()", flash.mount(), dfs.SUCCESS)
+        audit.expectForkCancelled(@nameCase)            ' the commit found no block: the file as it was, and no block of the write left
+        utils.auditEndOp(@"unmount() with no free block, and mount()")
         expect_value(@"file_size() of the file the close did not replace", dfs.file_size(@nameCase), CASE_BYTES)
         expect_status(@"close() of the write handle: it was freed", flash.close(writeHandle), dfs.E_BAD_HANDLE)
         expect_status(@"close() of the read handle: it was freed", flash.close(readHandle), dfs.E_BAD_HANDLE)
@@ -1322,7 +1417,7 @@ PRI fresh_flash_quiet() | status
 ' Local Variables:
 ' @local status - what format() returned
 
-    status := flash.format()
+    status := utils.formatFlash()
     expect_status(@"format()", status, dfs.SUCCESS)
     dfs.changeDirectory(@pathRoot)
 
@@ -1354,9 +1449,11 @@ PRI cwd_stored() : pStored
 PRI clear_workspace()
 ' Delete the files a full flash case writes, so that the workspace blocks are free again; a file that is not there is not an error.
 
-    dfs.deleteFile(@nameCase)
-    dfs.deleteFile(@nameOther)
-    dfs.deleteFile(@namePad)
+    utils.auditRefresh()                                ' the files the checker finds are the files that are there
+    utils.deleteIfPresent(@nameCase)
+    utils.deleteIfPresent(@nameOther)
+    utils.deleteIfPresent(@namePad)
+    audit.steerReset()                                  ' the blocks the deletes freed are above the block last named: name from the top again
 
 PRI bytes_for(blockCount) : byteCount
 ' Give the bytes a file of some blocks holds when every block is full.
@@ -1380,68 +1477,26 @@ PRI pad_to(freeTarget) : status | padBlocks
     if padBlocks > NO_BLOCKS
         status := write_bulk(@namePad, bytes_for(padBlocks))
 
-PRI write_bulk(pName, byteCount) : status | handle, remaining, chunkLen, written, chunkIdx, closeStatus
-' Write a new file of byteCount bytes of the pattern, in chunks of one write each.
+PRI write_bulk(pName, byteCount) : status
+' Write a new file of byteCount bytes of the pattern, in chunks of one block each, inside one audit that expects the file whole: a block is named
+' for each chunk, so the audit is the same on every run.
 
 ' @param pName - address of the zstring with the file name
 ' @param byteCount - the bytes to write
 ' @returns status - SUCCESS, or the first error of the open, a write and the close
 
-' Local Variables:
-' @local handle - the handle of the file
-' @local remaining - the bytes still to write
-' @local chunkLen - the bytes of the chunk being written
-' @local written - what write() returned
-' @local chunkIdx - the chunks written
-' @local closeStatus - what close() returned
+    DEBUG("  bulk file of ", udec_(byteCount), " bytes")
+    status := write_file(pName, byteCount)
 
-    handle := dfs.open(pName, dfs.FILEMODE_WRITE)
-    if handle < 0
-        status := handle
-    else
-        status := dfs.SUCCESS
-        remaining := byteCount
-        chunkIdx := 0
-        repeat while remaining > NO_BYTES
-            chunkLen := remaining <# CHUNK_BYTES
-            written := flash.write(handle, @patternBuf, chunkLen)
-            if written <> chunkLen
-                status := flash.error()
-                if status == dfs.SUCCESS
-                    status := dfs.E_BAD_FILE_LENGTH
-                quit
-            remaining -= chunkLen
-            chunkIdx++
-            if chunkIdx // PROGRESS_CHUNKS == 0
-                DEBUG("  bytes written: ", udec_(byteCount - remaining))
-        closeStatus := flash.close(handle)
-        if status == dfs.SUCCESS
-            status := closeStatus
+PRI write_file(pName, byteCount) : status
+' Write a new file, or replace a file, of byteCount bytes of the pattern, inside an audit that expects the name. The bytes are the seeded
+' pattern from file offset 0.
 
-PRI write_file(pName, pData, byteCount) : status | handle, written, closeStatus
-' Write a new file of byteCount bytes in one write, then close it.
-
-' @param pName - address of the zstring with the file name
-' @param pData - address of the bytes to write
+' @param pName - address of the zstring with the file path
 ' @param byteCount - the bytes to write
-' @returns status - SUCCESS, or the first error of the open, the write and the close
+' @returns status - SUCCESS, or the first error of the open, the writes and the close
 
-' Local Variables:
-' @local handle - the handle of the file
-' @local written - what write() returned
-' @local closeStatus - what close() returned
-
-    handle := dfs.open(pName, dfs.FILEMODE_WRITE)
-    if handle < 0
-        status := handle
-    else
-        written := flash.write(handle, pData, byteCount)
-        status := flash.error()
-        if written <> byteCount AND status == dfs.SUCCESS
-            status := dfs.E_BAD_FILE_LENGTH
-        closeStatus := flash.close(handle)
-        if status == dfs.SUCCESS
-            status := closeStatus
+    status := utils.auditedWrite(pName, dfs.FILEMODE_WRITE, utils.SOURCE_PATTERN, SEED_FILE, 0, byteCount)
 
 PRI read_back(pName, maxBytes) : bytesRead | handle
 ' Read a file from its start into the read buffer, filled first with a value no test file holds.
@@ -1454,53 +1509,12 @@ PRI read_back(pName, maxBytes) : bytesRead | handle
 ' @local handle - the handle of the file
 
     bytefill(@readBuf, GUARD_BYTE, PATTERN_BYTES)
-    handle := dfs.open(pName, dfs.FILEMODE_READ)
+    handle := utils.auditedOpen(pName, dfs.FILEMODE_READ)
     if handle < 0
         bytesRead := handle
     else
         bytesRead := flash.read(handle, @readBuf, maxBytes)
         flash.close(handle)
-
-PRI pattern_byte(fileOffset, seed) : patternValue
-' Give the byte a pattern holds at an offset.
-
-' @param fileOffset - the offset from the start of the pattern
-' @param seed - the number that makes this pattern differ from the patterns of other seeds
-' @returns patternValue - the byte at the offset
-
-    patternValue := (fileOffset + (fileOffset >> PATTERN_PAGE_SHIFT) + seed) & BYTE_MASK
-
-PRI fill_pattern(pBuffer, byteCount, seed) | idx
-' Fill a buffer with the pattern.
-
-' @param pBuffer - address of the buffer
-' @param byteCount - the bytes to fill
-' @param seed - the number that makes this pattern differ from the patterns of other seeds
-
-' Local Variables:
-' @local idx - the byte being filled
-
-    idx := -1
-    repeat while ++idx < byteCount
-        BYTE[pBuffer][idx] := pattern_byte(idx, seed)
-
-PRI first_mismatch(pFirst, pSecond, byteCount) : mismatchIdx | idx
-' Find the first byte at which two buffers differ.
-
-' @param pFirst - address of the first buffer
-' @param pSecond - address of the second buffer
-' @param byteCount - the bytes to compare
-' @returns mismatchIdx - the offset of the first differing byte, or NO_MISMATCH when the buffers agree
-
-' Local Variables:
-' @local idx - the byte being compared
-
-    mismatchIdx := NO_MISMATCH
-    idx := -1
-    repeat while ++idx < byteCount
-        if BYTE[pFirst][idx] <> BYTE[pSecond][idx]
-            mismatchIdx := idx
-            quit
 
 PRI build_text(pDest, fillChar, charCount)
 ' Build a zstring of charCount copies of one character.

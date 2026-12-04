@@ -32,12 +32,53 @@ CON
     LAST_BLOCK_GUARD    = 1 / ((flash.LAST_BLOCK == dfs.FS_LAST_BLOCK) & 1)
     HANDLE_BASE_GUARD   = 1 / ((flash.HANDLE_BASE == dfs.FS_HANDLE_BASE) & 1)
 
+    ' The audit object declares the driver as well: its constants must be the driver's, or a third driver is built
+    AUDIT_FILES_GUARD   = 1 / ((HARNESS_FILES_OPEN == audit.AUDIT_FILES_OPEN) & 1)
+    AUDIT_FIRST_GUARD   = 1 / ((flash.FIRST_BLOCK == audit.AUDIT_FIRST_BLOCK) & 1)
+    AUDIT_LAST_GUARD    = 1 / ((flash.LAST_BLOCK == audit.AUDIT_LAST_BLOCK) & 1)
+    AUDIT_BASE_GUARD    = 1 / ((flash.HANDLE_BASE == audit.AUDIT_HANDLE_BASE) & 1)
+
+CON ' ---- Audited Calls ----
+
+    STORED_NAME_LIMIT   = dfs.FL_FILENAME_SIZE - 1                  ' the longest stored name: 127 characters
+    RESOLVE_BYTES       = 320                                       ' bytes of a buffer a path is resolved into: room for a path far over the limit
+    RESOLVE_STOP        = 300                                       ' characters after which a path being resolved is too long, whatever follows
+    CWD_BYTES           = dfs.FL_FILENAME_SIZE + 2                  ' room for a getcwd() path: "/" and the longest stored folder, and its zero
+    FILL_CHUNK_BYTES    = 4096                                      ' bytes of one write of a fill file: one block, so a call makes at most one allocation
+    NO_BLOCK_FOUND      = -1                                        ' what audit.fileBlock() returns for a name no file has
+
+    ' The bytes a file holds, as a test says them:
+    '  SOURCE_PATTERN - the seeded pattern of the audit object, at the file offsets of the bytes
+    '  SOURCE_FILL    - one value
+    '  SOURCE_BYTES   - the bytes at an address
+    #0, SOURCE_PATTERN, SOURCE_FILL, SOURCE_BYTES
+
 #PRAGMA EXPORTDEF RT_UTILITIES_FILES_OPEN
 
 OBJ
     dfs         : "flash_fs_folders"
     flash       : "flash_fs" | MAX_FILES_OPEN = HARNESS_FILES_OPEN
+    audit       : "RT_audit_utilities"
     rt          : "RT_utilities" | FILES_OPEN = HARNESS_FILES_OPEN
+
+DAT
+
+    cwdText     BYTE    0[CWD_BYTES]                                ' the calling cog's current folder, as getcwd() gives it
+    nameA       BYTE    0[RESOLVE_BYTES]                            ' the stored name of the first path of a call
+    nameB       BYTE    0[RESOLVE_BYTES]                            ' the stored name of its second path
+    nameC       BYTE    0[RESOLVE_BYTES]                            ' the destination folder of a move, from the root
+    nameW       BYTE    0[RESOLVE_BYTES]                            ' the stored name of the audited writer's file
+    noName      BYTE    0                                           ' the empty name: no file has it
+    fillBuf     BYTE    0[FILL_CHUNK_BYTES]                         ' the bytes of a fill file, one block at a time
+
+VAR
+
+    LONG    auditCount                                              ' operations audited since the last group verdict
+    LONG    auditFailed                                             ' of them, the operations whose audit failed
+    LONG    bWriterAudit                                            ' TRUE while the audit of an open writer is open
+    LONG    bWriterExisted                                          ' TRUE when a file held the writer's name before it opened
+    LONG    writerHandle                                            ' the handle of the audited writer
+    LONG    writerMode                                              ' the mode it was opened in
 
 PUB null()
 '' This is not an application
@@ -113,6 +154,7 @@ PUB ShowTestResult(pProgramName)
 ''
 '' @param pProgramName - address of zstring with the program name, without a file extension
 
+    closeAuditTally()
     rt.ShowTestResult(pProgramName)
 
 PUB ShowMultiCogTestResult(pProgramName)
@@ -120,6 +162,7 @@ PUB ShowMultiCogTestResult(pProgramName)
 ''
 '' @param pProgramName - address of zstring with the program name, without a file extension
 
+    closeAuditTally()
     rt.ShowMultiCogTestResult(pProgramName)
 
 PUB ensureEmptyDirectory()
@@ -241,6 +284,557 @@ PUB ensureEmptyDirectoryDev() | blockID, byteCount, status, BYTE nameBuffer[dfs.
         rt.evaluateSingleValue(strsize(@nameBuffer), @"files in the current folder", NO_FILES)
     else
         rt.evaluateSingleValue(status, @"directory() of the current folder", dfs.SUCCESS)
+
+' ===============================================================================
+' Audited calls of the folder object: each call is audited by the names it leaves
+' ===============================================================================
+'
+' A folder exists only as the names of the files on the flash, so every call below makes the call, then
+' declares what it must have done to the names and nothing else: a created file is a new name, a rename
+' or a move a renamed head block, a copy a new file of the source's bytes, a deleted file a removed
+' name, and a call that fails changes no block. The stored name of each path comes from the path rules
+' of FOLDERS.md ("Paths"), resolved here against the calling cog's current folder, never from the
+' folder object's own answer. A call returns what the folder object returned; a failed audit is shown
+' as the audit shows it, counted here, and recorded by auditGroupVerdict().
+'
+' The calls are for one cog at a time: the cog that audits.
+
+PUB createFile(pPath, fillValue, byteCount) : status | bNamed, blockCnt
+'' Make a file with create_file() inside an audit: a new file of the fill value, or no change when the call fails.
+''
+'' @param pPath - address of the path of the new file
+'' @param fillValue - the value of each byte
+'' @param byteCount - the bytes of the file
+'' @returns status - what create_file() returned
+
+' Local Variables:
+' @local bNamed - TRUE when the path resolves to a stored name
+' @local blockCnt - the blocks the file takes
+
+    bNamed := resolvePath(pPath, @nameA, FALSE)
+    audit.auditBegin()
+    blockCnt := byteCount > 0 ? audit.formatBlockCount(byteCount) : 0
+    if blockCnt == 1
+        audit.steer()                                   ' one allocation: the block named is the block taken
+    status := dfs.create_file(pPath, fillValue, byteCount)
+    audit.unsteer()
+    if status == dfs.SUCCESS
+        audit.expectRunFill(0, byteCount, fillValue)
+        audit.expectNewFile(namedOrNone(bNamed, @nameA), 0, byteCount)
+        if blockCnt > 1
+            audit.expectMovedAny()                      ' a call that allocates more than once picks blocks at random
+    else
+        audit.expectNoChange()
+    auditEndOp(@"create_file()")
+
+PUB renameFile(pOldPath, pNewPath) : status | bOldNamed, bNewNamed
+'' Rename a file with rename() inside an audit: the head block rewritten under the new name, or no change when the call fails.
+''
+'' @param pOldPath - address of the path of the file
+'' @param pNewPath - address of the path it takes
+'' @returns status - what rename() returned
+
+' Local Variables:
+' @local bOldNamed - TRUE when the old path resolves to a stored name
+' @local bNewNamed - TRUE when the new path resolves to a stored name
+
+    bOldNamed := resolvePath(pOldPath, @nameA, FALSE)
+    bNewNamed := resolvePath(pNewPath, @nameB, FALSE)
+    audit.auditBegin()
+    audit.steer()                                       ' the new head block takes the block named
+    status := dfs.rename(pOldPath, pNewPath)
+    audit.unsteer()
+    if status == dfs.SUCCESS
+        audit.expectRenamed(namedOrNone(bOldNamed, @nameA), namedOrNone(bNewNamed, @nameB))
+    else
+        audit.expectNoChange()
+    auditEndOp(@"rename()")
+
+PUB deleteFile(pPath) : status | bNamed
+'' Delete a file with deleteFile() inside an audit: every block of it cancelled, or no change when the call fails.
+''
+'' @param pPath - address of the path of the file
+'' @returns status - what deleteFile() returned
+
+' Local Variables:
+' @local bNamed - TRUE when the path resolves to a stored name
+
+    bNamed := resolvePath(pPath, @nameA, FALSE)
+    audit.auditBegin()
+    status := dfs.deleteFile(pPath)
+    if status == dfs.SUCCESS
+        audit.expectFileRemoved(namedOrNone(bNamed, @nameA))
+    else
+        audit.expectNoChange()
+    auditEndOp(@"deleteFile()")
+
+PUB deleteIfPresent(pPath) : status | bNamed
+'' Delete a file with deleteFile() inside an audit when the checker's last check found it, and do nothing when it did not:
+'' the cleanup of a group, which needs no audit of a call that has no file to act on.
+''
+'' @param pPath - address of the path of the file
+'' @returns status - what deleteFile() returned, SUCCESS when no file was there
+
+' Local Variables:
+' @local bNamed - TRUE when the path resolves to a stored name
+
+    status := dfs.SUCCESS
+    bNamed := resolvePath(pPath, @nameA, FALSE)
+    if bNamed and audit.fileBlock(@nameA, 0) <> NO_BLOCK_FOUND
+        status := deleteFile(pPath)
+
+PUB moveFile(pPath, pDestFolder) : status | bNamed, bMovedNamed
+'' Move a file with moveFile() inside an audit: the head block rewritten under the name in the destination folder, which is from the
+'' root, or no change when the call fails.
+''
+'' @param pPath - address of the path of the file
+'' @param pDestFolder - address of the destination folder, from the root
+'' @returns status - what moveFile() returned
+
+' Local Variables:
+' @local bNamed - TRUE when the path resolves to a stored name
+' @local bMovedNamed - TRUE when the name in the destination folder is a stored name
+
+    bNamed := resolvePath(pPath, @nameA, FALSE)
+    BYTE[@nameC][0] := 0
+    buildPath(pDestFolder, @nameC, TRUE)                ' the destination is from the root, and an empty one is the root
+    bMovedNamed := bNamed and movedName()
+    audit.auditBegin()
+    audit.steer()                                       ' the new head block takes the block named
+    status := dfs.moveFile(pPath, pDestFolder)
+    audit.unsteer()
+    if status == dfs.SUCCESS
+        audit.expectRenamed(namedOrNone(bNamed, @nameA), namedOrNone(bMovedNamed, @nameB))
+    else
+        audit.expectNoChange()
+    auditEndOp(@"moveFile()")
+
+PUB copyFile(pSrcPath, pDstPath, source, value, byteCount) : status | bSrcNamed, bDstNamed, bReplaced, blockCnt
+'' Copy a file with copyFile() inside an audit: a new file of the bytes of the source, a file replaced by them when the destination
+'' held one, or no change when the call fails. The test names the bytes the source holds.
+''
+'' @param pSrcPath - address of the path of the source
+'' @param pDstPath - address of the path of the copy
+'' @param source - SOURCE_FILL when every byte of the source is one value, SOURCE_PATTERN when they are the seeded pattern, SOURCE_BYTES for the bytes at an address
+'' @param value - the value of each byte, the seed of the pattern, or the address of the bytes
+'' @param byteCount - the bytes of the source
+'' @returns status - what copyFile() returned
+
+' Local Variables:
+' @local bSrcNamed - TRUE when the source path resolves to a stored name
+' @local bDstNamed - TRUE when the destination path resolves to a stored name
+' @local bReplaced - TRUE when a file held the destination name before the call
+' @local blockCnt - the blocks the copy takes
+
+    bSrcNamed := resolvePath(pSrcPath, @nameA, FALSE)
+    bDstNamed := resolvePath(pDstPath, @nameB, FALSE)
+    audit.auditBegin()
+    bReplaced := bDstNamed and audit.fileBlock(@nameB, 0) <> NO_BLOCK_FOUND
+    blockCnt := byteCount > 0 ? audit.formatBlockCount(byteCount) : 0
+    if blockCnt == 1
+        audit.steer()                                   ' one allocation: the block named is the block taken
+    status := dfs.copyFile(pSrcPath, pDstPath)
+    audit.unsteer()
+    if status == dfs.SUCCESS
+        declareRun(source, value, 0, byteCount)
+        if bReplaced
+            audit.expectFileReplaced(namedOrNone(bDstNamed, @nameB), value, byteCount)
+        else
+            audit.expectNewFile(namedOrNone(bDstNamed, @nameB), value, byteCount)
+        if blockCnt > 1
+            audit.expectMovedAny()                      ' a call that allocates more than once picks blocks at random
+    elseif bDstNamed
+        audit.expectForkCancelled(@nameB)               ' a copy that fails is backed out: the destination as it was, and no block of the copy left active
+        if blockCnt > 1
+            audit.expectMovedAny()
+    else
+        audit.expectNoChange()
+    auditEndOp(@"copyFile()")
+
+PUB auditedWrite(pPath, mode, source, value, startOffset, byteCount) : status | bNamed, handle, bExisted, doneCnt, chunkCnt, writeCount, pChunk
+'' Write bytes to a file opened with "w" or "a" inside an audit: open, write a block at a time, close; a new file, a file replaced,
+'' bytes appended, a file removed when nothing is written over one, or no change when the open fails. Each call that can allocate has
+'' a block named for it, so no block is moved.
+''
+'' @param pPath - address of the path of the file
+'' @param mode - dfs.FILEMODE_WRITE or dfs.FILEMODE_APPEND
+'' @param source - SOURCE_FILL for bytes of one value, SOURCE_PATTERN for the seeded pattern at the file offsets of the bytes, SOURCE_BYTES for the bytes at an address
+'' @param value - the value of each byte, the seed of the pattern, or the address of the bytes
+'' @param startOffset - the file offset of the first byte: the length of the file for "a", 0 for "w"
+'' @param byteCount - the bytes to write
+'' @returns status - the first code the open, a write or the close returned
+
+' Local Variables:
+' @local bNamed - TRUE when the path resolves to a stored name
+' @local handle - what open() returned
+' @local bExisted - TRUE when a file held the name before the call
+' @local doneCnt - the bytes written
+' @local chunkCnt - the bytes of the chunk being written
+' @local writeCount - what write() returned
+' @local pChunk - address of the bytes of the chunk
+
+    bNamed := resolvePath(pPath, @nameA, FALSE)
+    audit.auditBegin()
+    bExisted := bNamed and audit.fileBlock(@nameA, 0) <> NO_BLOCK_FOUND
+    audit.steer()
+    handle := dfs.open(pPath, mode)
+    status := dfs.SUCCESS
+    if handle < 0
+        status := handle
+        audit.unsteer()
+        audit.expectNoChange()
+    else
+        doneCnt := 0
+        repeat while doneCnt < byteCount and status == dfs.SUCCESS      ' each pass writes one chunk: a short write ends it
+            chunkCnt := (byteCount - doneCnt) <# FILL_CHUNK_BYTES
+            pChunk := @fillBuf
+            case source
+                SOURCE_FILL:
+                    bytefill(@fillBuf, value, chunkCnt)
+                SOURCE_PATTERN:
+                    audit.patternFill(@fillBuf, startOffset + doneCnt, chunkCnt, value)
+                other:
+                    pChunk := value + doneCnt
+            audit.steer()
+            writeCount := flash.write(handle, pChunk, chunkCnt)
+            if writeCount <> chunkCnt
+                status := flash.error() <> dfs.SUCCESS ? flash.error() : dfs.E_BAD_FILE_LENGTH
+            doneCnt += chunkCnt
+        if audit.closeFile(handle, TRUE) <> dfs.SUCCESS AND status == dfs.SUCCESS
+            status := flash.error()
+        if byteCount == 0
+            if bExisted and mode == dfs.FILEMODE_WRITE
+                audit.expectFileRemoved(namedOrNone(bNamed, @nameA))        ' nothing written over a file: no file is left
+            else
+                audit.expectNoChange()
+        else
+            declareRun(source, value, startOffset, byteCount)
+            if mode == dfs.FILEMODE_APPEND and bExisted
+                audit.expectAppended(namedOrNone(bNamed, @nameA), value, startOffset, byteCount)
+            elseif bExisted
+                audit.expectFileReplaced(namedOrNone(bNamed, @nameA), value, byteCount)
+            else
+                audit.expectNewFile(namedOrNone(bNamed, @nameA), value, byteCount)
+    auditEndOp(@"open(), write() and close()")
+
+PUB auditedOpen(pPath, mode) : handle
+'' Open a file. A mode that can change the flash begins an audit that stays open until auditedClose() ends it, so that the open, the writes
+'' and the close are one audited operation; an open that fails ends that audit at once as a change of no block. The mode "r" is opened and no
+'' audit is begun. Only one writer is audited at a time: the calls made while it is open are made as the program makes them.
+''
+'' @param pPath - address of the path of the file
+'' @param mode - the open mode
+'' @returns handle - what open() returned
+
+    handle := openWriter(pPath, mode, 0)
+
+PUB auditedOpenCircular(pPath, mode, limitBytes) : handle
+'' Open a circular file as auditedOpen() opens a file: a writer's audit stays open until auditedClose() ends it.
+''
+'' @param pPath - address of the path of the file
+'' @param mode - the open mode, "a" to write
+'' @param limitBytes - the most bytes the file keeps
+'' @returns handle - what open_circular() returned
+
+    handle := openWriter(pPath, mode, limitBytes)
+
+PUB auditedClose(handle, source, value, startOffset, byteCount) : status
+'' Close a file. The handle of the writer auditedOpen() began an audit for is closed with a block named for its commit, and the audit ends with
+'' what the close must have made of the name: a new file or a file replaced of the bytes written, bytes appended, a name removed when nothing was
+'' written over a file, or no change. Any other handle is closed as flash.close() closes it.
+''
+'' @param handle - the handle to close
+'' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES: the bytes the file now holds from startOffset
+'' @param value - the value of each byte, the seed of the pattern, or the address of the bytes
+'' @param startOffset - the file offset of the first byte written: the length of the file before an "a" open, 0 for a "w" or "w+" open
+'' @param byteCount - the bytes the handle wrote
+'' @returns status - what close() returned
+
+    if bWriterAudit and handle == writerHandle
+        status := audit.closeFile(handle, TRUE)
+        if writerMode <> dfs.FILEMODE_READ_EXTENDED
+            auditWriterCommitted(source, value, startOffset, byteCount)
+    else
+        status := flash.close(handle)
+
+PUB auditedFlush(handle, source, value, startOffset, byteCount) : status
+'' Flush a writer opened by auditedOpen(): the block the flush takes is named, the flush commits the bytes written so far as an audit
+'' of a commit, and the writer stays open with an audit that appends what it writes next.
+''
+'' @param handle - the handle of the writer
+'' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES: the bytes the writer has written since its last commit
+'' @param value - the value of each byte, the seed of the pattern, or the address of the bytes
+'' @param startOffset - the file offset of the first byte written since the last commit
+'' @param byteCount - the bytes written since the last commit
+'' @returns status - what flush() returned
+
+    audit.steer()
+    status := flash.flush(handle)
+    audit.unsteer()
+    auditWriterCommitted(source, value, startOffset, byteCount)
+    auditResumeWriter(handle)
+
+PUB auditWriterCommitted(source, value, startOffset, byteCount)
+'' End the audit of the open writer as a commit of its bytes, for a commit that no auditedClose() makes: an unmount() or a flush().
+''
+'' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES
+'' @param value - the value of each byte, the seed of the pattern, or the address of the bytes
+'' @param startOffset - the file offset of the first byte written
+'' @param byteCount - the bytes the handle wrote
+
+    expectWriterEnd(source, value, startOffset, byteCount)
+    auditEndOp(@"commit of the writer")
+    bWriterAudit := FALSE
+
+PUB auditResumeWriter(handle)
+'' Begin the audit of a writer that is still open after a flush() committed what it had written: what it writes next is appended to the file.
+''
+'' @param handle - the handle of the writer
+
+    audit.auditBegin()
+    bWriterAudit := TRUE
+    writerHandle := handle
+    writerMode := dfs.FILEMODE_APPEND
+    bWriterExisted := TRUE
+    audit.steer()
+
+PUB auditEndWriter(pWhat)
+'' End the audit of a writer opened for "r+", after the program declared its expectations.
+''
+'' @param pWhat - address of zstring naming the operation
+
+    auditEndOp(pWhat)
+    bWriterAudit := FALSE
+
+PUB keepFirst(pStatus, newStatus)
+'' Keep the first failure of a series of calls: the status is replaced only while it holds SUCCESS.
+''
+'' @param pStatus - address of the long that holds the first failure, or SUCCESS
+'' @param newStatus - the status of the latest call
+
+    if LONG[pStatus] == dfs.SUCCESS
+        LONG[pStatus] := newStatus
+
+PUB formatFlash() : status
+'' Format the flash, which mounts it, and tell the audit that every block changed outside any audit.
+''
+'' @returns status - what format() returned
+
+    status := flash.format()
+    audit.auditForget()
+    audit.steerReset()
+
+PUB auditRefresh()
+'' Read the flash with the checker, so that the next lookup of a name finds the files that are there.
+
+    audit.runCheck(FALSE)
+
+PUB auditEndOp(pWhat)
+'' End the audit of an operation and count it: a failed audit is shown by the audit, and named here.
+''
+'' @param pWhat - address of zstring naming the operation
+
+    auditCount++
+    ifnot audit.auditEnd()
+        auditFailed++
+        DEBUG("  audit failed for ", zstr_(pWhat), ", first name [", zstr_(@nameA), "] second name [", zstr_(@nameB), "]")
+
+PUB auditEndNoChange(pWhat)
+'' Declare that the operation changed no block, and end its audit as auditEndOp() does.
+''
+'' @param pWhat - address of zstring naming the operation
+
+    audit.expectNoChange()
+    auditEndOp(pWhat)
+
+PUB auditGroupVerdict()
+'' End a test group with two tests: every operation of the group changed the flash exactly as it declared, and the flash is whole,
+'' with an unmount and a mount that change nothing. The count of failed operations starts again at 0.
+
+    if bWriterAudit                                     ' a writer opened for audit and never closed: its audit never ended
+        auditFailed++
+        bWriterAudit := FALSE
+        DEBUG("  audit of a writer was never ended: [", zstr_(@nameW), "]")
+    startTest(@"every audited operation of the group changed the flash exactly as it declared")
+    DEBUG("  audited operations: ", udec_(auditCount), ", failed: ", udec_(auditFailed))
+    rt.evaluateSingleValue(auditFailed, @"audited operations that changed more or less than they declared", 0)
+    auditCount := 0
+    auditFailed := 0
+    startTest(@"the group's flash is whole and mount-stable")
+    rt.evaluateSingleValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI closeAuditTally()
+' Count the audited operations made since the last group verdict, so that none ends the run uncounted.
+
+    if auditCount > 0 or auditFailed > 0 or bWriterAudit
+        auditGroupVerdict()
+
+PRI openWriter(pPath, mode, limitBytes) : handle | bNamed
+' Open a file, beginning the audit of a writer when the mode is not "r" and no writer is audited already.
+'
+' @param pPath - address of the path of the file
+' @param mode - the open mode
+' @param limitBytes - the most bytes a circular file keeps, or 0 for a file that is not circular
+' @returns handle - what open() or open_circular() returned
+
+' Local Variables:
+' @local bNamed - TRUE when the path resolves to a stored name
+
+    if mode == dfs.FILEMODE_READ OR bWriterAudit
+        handle := limitBytes > 0 ? dfs.open_circular(pPath, mode, limitBytes) : dfs.open(pPath, mode)
+    else
+        bNamed := resolvePath(pPath, @nameW, FALSE)
+        if bNamed == FALSE
+            BYTE[@nameW][0] := 0
+        audit.auditBegin()
+        bWriterExisted := bNamed and audit.fileBlock(@nameW, 0) <> NO_BLOCK_FOUND
+        audit.steer()                                   ' a call that allocates takes the block named
+        handle := limitBytes > 0 ? dfs.open_circular(pPath, mode, limitBytes) : dfs.open(pPath, mode)
+        if handle < 0
+            audit.unsteer()
+            auditEndNoChange(@"open() that fails")
+        else
+            bWriterAudit := TRUE
+            writerHandle := handle
+            writerMode := mode
+
+PRI expectWriterEnd(source, value, startOffset, byteCount) | pName
+' Declare what the close of the audited writer made of its name.
+'
+' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES
+' @param value - the value of each byte, the seed of the pattern, or the address of the bytes
+' @param startOffset - the file offset of the first byte written
+' @param byteCount - the bytes written
+
+' Local Variables:
+' @local pName - the stored name of the writer's file
+
+    pName := @nameW
+    if byteCount == 0
+        if bWriterExisted and writerMode <> dfs.FILEMODE_APPEND
+            audit.expectFileRemoved(pName)              ' nothing written over a file: no file is left
+        else
+            audit.expectNoChange()
+    else
+        declareRun(source, value, startOffset, byteCount)
+        if writerMode == dfs.FILEMODE_APPEND and bWriterExisted
+            audit.expectAppended(pName, value, startOffset, byteCount)
+        elseif bWriterExisted
+            audit.expectFileReplaced(pName, value, byteCount)
+        else
+            audit.expectNewFile(pName, value, byteCount)
+
+PRI declareRun(source, value, fileOffset, byteCount)
+' Declare to the audit the bytes of a file that a test says: the one run a fill or bytes make, or nothing for a pattern, which the
+' expect call regenerates from its seed.
+'
+' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES
+' @param value - the value of each byte, the seed, or the address of the bytes
+' @param fileOffset - the file offset of the first byte
+' @param byteCount - the bytes
+
+    case source
+        SOURCE_FILL:
+            audit.expectRunFill(fileOffset, byteCount, value)
+        SOURCE_BYTES:
+            audit.expectRunBytes(value, fileOffset, byteCount)
+
+PRI namedOrNone(bNamed, pName) : pUsed
+' Give the stored name of a path, or an empty name when the path resolved to none, which no audit expectation can be met with.
+'
+' @param bNamed - TRUE when the path resolved to a stored name
+' @param pName - address of the resolved name
+' @returns pUsed - address of the name, or of a name no file has
+
+    pUsed := bNamed ? pName : @noName
+
+PRI movedName() : bNamed | folderLen, bareIdx, bareLen
+' Build in nameB the stored name of the file named in nameA once it is moved to the destination folder held in nameC: the folder, a "/" and
+' the file's bare name, the bare name alone for the root. The name is the destination folder resolved from the root.
+'
+' @returns bNamed - TRUE when the moved name is a stored name
+
+' Local Variables:
+' @local folderLen - the characters of the destination folder
+' @local bareIdx - the offset of the bare name in the stored name of the file
+' @local bareLen - the characters of the bare name
+
+    bareIdx := strsize(@nameA)
+    repeat while bareIdx > 0 and BYTE[@nameA][bareIdx - 1] <> dfs.PATH_SEPARATOR
+        bareIdx--
+    bareLen := strsize(@nameA) - bareIdx
+    folderLen := strsize(@nameC)
+    if folderLen == 0
+        bytemove(@nameB, @nameA + bareIdx, bareLen + 1)
+    else
+        bytemove(@nameB, @nameC, folderLen)
+        BYTE[@nameB][folderLen] := dfs.PATH_SEPARATOR
+        bytemove(@nameB + folderLen + 1, @nameA + bareIdx, bareLen + 1)
+    bNamed := strsize(@nameB) <= STORED_NAME_LIMIT AND bareLen > 0
+
+PRI resolvePath(pPath, pOut, bFromRoot) : bNamed
+' Resolve a path to a stored name of a file: buildPath(), and the name is not the root.
+'
+' @param pPath - address of the path, or 0
+' @param pOut - address of RESOLVE_BYTES bytes that take the stored name
+' @param bFromRoot - TRUE to resolve from the root whatever the path begins with
+' @returns bNamed - TRUE when the path resolves to a stored name of 1 to 127 characters
+
+    bNamed := buildPath(pPath, pOut, bFromRoot) AND BYTE[pOut][0] <> 0
+
+PRI buildPath(pPath, pOut, bFromRoot) : bFits | outLen, charIdx, segStart, segLen, bTooLong
+' Resolve a path by the rules of FOLDERS.md: a path with a leading "/" is from the root and any other from the calling
+' cog's current folder; an empty segment and "." are dropped, ".." removes one segment of what has been built and does nothing at the root.
+' The result has no leading or trailing "/", and is empty for the root. A path longer than 127 characters once resolved fits no stored name.
+'
+' @param pPath - address of the path, or 0
+' @param pOut - address of RESOLVE_BYTES bytes that take the result
+' @param bFromRoot - TRUE to resolve from the root whatever the path begins with
+' @returns bFits - TRUE when the path was not null and the result is at most 127 characters
+
+' Local Variables:
+' @local outLen - the characters of the result built so far
+' @local charIdx - the character of the path being read
+' @local segStart - the offset of the first character of the segment being read
+' @local segLen - the characters of that segment
+' @local bTooLong - TRUE once the result built is past what any stored name can be
+
+    BYTE[pOut][0] := 0
+    bFits := FALSE
+    if pPath <> 0
+        outLen := 0
+        bTooLong := FALSE
+        if bFromRoot == FALSE AND BYTE[pPath][0] <> dfs.PATH_SEPARATOR
+            if dfs.getcwd(@cwdText, CWD_BYTES) <> 0
+                outLen := strsize(@cwdText) - 1         ' "/" alone is the root, and any other is "/" and the stored folder
+                bytemove(pOut, @cwdText + 1, outLen)
+        charIdx := 0
+        repeat
+            repeat while BYTE[pPath][charIdx] == dfs.PATH_SEPARATOR
+                charIdx++
+            if BYTE[pPath][charIdx] == 0
+                quit
+            segStart := charIdx
+            repeat while BYTE[pPath][charIdx] <> dfs.PATH_SEPARATOR AND BYTE[pPath][charIdx] <> 0
+                charIdx++
+            segLen := charIdx - segStart
+            if segLen == 1 AND BYTE[pPath][segStart] == "."
+                next
+            if segLen == 2 AND BYTE[pPath][segStart] == "." AND BYTE[pPath][segStart + 1] == "."
+                repeat while outLen > 0 AND BYTE[pOut][outLen - 1] <> dfs.PATH_SEPARATOR
+                    outLen--
+                if outLen > 0
+                    outLen--                            ' the "/" before the segment removed
+                next
+            if outLen + segLen + 1 > RESOLVE_STOP
+                bTooLong := TRUE
+            else
+                if outLen > 0
+                    BYTE[pOut][outLen++] := dfs.PATH_SEPARATOR
+                bytemove(pOut + outLen, pPath + segStart, segLen)
+                outLen += segLen
+        BYTE[pOut][outLen] := 0
+        bFits := bTooLong == FALSE AND outLen <= STORED_NAME_LIMIT
 
 CON { license }
 
