@@ -3,24 +3,25 @@
 ''   File....... RT_rename_delete_tests.spin2
 ''   Purpose.... This object exercises rename() and delete() on a mounted filesystem: the call that
 ''               succeeds, the call on a file that is open, rename() onto a name that is taken, the
-''               call on a name no file has, the order in which rename() makes its checks, the change
-''               each call makes to the used blocks, the free blocks and the file count that stats()
-''               reports, and the state the calls leave after an unmount and a mount
+''               call on a name no file has, the order in which rename() makes its checks, the blocks
+''               each call changes on the flash, and the state the calls leave after an unmount and a
+''               mount; each call is audited on the flash before the files are read back through the API
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 24 NOV 2026
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
 
 { Every expectation is the contract of the call.  A call that fails returns its error code and leaves
   the same code in error(); a call that succeeds leaves SUCCESS.  A call that fails changes nothing,
-  so after each one stats() reports the counts it reported before.
+  so the audit of each one expects no change to any block.
 
-  rename() replaces the head block of a file with a new head block, so it changes no count.  delete()
-  frees every block of the file and removes one file.  A file of a few bytes is one block; the larger
-  file of these cases is two.
+  rename() replaces the head block of a file with a new head block that holds the new name, its
+  filename CRC and the data the old head held, and cancels the old head: the blocks after the head
+  stay as they were.  delete() cancels every block of the file.  A file of a few bytes is one block;
+  the larger file of these cases is two.
 
   rename() checks, in this order: either name open (E_FILE_OPEN), then the new name taken
   (E_FILE_EXISTS), then the old name missing (E_FILE_NOT_FOUND).  When no block is free it fails with
@@ -46,29 +47,28 @@ CON
 
 OBJ
     FLASH       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON ' ---- Test Geometry ----
 
     MIN_HANDLES_NEEDED  = 2                                                     ' handles the cases hold at one time
     DATA_BYTES          = 64                                                    ' bytes of the first data file: one block
-    DATA_BASE           = 1                                                     ' value of the first byte of the first data file
     OTHER_BYTES         = 100                                                   ' bytes of the second data file: one block
-    OTHER_BASE          = $40                                                   ' value of the first byte of the second data file
     MULTI_EXTRA_BYTES   = 100                                                   ' bytes of the multi-block file beyond the head block
     MULTI_BYTES         = FLASH.BYTES_IN_HEAD_BLOCK + MULTI_EXTRA_BYTES         ' bytes of the multi-block file: two blocks
-    MULTI_BASE          = 7                                                     ' value of the first byte of the multi-block file
     ONE_BLOCK           = 1                                                     ' blocks of a file of a few bytes
-    ONE_FILE            = 1                                                     ' files one call adds or removes
-    NO_CHANGE           = 0                                                     ' change in a count of blocks or files
-    BYTE_MASK           = $FF                                                   ' keeps a value to one byte
-    NO_MISMATCH         = -1                                                    ' firstMismatch() result when the buffers agree
+    ONE_BYTE            = 1                                                     ' bytes a wr_byte() file holds
+    FILE_START          = 0                                                     ' the file offset of a file's first byte
+    CHAIN_ADDRS         = 4                                                     ' blocks of a file the cases look up before a delete; a longer chain is recorded only up to this many, so its count stops here
 
-DAT  ' ---- Statistics Taken Before a Call ----
+CON ' ---- Test Data ----
 
-    baseUsed    LONG    0                                           ' used blocks stats() reported when takeStats() last ran
-    baseFree    LONG    0                                           ' free blocks stats() reported then
-    baseFiles   LONG    0                                           ' files stats() reported then
+    SEED_DATA           = 21                                                    ' the seed of the first data file's bytes; each file has a seed of its own so a block that lands in another file shows
+    SEED_OTHER          = 23                                                    ' the seed of the second data file's bytes
+    SEED_MULTI          = 29                                                    ' the seed of the multi-block file's bytes
+    SEED_BYTE           = 31                                                    ' the seed of the one byte wr_byte() writes
 
 DAT  ' ---- Names ----
 
@@ -102,6 +102,7 @@ DAT  ' ---- Buffers ----
     otherBuf    BYTE    0[OTHER_BYTES]                              ' what the second data file holds
     multiBuf    BYTE    0[MULTI_BYTES]                              ' what the multi-block file holds
     readBuf     BYTE    0[MULTI_BYTES]                              ' what a read call fills
+    chainAddrs  LONG    0[CHAIN_ADDRS]                              ' the blocks of the file about to be deleted
 
 PUB go() | status, pFailedCall
 '' Run every rename and delete test, then show the result.
@@ -118,14 +119,16 @@ PUB go() | status, pFailedCall
         status := FLASH.mount()
 
     if status == FLASH.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a call is steered to start at the top
         utils.checkDriverInstance(FLASH.MAX_FILES_OPEN)
 
         utils.showChipAndDriverVersion()
         utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
 
-        fillPattern(@dataBuf, DATA_BYTES, DATA_BASE)
-        fillPattern(@otherBuf, OTHER_BYTES, OTHER_BASE)
-        fillPattern(@multiBuf, MULTI_BYTES, MULTI_BASE)
+        audit.patternFill(@dataBuf, FILE_START, DATA_BYTES, SEED_DATA)
+        audit.patternFill(@otherBuf, FILE_START, OTHER_BYTES, SEED_OTHER)
+        audit.patternFill(@multiBuf, FILE_START, MULTI_BYTES, SEED_MULTI)
 
         testHandlesAvailable()
         testRenameClosedFiles()
@@ -159,8 +162,8 @@ PRI testRenameClosedFiles()
 ' Rename a one-block file and a multi-block file that nothing holds open, and rename the first one back.
 
     utils.startTestGroup(@"rename() of closed files")
-    makeFile(@"set up the one-block file", @renameFrom, @dataBuf, DATA_BYTES)
-    makeFile(@"set up the multi-block file", @multiFrom, @multiBuf, MULTI_BYTES)
+    makeFile(@"set up the one-block file", @renameFrom, SEED_DATA, DATA_BYTES)
+    makeFile(@"set up the multi-block file", @multiFrom, SEED_MULTI, MULTI_BYTES)
 
     renameSucceeds(@"rename() of a one-block file", @renameFrom, @renameTo)
     movedFileHolds(@"the one-block file is under its new name only", @renameFrom, @renameTo, @dataBuf, DATA_BYTES)
@@ -168,6 +171,7 @@ PRI testRenameClosedFiles()
     movedFileHolds(@"the multi-block file is under its new name only", @multiFrom, @multiTo, @multiBuf, MULTI_BYTES)
     renameSucceeds(@"rename() of the one-block file back to its first name", @renameTo, @renameFrom)
     movedFileHolds(@"the first name holds the file again", @renameTo, @renameFrom, @dataBuf, DATA_BYTES)
+    groupEnd()
 
 PRI testRenameOpenFiles() | handle
 ' Rename a file while it is open for reading and while it is open for writing, as the old name and as the new name; then rename it once the handles are closed.
@@ -176,8 +180,8 @@ PRI testRenameOpenFiles() | handle
 ' @local handle - handle of the file being held open
 
     utils.startTestGroup(@"rename() of files that are open")
-    makeFile(@"set up the file the next calls hold open", @openRead, @dataBuf, DATA_BYTES)
-    makeFile(@"set up a second file", @openOther, @otherBuf, OTHER_BYTES)
+    makeFile(@"set up the file the next calls hold open", @openRead, SEED_DATA, DATA_BYTES)
+    makeFile(@"set up a second file", @openOther, SEED_OTHER, OTHER_BYTES)
 
     handle := openFor(@openRead, FLASH.FILEMODE_READ, @"open(,r) the first file")
     refusedRename(@"rename() of a file that is open for reading", @openRead, @openMoved, FLASH.E_FILE_OPEN)
@@ -193,21 +197,24 @@ PRI testRenameOpenFiles() | handle
     refusedRename(@"rename() to the name of a file that is open for writing", @openRead, @openWrite, FLASH.E_FILE_OPEN)
     nameAbsent(@"the name the calls renamed to was not made", @openMoved)
     utils.startTest(@"close() of the file open for writing")
-    closeSub(handle)
+    audit.auditBegin()
+    commitSub(handle, @openWrite, SEED_BYTE, ONE_BYTE)
 
     renameSucceeds(@"rename() of the file once its handle is closed", @openRead, @openMoved)
     movedFileHolds(@"the file is under its new name only", @openRead, @openMoved, @dataBuf, DATA_BYTES)
+    groupEnd()
 
 PRI testRenameOntoExisting()
 ' Rename a file to the name of another file: the call fails and both files keep their names and contents.
 
     utils.startTestGroup(@"rename() onto the name of an existing file")
-    makeFile(@"set up the file to rename", @takenFirst, @dataBuf, DATA_BYTES)
-    makeFile(@"set up the file that holds the name", @takenSecond, @otherBuf, OTHER_BYTES)
+    makeFile(@"set up the file to rename", @takenFirst, SEED_DATA, DATA_BYTES)
+    makeFile(@"set up the file that holds the name", @takenSecond, SEED_OTHER, OTHER_BYTES)
 
     refusedRename(@"rename() onto the name of an existing file", @takenFirst, @takenSecond, FLASH.E_FILE_EXISTS)
     fileHolds(@"the file to rename is unchanged", @takenFirst, @dataBuf, DATA_BYTES)
     fileHolds(@"the file that holds the name is unchanged", @takenSecond, @otherBuf, OTHER_BYTES)
+    groupEnd()
 
 PRI testRenameMissing()
 ' Rename a file that does not exist: the call fails and the new name is not made.
@@ -216,6 +223,7 @@ PRI testRenameMissing()
     refusedRename(@"rename() of a name no file has", @goneName, @newName, FLASH.E_FILE_NOT_FOUND)
     nameAbsent(@"neither name exists", @goneName)
     nameAbsent(@"the new name was not made", @newName)
+    groupEnd()
 
 PRI testRenameCheckOrder() | handle
 ' Make rename() fail for two reasons at once and check which code it reports: an open name beats a taken name and a missing name, and a taken name beats a missing one.
@@ -224,8 +232,8 @@ PRI testRenameCheckOrder() | handle
 ' @local handle - handle of the file being held open
 
     utils.startTestGroup(@"the order of the checks of rename()")
-    makeFile(@"set up the first file", @orderFirst, @dataBuf, DATA_BYTES)
-    makeFile(@"set up the second file", @orderSecond, @otherBuf, OTHER_BYTES)
+    makeFile(@"set up the first file", @orderFirst, SEED_DATA, DATA_BYTES)
+    makeFile(@"set up the second file", @orderSecond, SEED_OTHER, OTHER_BYTES)
 
     handle := openFor(@orderFirst, FLASH.FILEMODE_READ, @"open(,r) the first file")
     refusedRename(@"old name open and new name taken: E_FILE_OPEN", @orderFirst, @orderSecond, FLASH.E_FILE_OPEN)
@@ -239,13 +247,14 @@ PRI testRenameCheckOrder() | handle
 
     refusedRename(@"old name missing and new name taken: E_FILE_EXISTS", @goneName, @orderSecond, FLASH.E_FILE_EXISTS)
     refusedRename(@"old name missing and new name missing: E_FILE_NOT_FOUND", @goneName, @newName, FLASH.E_FILE_NOT_FOUND)
+    groupEnd()
 
 PRI testDeleteClosedFiles()
 ' Delete a one-block file and a multi-block file that nothing holds open, then delete them again, and make a deleted name again.
 
     utils.startTestGroup(@"delete() of closed files")
-    makeFile(@"set up the one-block file", @deleteOne, @dataBuf, DATA_BYTES)
-    makeFile(@"set up the multi-block file", @deleteBig, @multiBuf, MULTI_BYTES)
+    makeFile(@"set up the one-block file", @deleteOne, SEED_DATA, DATA_BYTES)
+    makeFile(@"set up the multi-block file", @deleteBig, SEED_MULTI, MULTI_BYTES)
 
     deleteSucceeds(@"delete() of a one-block file", @deleteOne, ONE_BLOCK)
     fileGone(@"the deleted one-block file is gone", @deleteOne)
@@ -255,8 +264,9 @@ PRI testDeleteClosedFiles()
     refusedDelete(@"delete() of a file that was deleted", @deleteOne, FLASH.E_FILE_NOT_FOUND)
     refusedDelete(@"delete() of a name no file has", @goneName, FLASH.E_FILE_NOT_FOUND)
 
-    makeFile(@"make the deleted name again with other contents", @deleteOne, @otherBuf, OTHER_BYTES)
+    makeFile(@"make the deleted name again with other contents", @deleteOne, SEED_OTHER, OTHER_BYTES)
     fileHolds(@"the name holds the new file", @deleteOne, @otherBuf, OTHER_BYTES)
+    groupEnd()
 
 PRI testDeleteOpenFiles() | handle
 ' Delete a file while it is open for reading and while it is open for writing, then delete each once its handle is closed.
@@ -265,7 +275,7 @@ PRI testDeleteOpenFiles() | handle
 ' @local handle - handle of the file being held open
 
     utils.startTestGroup(@"delete() of files that are open")
-    makeFile(@"set up the file the next calls hold open", @deleteOpen, @dataBuf, DATA_BYTES)
+    makeFile(@"set up the file the next calls hold open", @deleteOpen, SEED_DATA, DATA_BYTES)
 
     handle := openFor(@deleteOpen, FLASH.FILEMODE_READ, @"open(,r) the file")
     refusedDelete(@"delete() of a file that is open for reading", @deleteOpen, FLASH.E_FILE_OPEN)
@@ -278,20 +288,22 @@ PRI testDeleteOpenFiles() | handle
     writeOneByte(handle)
     refusedDelete(@"delete() of a file that is open for writing", @deleteWrite, FLASH.E_FILE_OPEN)
     utils.startTest(@"close() of the file open for writing")
-    closeSub(handle)
+    audit.auditBegin()
+    commitSub(handle, @deleteWrite, SEED_BYTE, ONE_BYTE)
     deleteSucceeds(@"delete() of the file once it is written and closed", @deleteWrite, ONE_BLOCK)
+    groupEnd()
 
 PRI testPersistence()
-' Rename a file and delete another, unmount and mount, and check the changes and the counts survived; then do both again on the remounted filesystem and remount again.
+' Rename a file and delete another, unmount and mount, and check the changes survived; then do both again on the remounted filesystem and remount again.
 
     utils.startTestGroup(@"rename() and delete() across an unmount and a mount")
-    makeFile(@"set up the file to rename", @keepOld, @dataBuf, DATA_BYTES)
-    makeFile(@"set up the file to delete", @keepDeleted, @otherBuf, OTHER_BYTES)
-    makeFile(@"set up the multi-block file nothing touches", @keepUntouched, @multiBuf, MULTI_BYTES)
+    makeFile(@"set up the file to rename", @keepOld, SEED_DATA, DATA_BYTES)
+    makeFile(@"set up the file to delete", @keepDeleted, SEED_OTHER, OTHER_BYTES)
+    makeFile(@"set up the multi-block file nothing touches", @keepUntouched, SEED_MULTI, MULTI_BYTES)
 
     renameSucceeds(@"rename() before the remount", @keepOld, @keepNew)
     deleteSucceeds(@"delete() before the remount", @keepDeleted, ONE_BLOCK)
-    remountCase(@"unmount() and mount() keep the counts")
+    remountCase(@"unmount() and mount() change no block")
 
     movedFileHolds(@"the renamed file is under its new name only", @keepOld, @keepNew, @dataBuf, DATA_BYTES)
     fileGone(@"the deleted file is still gone", @keepDeleted)
@@ -299,47 +311,35 @@ PRI testPersistence()
 
     renameSucceeds(@"rename() on the remounted filesystem", @keepNew, @keepFinal)
     deleteSucceeds(@"delete() of the multi-block file on the remounted filesystem", @keepUntouched, utils.blockCountForFileSize(MULTI_BYTES))
-    remountCase(@"unmount() and mount() a second time keep the counts")
+    remountCase(@"unmount() and mount() a second time change no block")
 
     movedFileHolds(@"the file is under its last name only", @keepNew, @keepFinal, @dataBuf, DATA_BYTES)
     fileGone(@"the multi-block file is still gone", @keepUntouched)
+    groupEnd()
 
-PRI takeStats()
-' Record the used blocks, the free blocks and the file count, to measure the change a call makes.
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
 
-    baseUsed, baseFree, baseFiles := FLASH.stats()
-
-PRI checkStatsDelta(usedDelta, freeDelta, fileDelta) | usedBlocks, freeBlocks, fileCount
-' Check the change in the used blocks, the free blocks and the file count since takeStats() ran.
-
-' @param usedDelta - the change the used blocks must show
-' @param freeDelta - the change the free blocks must show
-' @param fileDelta - the change the file count must show
-
-' Local Variables:
-' @local usedBlocks - used blocks stats() returned
-' @local freeBlocks - free blocks stats() returned
-' @local fileCount - file count stats() returned
-
-    usedBlocks, freeBlocks, fileCount := FLASH.stats()
-    utils.evaluateSubValue(usedBlocks - baseUsed, @"change in used blocks", usedDelta)
-    utils.evaluateSubValue(freeBlocks - baseFree, @"change in free blocks", freeDelta)
-    utils.evaluateSubValue(fileCount - baseFiles, @"change in file count", fileDelta)
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
 
 PRI renameSucceeds(pTitle, pOldName, pNewName)
-' Rename a file as a test that passes when rename() and error() report SUCCESS and no count changes.
+' Rename a file as a test that passes when rename() and error() report SUCCESS and the audit finds the head block rewritten under the new name and nothing else changed.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pOldName - address of zstring with the name of the file
 ' @param pNewName - address of zstring with the name to give it
 
     utils.startTest(pTitle)
-    takeStats()
+    audit.auditBegin()
+    audit.steer()                                       ' the block the new head takes is named, so that no block moves
     checkStatus(FLASH.RENAME(pOldName, pNewName), FLASH.SUCCESS, FLASH.SUCCESS)
-    checkStatsDelta(NO_CHANGE, NO_CHANGE, NO_CHANGE)
+    audit.unsteer()
+    audit.expectRenamed(pOldName, pNewName)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the head block was rewritten under the new name, exactly and only", TRUE)
 
 PRI refusedRename(pTitle, pOldName, pNewName, expectedCode)
-' Rename a file as a test that passes when rename() and error() report a code and no count changes.
+' Rename a file as a test that passes when rename() and error() report a code and the audit finds no block changed.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pOldName - address of zstring with the old name
@@ -347,44 +347,56 @@ PRI refusedRename(pTitle, pOldName, pNewName, expectedCode)
 ' @param expectedCode - the error code rename() must return and leave in error()
 
     utils.startTest(pTitle)
-    takeStats()
+    audit.auditBegin()
+    audit.steer()                                       ' a rename that goes wrong and takes a block takes the named one
     checkStatus(FLASH.RENAME(pOldName, pNewName), expectedCode, expectedCode)
-    checkStatsDelta(NO_CHANGE, NO_CHANGE, NO_CHANGE)
+    endNoChange(@"auditEnd(): the refused rename changed no block")
 
 PRI deleteSucceeds(pTitle, pName, blockCount)
-' Delete a file as a test that passes when delete() and error() report SUCCESS and the counts show the file's blocks freed and one file gone.
+' Delete a file as a test that passes when delete() and error() report SUCCESS and the audit finds every block of the file cancelled and nothing else changed.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pName - address of zstring with the name of the file
 ' @param blockCount - blocks the file holds
 
     utils.startTest(pTitle)
-    takeStats()
+    utils.evaluateSubValue(audit.recordChain(pName, @chainAddrs, CHAIN_ADDRS), @"blocks of the file before delete()", blockCount)
+    audit.auditBegin()
     checkStatus(FLASH.delete(pName), FLASH.SUCCESS, FLASH.SUCCESS)
-    checkStatsDelta(-blockCount, blockCount, -ONE_FILE)
+    audit.expectFileRemoved(pName)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): every block of the file was cancelled, exactly and only", TRUE)
 
 PRI refusedDelete(pTitle, pName, expectedCode)
-' Delete a file as a test that passes when delete() and error() report a code and no count changes.
+' Delete a file as a test that passes when delete() and error() report a code and the audit finds no block changed.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pName - address of zstring with the name of the file
 ' @param expectedCode - the error code delete() must return and leave in error()
 
     utils.startTest(pTitle)
-    takeStats()
+    audit.auditBegin()
     checkStatus(FLASH.delete(pName), expectedCode, expectedCode)
-    checkStatsDelta(NO_CHANGE, NO_CHANGE, NO_CHANGE)
+    endNoChange(@"auditEnd(): the refused delete changed no block")
 
 PRI remountCase(pTitle)
-' Unmount and mount as a test that passes when both report SUCCESS and no count changes.
+' Unmount and mount as a test that passes when both report SUCCESS and the audit finds no block changed.
 
 ' @param pTitle - address of zstring naming the test
 
     utils.startTest(pTitle)
-    takeStats()
+    audit.auditBegin()
     checkStatus(FLASH.unmount(), FLASH.SUCCESS, FLASH.SUCCESS)
     checkStatus(FLASH.mount(), FLASH.SUCCESS, FLASH.SUCCESS)
-    checkStatsDelta(NO_CHANGE, NO_CHANGE, NO_CHANGE)
+    endNoChange(@"auditEnd(): unmount() and mount() changed no block")
+
+PRI endNoChange(pMessage)
+' End the audit of a call that changes no block.
+
+' @param pMessage - address of zstring naming the verdict
+
+    audit.unsteer()
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
 
 PRI movedFileHolds(pTitle, pOldName, pNewName, pExpected, byteCount)
 ' Check a renamed file as a test: the old name is gone, and the new name holds the file with its size and bytes.
@@ -439,7 +451,7 @@ PRI fileGone(pTitle, pName) | handle
     checkStatus(FLASH.file_size(pName), FLASH.E_FILE_NOT_FOUND, FLASH.E_FILE_NOT_FOUND)
     handle := FLASH.open(pName, FLASH.FILEMODE_READ)
     checkStatus(handle, FLASH.E_FILE_NOT_FOUND, FLASH.E_FILE_NOT_FOUND)
-    if isUsableHandle(handle)                           ' a file that was not deleted: give its handle back
+    if audit.isUsableHandle(handle)                     ' a file that was not deleted: give its handle back
         utils.closeHandle(handle)
 
 PRI nameAbsent(pTitle, pName)
@@ -451,26 +463,47 @@ PRI nameAbsent(pTitle, pName)
     utils.startTest(pTitle)
     checkValue(FLASH.exists(pName), FALSE, FLASH.SUCCESS)
 
-PRI makeFile(pTitle, pFilename, pBuffer, byteCount) | handle, writeCount, errCode
-' Write bytes to a new file opened with "w" and close it, as one test.
+PRI makeFile(pTitle, pFilename, seed, byteCount) | handle, bWritten, errCode
+' Write the bytes of a seeded pattern to a new file opened with "w" and close it, as one test, inside an audit that expects the new file.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pFilename - address of zstring with the file name
-' @param pBuffer - address of the bytes to write
+' @param seed - the pattern's seed
 ' @param byteCount - number of bytes to write
 
 ' Local Variables:
 ' @local handle - handle of the file being written
-' @local writeCount - what write() returned
+' @local bWritten - TRUE when every byte was written
 ' @local errCode - error() after write()
 
     utils.startTest(pTitle)
+    audit.auditBegin()
     handle := openSub(pFilename, FLASH.FILEMODE_WRITE)
-    writeCount := FLASH.write(handle, pBuffer, byteCount)
+    bWritten := audit.writePattern(handle, FILE_START, byteCount, seed, TRUE)
     errCode := FLASH.error()
-    utils.evaluateSubValue(writeCount, @"write()", byteCount)
+    utils.evaluateSubValue(bWritten, @"write()", TRUE)
     utils.evaluateSubStatus(errCode, @"error() after write()", FLASH.SUCCESS)
-    closeSub(handle)
+    commitSub(handle, pFilename, seed, byteCount)
+
+PRI commitSub(handle, pFilename, seed, byteCount) | status, errCode
+' Close a file opened with "w", a block named for the commit, as checks of the running test, and end the audit the caller began with the file new.
+
+' @param handle - handle to close
+' @param pFilename - address of zstring with the name of the file the close makes
+' @param seed - the seed of the bytes the file holds
+' @param byteCount - bytes the file holds
+
+' Local Variables:
+' @local status - what close() returned
+' @local errCode - error() after close()
+
+    status := audit.closeFile(handle, TRUE)
+    utils.releaseHandle(handle)
+    errCode := FLASH.error()
+    utils.evaluateSubStatus(status, @"close()", FLASH.SUCCESS)
+    utils.evaluateSubStatus(errCode, @"error() after close()", FLASH.SUCCESS)
+    audit.expectNewFile(pFilename, seed, byteCount)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the new file", TRUE)
 
 PRI writeOneByte(handle)
 ' Write one byte to an open file as a test, so closing the file makes it.
@@ -478,7 +511,7 @@ PRI writeOneByte(handle)
 ' @param handle - handle of the file opened with "w"
 
     utils.startTest(@"wr_byte() of one byte")
-    checkStatus(FLASH.wr_byte(handle, DATA_BASE), FLASH.SUCCESS, FLASH.SUCCESS)
+    checkStatus(FLASH.wr_byte(handle, audit.patternByte(FILE_START, SEED_BYTE)), FLASH.SUCCESS, FLASH.SUCCESS)
 
 PRI checkStatus(returned, expectedStatus, expectedCode) | errCode
 ' Check the status a call returned and the error() it left.
@@ -520,7 +553,7 @@ PRI openSub(pFilename, mode) : handle | errCode
 
     handle := FLASH.open(pFilename, mode)
     errCode := FLASH.error()
-    utils.evaluateSubValue(isUsableHandle(handle), @"open() returned a usable handle", TRUE)
+    utils.evaluateSubValue(audit.isUsableHandle(handle), @"open() returned a usable handle", TRUE)
     utils.evaluateSubStatus(errCode, @"error() after open()", FLASH.SUCCESS)
 
 PRI openFor(pFilename, mode, pTitle) : handle
@@ -535,7 +568,7 @@ PRI openFor(pFilename, mode, pTitle) : handle
     handle := openSub(pFilename, mode)
 
 PRI closeSub(handle) | status, errCode
-' Close a handle inside a running test, and check close() and error() both report SUCCESS.
+' Close a handle opened for reading inside a running test, and check close() and error() both report SUCCESS.
 
 ' @param handle - handle to close
 
@@ -547,14 +580,6 @@ PRI closeSub(handle) | status, errCode
     errCode := FLASH.error()
     utils.evaluateSubStatus(status, @"close()", FLASH.SUCCESS)
     utils.evaluateSubStatus(errCode, @"error() after close()", FLASH.SUCCESS)
-
-PRI isUsableHandle(handle) : bUsable
-' Tell whether a value is one of the handles open() hands out.
-
-' @param handle - value open() returned
-' @returns bUsable - TRUE when the value is inside the range of handles
-
-    bUsable := handle >= utils.FIRST_HANDLE AND handle < utils.FIRST_HANDLE + FLASH.MAX_FILES_OPEN
 
 PRI contentMatches(pName, pExpected, byteCount) : bMatches | handle, readCount
 ' Read a whole file back and tell whether it holds the expected bytes.
@@ -570,42 +595,10 @@ PRI contentMatches(pName, pExpected, byteCount) : bMatches | handle, readCount
 
     bMatches := FALSE
     handle := FLASH.open(pName, FLASH.FILEMODE_READ)
-    if isUsableHandle(handle)
+    if audit.isUsableHandle(handle)
         readCount := FLASH.read(handle, @readBuf, byteCount)
-        bMatches := readCount == byteCount AND firstMismatch(pExpected, @readBuf, byteCount) == NO_MISMATCH
+        bMatches := readCount == byteCount AND audit.firstMismatch(pExpected, @readBuf, byteCount) == audit.AUDIT_NO_MISMATCH
         utils.closeHandle(handle)
-
-PRI fillPattern(pBuffer, byteCount, baseValue) | byteIdx
-' Fill a buffer with bytes that count up from a value, one byte per offset.
-
-' @param pBuffer - address of the buffer
-' @param byteCount - number of bytes to fill
-' @param baseValue - value of the first byte
-
-' Local Variables:
-' @local byteIdx - number of the byte being filled
-
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        BYTE[pBuffer][byteIdx] := (baseValue + byteIdx) & BYTE_MASK
-
-PRI firstMismatch(pFirst, pSecond, byteCount) : mismatchIdx | byteIdx
-' Find the first byte at which two buffers differ.
-
-' @param pFirst - address of the first buffer
-' @param pSecond - address of the second buffer
-' @param byteCount - number of bytes to compare
-' @returns mismatchIdx - offset of the first differing byte, or NO_MISMATCH when the buffers agree
-
-' Local Variables:
-' @local byteIdx - number of the byte being compared
-
-    mismatchIdx := NO_MISMATCH
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        if BYTE[pFirst][byteIdx] <> BYTE[pSecond][byteIdx]
-            mismatchIdx := byteIdx
-            quit
 
 CON { license }
 

@@ -1,14 +1,34 @@
 '' =================================================================================================
 ''
 ''   File....... RT_read_modify_write_tests.spin2
-''   Purpose.... This object exercises the read/modify/write capabilites of the flash filesystem
+''   Purpose.... This object exercises the read/modify/write capabilites of the flash filesystem:
+''               records of 384 bytes replaced in place with "r+", in the head block, in a body block,
+''               across the end of a block and in the last block, the file a "w" write replaces, and the
+''               blocks each seek, close and spanning write rewrites; each call that changes the flash is
+''               audited on the flash before the file is read back through the API
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... DEC 2023
-''   Updated.... 18 DEC 2023
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
+
+{ A file is written one record of 384 bytes at a time, the bytes of one seeded pattern.  A record of
+  that file is replaced with the bytes of another seed, written at the file offsets of the record, so
+  the audit regenerates both patterns and compares every byte the flash holds.
+
+  An "r+" handle holds the block it modified in its buffer.  By THEOPSv2.md "Treating a file as
+  Modifiable" the block is written to a free block with the same ID and the next lifecycle, activated,
+  and the block it replaces is cancelled, when the handle seeks away from the block, flushes or closes,
+  and, for a record that runs from one block into the next, as the write runs off the end of the first
+  block.  So each audit below is declared with the bytes the flash holds at that point: the records
+  whose block has been rewritten, and for a record cut by a rewrite only the bytes before the cut.
+  A seek inside the block that was modified writes nothing.
+
+  A head block holds 3,956 bytes of data and a body block 4,088, so the record numbers of the cases
+  are chosen against these block ends.
+}
 
 CON
 
@@ -25,29 +45,85 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
-CON
+CON ' ---- Records ----
+
     RECORD_LEN       = 384                                          ' just for fun, tiny but even number of longs
-    RECORD_DATA_LEN  = RECORD_LEN - 12
+    FILE_START       = 0                                            ' the file offset of a file's first byte
+    ONE_BLOCK        = 1                                            ' blocks one audited step rewrites
+    TWO_BLOCKS       = 2                                            ' blocks a record that runs across a block end rewrites with its close
+
+CON ' ---- Cases ----
+
+    ' The record counts and record numbers of each group, chosen against the block ends at 3,956 and 8,044:
+    '  G1 - 40 records, 4 blocks: record 1 in the head, 20 in the first body block, 40 in the last block
+    '  G2 - 20 records, 2 blocks: record 4 in the head, record 11 runs from the head into the first body block
+    '  G3 - 21 records, 3 blocks: record 8 in the head, record 21 runs from the first body block into the last
+    '  G4 - 32 records, 4 blocks: records 1, 16 and 32, record 32 running from the third block into the last
+    G1_RECORDS       = 40
+    G1_MID_RECORD    = G1_RECORDS / 2
+    G1_AWAY_OFFSET   = (G1_RECORDS - 3) * RECORD_LEN                ' a seek that stays in the block the last record is in
+    G2_RECORDS       = 20
+    G2_HEAD_RECORD   = 4
+    G2_SPAN_RECORD   = 11
+    G3_RECORDS       = 21
+    G3_HEAD_RECORD   = 8
+    G3_SPAN_RECORD   = 21
+    G4_RECORDS       = 32
+    G4_MID_RECORD    = G4_RECORDS / 2
+    G4_LAST_CUT      = 228                                          ' bytes of record 32 in the third block, which the write's own rewrite holds
+
+CON ' ---- Test Data ----
+
+    SEED_G1          = 11                                           ' the seed of each group's file, one for each so a block that lands in another file shows
+    SEED_G2          = 13
+    SEED_G3          = 17
+    SEED_G4          = 19
+    EDIT_SEED        = 101                                          ' a replacement record's seed is this plus its record number
+    MAX_EDITS        = 4                                            ' replaced records one file keeps
+    NO_BYTES         = 0                                            ' bytes of a replaced record the flash holds before its block is rewritten
+    MSG_NBRS         = 5                                            ' message buffers a record number is written into
+
 DAT
 
     testfile            BYTE                    "rw4blocks.bin", 0
     testfile2           BYTE                    "rw2blocks.bin", 0
     testfile3           BYTE                    "rw3blocks.bin", 0
-    testfile4           BYTE                    "rwxblocks.bin", 0
 
-record
-    recordMARK          LONG                    $adbeedfe           ' visual start of record marker (FEED BEED in memory)
-    recordID            LONG                    0
-    recordData          LONG                    0[RECORD_DATA_LEN/4]
-    recordCRC           LONG                    0
-recordEnd
+    record              BYTE                    0[RECORD_LEN]       ' the record a read fills
+    expectRecord        BYTE                    0[RECORD_LEN]       ' the record the file should hold
 
-    writeLength         LONG                    0
-    recordsThisTest     LONG                    0
+    modelSeed           LONG                    0                   ' the seed of the file under test
+    modelBytes          LONG                    0                   ' its length
+    editCount           LONG                    0                   ' records replaced in it
+    editOnFlash         LONG                    0[MAX_EDITS]        ' its bytes the flash holds now: none until the block that holds them is rewritten
+    editRecordNbr       LONG                    0[MAX_EDITS]        ' its record number
+
+DAT  ' verifyMessages
+
+    readMsg     BYTE    "Read() Rcd #"
+    readNbr     BYTE    "xx",0
+    writeMsg    BYTE    "Write() Rcd #"
+    writeNbr    BYTE    "xx",0
+    seekMsg     BYTE    "Seek() Rcd #"
+    seekNbr     BYTE    "xx",0
+    dataMsg     BYTE    "bytes of Rcd #"
+    dataNbr     BYTE    "xx",0
+    crcMsg      BYTE    "recordCRC Rcd #"
+    crcNbr      BYTE    "xx",0
+
+    msgNbrs     LONG    @readNbr, @writeNbr, @seekNbr, @dataNbr, @crcNbr    ' the message buffers a record number is written into
 
 PUB go() | status, pFailedCall
+'' Run every read/modify/write test, then show the result.
+''
+
+' Local Variables:
+' @local status - status of the format and mount that start the run
+' @local pFailedCall - address of the name of the call that failed
 
     pFailedCall := @"format()"
     status := flash.format()                            ' Comment out this line to not erase all files
@@ -56,6 +132,8 @@ PUB go() | status, pFailedCall
         status := flash.mount()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
         runTests()
     else
@@ -66,267 +144,440 @@ PUB go() | status, pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_read_modify_write_tests")
 
-PRI runTests() | status, handle, recordOffset, expectedFileBlocks, expectedFileSize
-
-    utils.ShowStats()                                                           ' should have empty filesystem
-    utils.showFiles()
+PRI runTests()
+' Run the groups in order.
 
     utils.showChipAndDriverVersion()
+    utils.setCheckCountPerTest(1)                       ' each check of a case is shown on its own
 
-    ' test specs:
-    ' ----------------------------------------
-    ' TEST #1  R+ (file exists)
+    groupReplaceThree()
+    groupReplaceSpan()
+    groupReplaceLast()
+    groupRewriteOverWrite()
+
+PRI groupReplaceThree() | handle
+' TEST #1  R+ (file exists): replace the first, a middle and the last record of a four block file, seek inside the last block, close.
+
+' Local Variables:
+' @local handle - handle of the file opened for modify write
+
     utils.startTestGroup(@"TEST #1  R+ (file exists) - replace three")
-    recordsThisTest := 40
-    expectedFileSize := recordsThisTest * RECORD_LEN
-    expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-    '  open for modify replace record that spans blocks
-    testWriteRecords(@testfile, recordsThisTest, 0, 0)
-    ' verify that file is correct
-    testVerifyRecords(@testfile, recordsThisTest)
-    '  replace 1st record
-    handle := testReplaceWithinFile(@testfile, recordsThisTest)
-    '  seek away from location so block is written
-    recordOffset := (recordsThisTest - 3) * RECORD_LEN
-    seekAwayFromWrite(handle, recordOffset)
-    '  ensure close does NOT write again
-    ' close file (effect should be nothing since earlier seek caused update
-    utils.startTest(@"Close written file (no further block updates)")
-    status := flash.close(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(@testfile, expectedFileBlocks, expectedFileSize)
-    '  re-open for read and verify all records
-    testVerifyRecordsAfterReplace(@testfile, recordsThisTest, 1, 4)
+    writeRecordsFile(@testfile, G1_RECORDS, SEED_G1, FALSE)
+    verifyRecords(@testfile, G1_RECORDS)
 
-    ' ----------------------------------------
-    ' TEST #2  R+ (file exists)
+    audit.auditBegin()
+    handle := openForModify(@testfile)
+    utils.startTest(@"Write 1st Record: the modified head block waits in the buffer, nothing reaches the flash")
+    editRecord(handle, 1)
+    endNoChange(@"auditEnd(): the write changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"Write Mid Record: the seek away from the head block rewrites it with record 1")
+    editRecord(handle, G1_MID_RECORD)
+    flashHolds(0)
+    endRewritten(@testfile, ONE_BLOCK, @"auditEnd(): the head block was rewritten, exactly and only")
+
+    audit.auditBegin()
+    utils.startTest(@"Write LAST Record: the seek away from the first body block rewrites it with the mid record")
+    editRecord(handle, G1_RECORDS)
+    flashHolds(1)
+    endRewritten(@testfile, ONE_BLOCK, @"auditEnd(): the first body block was rewritten, exactly and only")
+
+    ' a seek inside the block the last record is in writes nothing
+    audit.auditBegin()
+    seekAwayFromWrite(handle, G1_AWAY_OFFSET)
+    endNoChange(@"auditEnd(): the seek inside the block changed no block")
+
+    ' close writes the block the last record is in
+    audit.auditBegin()
+    utils.startTest(@"Close written file (the last modified block is written)")
+    closeAudited(handle)
+    flashHolds(2)
+    endRewritten(@testfile, ONE_BLOCK, @"auditEnd(): the last block was rewritten, exactly and only")
+    utils.startTest(@"Ensure expected file stats")
+    checkFileSize(@testfile, G1_RECORDS * RECORD_LEN)
+    verifyRecords(@testfile, G1_RECORDS)
+    groupEnd()
+
+PRI groupReplaceSpan() | handle
+' TEST #2  R+ (file exists): replace a record of the head block, then a record that runs from the head block into the first body block.
+
+' Local Variables:
+' @local handle - handle of the file opened for modify write
+
     utils.startTestGroup(@"TEST #2  R+ (file exists) - replace span")
-    recordsThisTest := 20
-    expectedFileSize := recordsThisTest * RECORD_LEN
-    expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-    '  create file open/create/close
-    testWriteRecords(@testfile2, recordsThisTest, 1, 4)
-    ' verify that file is correct
-    testVerifyRecords(@testfile2, recordsThisTest)
-    '  open for modify
-    '  replace record that spans blocks
-    handle := testReplaceRecordWithinFile(@testfile2, recordsThisTest, 4)
-    '  close file ensure that change gets written
-    utils.startTest(@"Close written file (should write last updated block!)")
-    ' close file (effect should be nothing since earlier seek caused update
-    status := flash.close(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(@testfile2, expectedFileBlocks, expectedFileSize)
-    '  re-open for read and verify all records
-    testVerifyRecordsAfterReplace(@testfile2, recordsThisTest, 2, 6)
+    writeRecordsFile(@testfile2, G2_RECORDS, SEED_G2, FALSE)
+    verifyRecords(@testfile2, G2_RECORDS)
 
-    ' ----------------------------------------
-    ' TEST #3  R+ (file exists)
+    audit.auditBegin()
+    handle := openForModify(@testfile2)
+    utils.startTest(@"Write Record")
+    editRecord(handle, G2_HEAD_RECORD)
+    endNoChange(@"auditEnd(): the write changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"Close written file (should write last updated block!)")
+    closeAudited(handle)
+    flashHolds(0)
+    endRewritten(@testfile2, ONE_BLOCK, @"auditEnd(): the head block was rewritten, exactly and only")
+    utils.startTest(@"Ensure expected file stats")
+    checkFileSize(@testfile2, G2_RECORDS * RECORD_LEN)
+    verifyRecords(@testfile2, G2_RECORDS)
+
+    ' a record that runs across the end of the head block: the write rewrites the head, the close the body block
+    audit.auditBegin()
+    handle := openForModify(@testfile2)
+    utils.startTest(@"Write a Record that runs across the end of the head block, then close")
+    editRecord(handle, G2_SPAN_RECORD)
+    closeAudited(handle)
+    flashHoldsAll()
+    endRewritten(@testfile2, TWO_BLOCKS, @"auditEnd(): the head and the first body block were rewritten, exactly and only")
+    utils.startTest(@"Ensure expected file stats")
+    checkFileSize(@testfile2, G2_RECORDS * RECORD_LEN)
+    verifyRecords(@testfile2, G2_RECORDS)
+    groupEnd()
+
+PRI groupReplaceLast() | handle
+' TEST #3  R+ (file exists): replace a record of the head block of a three block file, seek inside the head block, close; then replace the record that runs into the last block.
+
+' Local Variables:
+' @local handle - handle of the file opened for modify write
+
     utils.startTestGroup(@"TEST #3  R+ (file exists) - replace span, last block")
-    recordsThisTest := 21
-    expectedFileSize := recordsThisTest * RECORD_LEN
-    expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-    '  create file open/create/close
-    testWriteRecords(@testfile3, recordsThisTest, 2, 6)
-    ' verify that file is correct
-    testVerifyRecords(@testfile3, recordsThisTest)
-    '  open for modify
-    '  replace record that spans blocks (last record in file spans blocks)
-    handle := testReplaceRecordWithinFile(@testfile3, recordsThisTest, 8)
-    '  seek away from location so block is written
-    recordOffset := 0
-    seekAwayFromWrite(handle, recordOffset)
-    ' close file (effect should be nothing since earlier seek caused update
-    utils.startTest(@"Close written file (no further block updates)")
-    status := flash.close(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    '  get single file stats and verify against expectation
+    writeRecordsFile(@testfile3, G3_RECORDS, SEED_G3, FALSE)
+    verifyRecords(@testfile3, G3_RECORDS)
+
+    audit.auditBegin()
+    handle := openForModify(@testfile3)
+    utils.startTest(@"Write Record")
+    editRecord(handle, G3_HEAD_RECORD)
+    endNoChange(@"auditEnd(): the write changed no block")
+
+    audit.auditBegin()
+    seekAwayFromWrite(handle, FILE_START)
+    endNoChange(@"auditEnd(): the seek inside the head block changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"Close written file (the head block is written)")
+    closeAudited(handle)
+    flashHolds(0)
+    endRewritten(@testfile3, ONE_BLOCK, @"auditEnd(): the head block was rewritten, exactly and only")
     utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(@testfile3, expectedFileBlocks, expectedFileSize)
+    checkFileSize(@testfile3, G3_RECORDS * RECORD_LEN)
+    verifyRecords(@testfile3, G3_RECORDS)
 
-    '  re-open for read and verify all records
-    testVerifyRecordsAfterReplace(@testfile3, recordsThisTest, 3, 9)
+    ' the last record runs across the end of the first body block into the last block: the write rewrites the first, the close the last
+    audit.auditBegin()
+    handle := openForModify(@testfile3)
+    utils.startTest(@"Write the last Record, which runs into the last block, then close")
+    editRecord(handle, G3_SPAN_RECORD)
+    closeAudited(handle)
+    flashHoldsAll()
+    endRewritten(@testfile3, TWO_BLOCKS, @"auditEnd(): the first body block and the last block were rewritten, exactly and only")
+    utils.startTest(@"Ensure expected file stats")
+    checkFileSize(@testfile3, G3_RECORDS * RECORD_LEN)
+    verifyRecords(@testfile3, G3_RECORDS)
+    groupEnd()
 
-    utils.ShowStats()
-    utils.showFiles()
+PRI groupRewriteOverWrite() | handle
+' TEST #4  W (file exists): write a new file over the top of an old one, then replace the first, middle and last records.
 
-    ' ------------------------------------------
-    ' TEST #4  W (new file over the top of old, then replace three records)
+' Local Variables:
+' @local handle - handle of the file opened for modify write
+
     utils.startTestGroup(@"TEST #4  W (file exists) - rewrite the file, replace first, middle and last")
-    recordsThisTest := 32
-    expectedFileSize := recordsThisTest * RECORD_LEN
-    expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-    '  open for modify replace record that spans blocks
-    testWriteRecords(@testfile2, recordsThisTest, 3 - 1, 9 - 2)                 ' overwrite replaces existing 2-block file
-    ' verify that file is correct
-    testVerifyRecords(@testfile2, recordsThisTest)
-    '  replace 1st record
-    handle := testReplaceWithinFile(@testfile2, recordsThisTest)
-    '  close file ensure that change gets written
+    writeRecordsFile(@testfile2, G4_RECORDS, SEED_G4, TRUE)                     ' overwrite replaces the existing two block file
+    verifyRecords(@testfile2, G4_RECORDS)
+
+    audit.auditBegin()
+    handle := openForModify(@testfile2)
+    utils.startTest(@"Write 1st Record: the modified head block waits in the buffer, nothing reaches the flash")
+    editRecord(handle, 1)
+    endNoChange(@"auditEnd(): the write changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"Write Mid Record: the seek away from the head block rewrites it with record 1")
+    editRecord(handle, G4_MID_RECORD)
+    flashHolds(0)
+    endRewritten(@testfile2, ONE_BLOCK, @"auditEnd(): the head block was rewritten, exactly and only")
+
+    ' the last record runs from the third block into the last block: the seek rewrites the first body block, the write the third block with the part of the record that fits
+    audit.auditBegin()
+    utils.startTest(@"Write LAST Record: the seek rewrites the first body block, the write rewrites the third block")
+    editRecord(handle, G4_RECORDS)
+    flashHolds(1)
+    editOnFlash[2] := G4_LAST_CUT
+    endRewritten(@testfile2, TWO_BLOCKS, @"auditEnd(): the first and the third block were rewritten, exactly and only")
+
+    audit.auditBegin()
     utils.startTest(@"Close written file (should write last updated block!)")
-    ' close file (effect should be nothing since earlier seek caused update
-    status := flash.close(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    '  get single file stats and verify against expectation
+    closeAudited(handle)
+    flashHolds(2)
+    endRewritten(@testfile2, ONE_BLOCK, @"auditEnd(): the last block was rewritten, exactly and only")
     utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(@testfile2, expectedFileBlocks, expectedFileSize)
-    '  re-open for read and verify all records
-    testVerifyRecordsAfterReplace(@testfile2, recordsThisTest, 3, 11)
+    checkFileSize(@testfile2, G4_RECORDS * RECORD_LEN)
+    verifyRecords(@testfile2, G4_RECORDS)
+    groupEnd()
 
-    utils.ShowStats()
-    utils.showFiles()
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
 
-PRI seekAwayFromWrite(handle, seekOffset) | status, endPosn
-' seek to another location causing record to be written
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
 
-    utils.startTest(@"seek away from write location (should update block)")
-    utils.setCheckCountPerTest(2)
+PRI seekAwayFromWrite(handle, seekOffset) | endPosn
+' Seek to another location of the file, the block named first so that no block moves.
+
+' @param handle - handle of the file opened for modify write
+' @param seekOffset - file offset to seek to
+
+' Local Variables:
+' @local endPosn - what seek() returned
+
+    utils.startTest(@"seek away from write location")
+    audit.steer()
     endPosn := flash.seek(handle, seekOffset, flash.SK_FILE_START)
     utils.evaluateSubValue(endPosn, @"seek()", seekOffset)
-    status := flash.error()
-    utils.evaluateSubStatus(status, @"seek()", flash.SUCCESS)
+    utils.evaluateSubStatus(flash.error(), @"seek()", flash.SUCCESS)
 
-PRI buildRecord(recordNbr) | testValue
-' fill in buffer with well formatted buffer
+PRI endNoChange(pMessage)
+' End the audit of a step that changes no block.
 
-    testValue := $40 + recordNbr                        ' A, B, C, etc.
-    recordId := recordNbr
-    bytefill(@recordData, testValue, RECORD_DATA_LEN)
-    recordCRC := utils.record_crc(@record, RECORD_LEN)
+' @param pMessage - address of zstring naming the verdict
 
-PRI replaceRecord(handle, rcdNumber) | endPosn, recordOffset, status
-'debug("* write rcd #", udec_(recordNbr), " of 10")
-'utils.dbgMemDump(@"Record", @record, RECORD_LEN)
+    audit.unsteer()
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
 
-    utils.setCheckCountPerTest(4)
-    recordOffset := (rcdNumber - 1) * RECORD_LEN
-    setMsgRcdNbr(rcdNumber)
-    endPosn := flash.seek(handle, recordOffset, flash.SK_FILE_START)
-    utils.evaluateSubValue(endPosn, @seekMsg, recordOffset)
-    status := flash.error()
-    utils.evaluateSubStatus(status, @seekMsg, flash.SUCCESS)
-    writeLength := flash.write(handle, @record, RECORD_LEN)
-    utils.evaluateSubValue(writeLength, @writeMsg, RECORD_LEN)
-    status := flash.error()
-    utils.evaluateSubStatus(status, @writeMsg, flash.SUCCESS)
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
-    DEBUG("  ")
+PRI endRewritten(pFilename, blockCnt, pMessage)
+' End the audit of a step that rewrites blocks of a file: the file's bytes are the bytes the flash holds now.
 
-DAT  ' verifyMessages
+' @param pFilename - address of zstring with the file name
+' @param blockCnt - blocks the step rewrote
+' @param pMessage - address of zstring naming the verdict
 
-    readMsg     BYTE    "Read() Rcd #"
-    readNbr     BYTE    "xx",0
-    writeMsg    BYTE    "Write() Rcd #"
-    writeNbr    BYTE    "xx",0
-    seekMsg     BYTE    "Seek() Rcd #"
-    seekNbr     BYTE    "xx",0
-    idMsg       BYTE    "recordID Rcd #"
-    idNbr       BYTE    "xx",0
-    crcMsg      BYTE    "recordCRC Rcd #"
-    crcNbr      BYTE    "xx",0
+    audit.unsteer()
+    declareFlash()
+    audit.expectBlocksRewritten(pFilename, blockCnt)
+    utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
 
-PRI setMsgRcdNbr(rcdNumber) | units, tens
+PRI declareFlash() | editIdx
+' Declare the bytes of the file under test as the flash holds them: the file's pattern, then each replaced record the flash holds, whole or cut.
+
+' Local Variables:
+' @local editIdx - number of the replaced record declared
+
+    audit.expectRun(FILE_START, modelBytes, modelSeed)
+    editIdx := -1
+    repeat while ++editIdx < editCount
+        if editOnFlash[editIdx] > NO_BYTES
+            audit.expectRun((editRecordNbr[editIdx] - 1) * RECORD_LEN, editOnFlash[editIdx], EDIT_SEED + editRecordNbr[editIdx])
+
+PRI flashHolds(editIdx)
+' Note that the flash holds a replaced record whole: the block that holds it has been rewritten.
+
+' @param editIdx - number of the replaced record, in the order the file's records were replaced
+
+    editOnFlash[editIdx] := RECORD_LEN
+
+PRI flashHoldsAll() | editIdx
+' Note that the flash holds every replaced record whole.
+
+' Local Variables:
+' @local editIdx - number of the replaced record
+
+    editIdx := -1
+    repeat while ++editIdx < editCount
+        flashHolds(editIdx)
+
+PRI noteEdit(recordNbr)
+' Record a record replaced through the handle: its bytes are in the handle's buffer, and on the flash only once the block is rewritten.
+
+' @param recordNbr - number of the record, counting from 1
+
+    if editCount < MAX_EDITS
+        editRecordNbr[editCount] := recordNbr
+        editOnFlash[editCount] := NO_BYTES
+        editCount++
+
+PRI editedSeed(recordNbr) : seed | editIdx
+' Give the seed of the bytes a record of the file under test holds: its replacement's when it was replaced, the file's otherwise.
+
+' @param recordNbr - number of the record, counting from 1
+' @returns seed - the pattern's seed
+
+' Local Variables:
+' @local editIdx - number of the replaced record compared
+
+    seed := modelSeed
+    editIdx := -1
+    repeat while ++editIdx < editCount
+        if editRecordNbr[editIdx] == recordNbr
+            seed := EDIT_SEED + recordNbr
+
+PRI openForModify(pFilename) : handle | status
+' Open a file for modify write as a test, inside the audit that began before the call.
+
+' @param pFilename - address of zstring with the file name
+' @returns handle - handle from open(), or a negative error code
+
+' Local Variables:
+' @local status - the error open() reported, SUCCESS when it opened
+
+    utils.startTest(@"Open File for modify write")
+    handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ_EXTENDED)
+    utils.evaluateSubStatus(status, @"open(,r+)", flash.SUCCESS)
+    if status <> flash.SUCCESS
+        handle := flash.E_NO_HANDLE
+        DEBUG("* ERROR filed to open file for modify")
+
+PRI editRecord(handle, recordNbr) | recordOffset
+' Seek to a record and write the bytes of its replacement, a block named for the rewrite the seek may make and for each write.
+
+' @param handle - handle of the file opened for modify write
+' @param recordNbr - number of the record, counting from 1
+
+' Local Variables:
+' @local recordOffset - file offset of the record
+
+    recordOffset := (recordNbr - 1) * RECORD_LEN
+    setMsgRcdNbr(recordNbr)
+    utils.evaluateSubValue(audit.rewriteAt(handle, recordOffset, RECORD_LEN, EDIT_SEED + recordNbr), @seekMsg, TRUE)
+    utils.evaluateSubStatus(flash.error(), @writeMsg, flash.SUCCESS)
+    noteEdit(recordNbr)
+
+PRI closeAudited(handle) | status
+' Close the file under modify write, a block named for the rewrite the close may make, as a check of the running test.
+
+' @param handle - handle of the file
+
+' Local Variables:
+' @local status - what close() returned
+
+    status := audit.closeFile(handle, TRUE)
+    utils.releaseHandle(handle)
+    utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+
+PRI checkFileSize(pFilename, byteCount) | sizeUnused
+' Check the length of a file and the bytes its blocks hold beyond it, as sub-checks of the running test.
+
+' @param pFilename - address of zstring with the file name
+' @param byteCount - bytes the file holds
+
+' Local Variables:
+' @local sizeUnused - what file_size_unused() returned
+
+    utils.evaluateSubValue(flash.file_size(pFilename), @"file_size()", byteCount)
+    sizeUnused := flash.file_size_unused(pFilename)
+    utils.evaluateSubValue(sizeUnused, @"file_size_unused()", utils.bytesAllocatedInBlocks(utils.blockCountForFileSize(byteCount)) - byteCount)
+    utils.evaluateSubStatus(flash.error(), @"error() after file_size_unused()", flash.SUCCESS)
+
+PRI setMsgRcdNbr(rcdNumber) | units, tens, nbrIdx, pNbr
+' Put a record number in the messages, with no leading zero.
+
+' @param rcdNumber - number of the record
+
+' Local Variables:
+' @local units - the number's last digit as a character
+' @local tens - the number's first digit as a character
+' @local nbrIdx - index of the message buffer written
+' @local pNbr - address of the message buffer written
+
     tens := (rcdNumber / 10) + $30
     units := (rcdNumber +// 10) + $30
-    if(tens == $30)
-        ' no leading zero
-        BYTE[@readNbr][0] := units
-        BYTE[@readNbr][1] := 0
-        BYTE[@writeNbr][0] := units
-        BYTE[@writeNbr][1] := 0
-        BYTE[@seekNbr][0] := units
-        BYTE[@seekNbr][1] := 0
-        BYTE[@idNbr][0] := units
-        BYTE[@idNbr][1] := 0
-        BYTE[@crcNbr][0] := units
-        BYTE[@crcNbr][1] := 0
-    else
-        BYTE[@readNbr][0] := tens
-        BYTE[@readNbr][1] := units
-        BYTE[@writeNbr][0] := tens
-        BYTE[@writeNbr][1] := units
-        BYTE[@seekNbr][0] := tens
-        BYTE[@seekNbr][1] := units
-        BYTE[@idNbr][0] := tens
-        BYTE[@idNbr][1] := units
-        BYTE[@crcNbr][0] := tens
-        BYTE[@crcNbr][1] := units
+    if tens == $30
+        ' no leading zero: the units digit alone, then the terminator
+        tens := units
+        units := 0
+    repeat nbrIdx from 0 to MSG_NBRS - 1
+        pNbr := @@LONG[@msgNbrs][nbrIdx]
+        BYTE[pNbr][0] := tens
+        BYTE[pNbr][1] := units
 
-PRI testWriteRecords(pFilename, recordCount, initialFiles, initialBlocks) | status, handle, recordNbr, expectedFileSize, expectedFileBlocks, sizeUnused, allocatedFileSize
-' ----------------------------------
-' TEST
-'  open file for write
+PRI writeRecordsFile(pFilename, recordCount, seed, bReplace) | status, handle, recordNbr, bWritten
+' Write a file of records, one write() for each, inside an audit that expects the file new or replaced, then check its size.
+
+' @param pFilename - address of zstring with the file name
+' @param recordCount - records to write
+' @param seed - the seed of the file's bytes
+' @param bReplace - TRUE when the name already has a file the write replaces
+
+' Local Variables:
+' @local status - what the writes and the close reported
+' @local handle - handle of the file being written
+' @local recordNbr - number of the record being written
+' @local bWritten - TRUE when the record was written
 
     DEBUG("  ")
     DEBUG(" ---------- Write Records ------------ ")
+    modelSeed := seed
+    modelBytes := recordCount * RECORD_LEN
+    editCount := 0
+    audit.auditBegin()
     '  ensure returns a handle that no cog holds
     utils.startTest(@"Open File for write")
-    handle := flash.open(pFilename,"w")
+    handle := flash.open(pFilename, flash.FILEMODE_WRITE)
     utils.evaluateHandle(handle, @"open(,'w')")
 
     utils.startTest(@"Write Records")
     utils.setCheckCountPerTest(2)
     status := flash.SUCCESS
     repeat recordNbr from 1 TO recordCount
-        buildRecord(recordNbr)
         setMsgRcdNbr(recordNbr)
-        ' debug("* write rcd #", udec_(recordNbr), " of 10")
-        ' utils.dbgMemDump(@"Record", @record, RECORD_LEN)
-        writeLength := flash.write(handle, @record, RECORD_LEN)
-        utils.evaluateSubValue(writeLength, @writeMsg, RECORD_LEN)
+        bWritten := audit.writePattern(handle, (recordNbr - 1) * RECORD_LEN, RECORD_LEN, seed, TRUE)
+        utils.evaluateSubValue(bWritten, @writeMsg, TRUE)
         status := flash.error()
         utils.evaluateSubStatus(status, @writeMsg, flash.SUCCESS)
         if status <> flash.SUCCESS
             quit                                        ' abort on first failure
 
     utils.startTest(@"ensure no errors on Record writes")
+    utils.setCheckCountPerTest(1)                       ' shown after the results of the test above, which counted 2 checks a record
     utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
 
     '  close file
     utils.startTest(@"Close written file")
-    status := utils.closeHandle(handle)
+    status := audit.closeFile(handle, TRUE)
+    utils.releaseHandle(handle)
     utils.evaluateResultNegError(status, flash.SUCCESS)
+    audit.unsteer()
 
-    expectedFileSize := recordCount * RECORD_LEN
-    expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-    allocatedFileSize := utils.bytesAllocatedInBlocks(expectedFileBlocks)
-
-    '  get filesystem stats and verify against expectation
+    '  the audit proves the file's blocks and bytes on the flash
     utils.startTest(@"Ensure expected file system changes")
-    utils.evaluateFSStats(@"post file write", initialFiles + 1, initialBlocks + expectedFileBlocks)
+    if bReplace
+        audit.expectFileReplaced(pFilename, seed, modelBytes)
+    else
+        audit.expectNewFile(pFilename, seed, modelBytes)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the file", TRUE)
 
     '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(pFilename, expectedFileBlocks, expectedFileSize)
+    utils.startTest(@"Ensure expected file stats and unused bytes")
+    checkFileSize(pFilename, modelBytes)
 
-    utils.startTest(@"Ensure expected unused bytes stats")
-    sizeUnused := flash.file_size_unused(pFilename)
-    utils.evaluateSingleValue(sizeUnused, @"file_size_unused()", allocatedFileSize - expectedFileSize)
+PRI verifyRecords(pFilename, recordCount) | status, handle, recordNbr, rdLength, calcCRC, expectCRC
+' Read a file back record by record: each is the bytes of its file's pattern, or of its replacement's, and has the CRC of those bytes.
 
-    utils.startTest(@"Ensure no error on size unused call")
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+' @param pFilename - address of zstring with the file name
+' @param recordCount - records the file holds
 
-PRI testVerifyRecords(pFilename, recordCount) | status, handle, recordNbr, rdLength, calcCRC
+' Local Variables:
+' @local status - what the last read reported
+' @local handle - handle of the file being read
+' @local recordNbr - number of the record being read
+' @local rdLength - what read() returned
+' @local calcCRC - the CRC of the bytes read
+' @local expectCRC - the CRC of the bytes the record should hold
 
     DEBUG("  ")
-    DEBUG(" ------------ Verify Original Records ---------------- ")
+    DEBUG(" ------------ Verify Records ---------------- ")
     '  open file for read
     utils.startTest(@"Open File for read")
     handle := flash.open(pFilename,"r")
     utils.evaluateHandle(handle, @"open(,'r')")
-    '    seek to various locations and read longs validating for correct value
 
     utils.startTest(@"read expected RECORDs")
     utils.setCheckCountPerTest(3)
+    status := flash.SUCCESS
     repeat recordNbr from 1 TO recordCount
         setMsgRcdNbr(recordNbr)
         rdLength := flash.read(handle, @record, RECORD_LEN)
@@ -335,21 +586,23 @@ PRI testVerifyRecords(pFilename, recordCount) | status, handle, recordNbr, rdLen
             quit
         ' ensure length is same as expected
         utils.evaluateSubValue(rdLength, @readMsg, RECORD_LEN)
-        ' ensure record ID is same as expected
-        utils.evaluateSubValue(recordId, @idMsg, recordNbr)
+        ' ensure the record holds the bytes of its pattern: the file's, or its replacement's
+        audit.patternFill(@expectRecord, (recordNbr - 1) * RECORD_LEN, RECORD_LEN, editedSeed(recordNbr))
+        utils.evaluateSubValue(audit.firstMismatch(@expectRecord, @record, RECORD_LEN), @dataMsg, audit.AUDIT_NO_MISMATCH)
         ' ensure record CRC is same as expected
         calcCRC := utils.record_crc(@record, RECORD_LEN)
-        utils.evaluateSubValue(calcCRC, @crcMsg, recordCRC)
+        expectCRC := utils.record_crc(@expectRecord, RECORD_LEN)
+        utils.evaluateSubValue(calcCRC, @crcMsg, expectCRC)
         ' IF WE HAVE a CRC error then show buffers!
-        if calcCRC <> recordCRC
+        if calcCRC <> expectCRC
             utils.dumpBlocksAtSplice(pFilename, recordNbr - 1, @record, RECORD_LEN, utils.RCD_DUMP_BYTES, utils.SPLICE_DUMP_BYTES)
 
     utils.startTest(@"ensure no errors on reads")
+    utils.setCheckCountPerTest(1)                       ' shown after the results of the test above, which counted 3 checks a record
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
     '  read past end of file to verify read returns error
     utils.startTest(@"BAD: read one more Record than written")
-    utils.setCheckCountPerTest(2)
     setMsgRcdNbr(999)
     rdLength := flash.read(handle, @record, RECORD_LEN)
     utils.evaluateSubValue(rdLength, @readMsg, 0)
@@ -360,123 +613,6 @@ PRI testVerifyRecords(pFilename, recordCount) | status, handle, recordNbr, rdLen
     utils.startTest(@"Close read file")
     status := utils.closeHandle(handle)
     utils.evaluateResultNegError(status, flash.SUCCESS)
-
-PRI testReplaceRecordWithinFile(pFilename, maxRecords, recordNumber) : handle | status, newRecordNbr
-    DEBUG("  ")
-    DEBUG(" ----------- Overwrite single Record ----------- ")
-    '  open file for modify writes
-    utils.startTest(@"Open File for modify write")
-    handle := flash.open(pFilename, flash.FILEMODE_READ_EXTENDED)
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    if status <> flash.SUCCESS
-        handle := flash.E_NO_HANDLE
-        DEBUG("* ERROR filed to open file for modify")
-    else
-        ' replace first, random middle and last records
-        ' - FIRST
-        utils.startTest(@"Write Record")
-        newRecordNbr := recordNumber + maxRecords
-        buildRecord(newRecordNbr)
-        replaceRecord(handle, recordNumber)
-
-        status := flash.error()
-        utils.startTest(@"ensure no errors on Record writes")
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-        '  dump commit chain
-        utils.showPendingCommitChain(handle)
-
-PRI testReplaceWithinFile(pFilename, maxRecords) : handle | status, recordNbr, newRecordNbr
-
-    DEBUG("  ")
-    DEBUG(" ----------- Overwrite 1st/mid/last Records ----------- ")
-    '  open file for modify writes
-    utils.startTest(@"Open File for modify write")
-    handle := flash.open(pFilename, flash.FILEMODE_READ_EXTENDED)
-    status := flash.error()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    if status <> flash.SUCCESS
-        handle := flash.E_NO_HANDLE
-        DEBUG("* ERROR filed to open file for modify")
-    else
-        ' replace first, random middle and last records
-        ' - FIRST
-        utils.startTest(@"Write 1st Record")
-        recordNbr := 1
-        newRecordNbr := recordNbr + maxRecords
-        buildRecord(newRecordNbr)
-        replaceRecord(handle, recordNbr)
-
-        ' - MID-somewhere
-        utils.startTest(@"Write Mid Record")
-        recordNbr := maxRecords / 2
-        newRecordNbr := recordNbr + maxRecords
-        buildRecord(newRecordNbr)
-        replaceRecord(handle, recordNbr)
-
-        ' - LAST
-        utils.startTest(@"Write LAST Record")
-        recordNbr := maxRecords
-        newRecordNbr := recordNbr + maxRecords
-        buildRecord(newRecordNbr)
-        replaceRecord(handle, recordNbr)
-
-        status := flash.error()
-        utils.startTest(@"ensure no errors on Record writes")
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-        '  dump commit chain
-        utils.showPendingCommitChain(handle)
-
-PRI testVerifyRecordsAfterReplace(pFilename, recordCount, initialFiles, initialBlocks) | handle, recordNbr, rdLength, status, calcCRC, testRecordNbr, expectedFileSize, expectedFileBlocks
-
-    DEBUG("  ")
-    DEBUG(" ------------ Verify Replaced Records ------------- ")
-    '  open file for read
-    utils.startTest(@"Open File for read")
-    handle := flash.open(pFilename,"r")
-    utils.evaluateHandle(handle, @"open(,'r')")
-    '    seek to various locations and read longs validating for correct value
-
-    utils.startTest(@"read expected RECORDs")
-    utils.setCheckCountPerTest(3)
-    repeat recordNbr from 1 TO recordCount
-        setMsgRcdNbr(recordNbr)
-        rdLength := flash.read(handle, @record, RECORD_LEN)
-        if rdLength <> RECORD_LEN
-            status := flash.error()
-            quit
-        ' ensure length is same as expected
-        utils.evaluateSubValue(rdLength, @readMsg, RECORD_LEN)
-        ' ensure record ID is same as expected
-        testRecordNbr := (recordId <> recordNbr) ? recordNbr + recordCount : recordNbr
-        utils.evaluateSubValue(recordId, @idMsg, testRecordNbr)
-        ' ensure record CRC is same as expected
-        calcCRC := utils.record_crc(@record, RECORD_LEN)
-        utils.evaluateSubValue(calcCRC, @crcMsg, recordCRC)
-        ' IF WE HAVE a CRC error then show buffers!
-        if calcCRC <> recordCRC
-            utils.dumpBlocksAtSplice(pFilename, recordNbr - 1, @record, RECORD_LEN, utils.RCD_DUMP_BYTES, utils.SPLICE_DUMP_BYTES)
-
-    utils.startTest(@"ensure no errors on reads")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    '  close file
-    utils.startTest(@"Close read file")
-    status := utils.closeHandle(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    '  get filesystem stats and verify against expectation
-    utils.startTest(@"Ensure expected file system changes")
-    utils.evaluateFSStats(@"post file write", initialFiles, initialBlocks)
-
-    expectedFileSize := recordCount * RECORD_LEN
-    expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(pFilename, expectedFileBlocks, expectedFileSize)
 
 CON { license }
 

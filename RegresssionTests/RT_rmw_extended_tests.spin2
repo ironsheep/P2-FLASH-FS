@@ -3,18 +3,31 @@
 ''   File....... RT_rmw_extended_tests.spin2
 ''   Purpose.... This object exercises the open modes of the flash filesystem and the read/modify/write
 ''               handle: every mode on a new and on an existing file, "R+" and "W+", reads, seeks, flushes,
-''               remounts and writes at and past the end of a file
+''               remounts and writes at and past the end of a file; each call that changes the flash is
+''               audited on the flash, and the "W+" file is audited before and after its commit
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 24 NOV 2026
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
 
 { Every expectation is ANSI C fopen() behaviour, with one flash deviation: a file that would hold
   no data does not exist.  A file opened with "w" or "w+" that is closed without a write is
   deleted, and close() and error() still report SUCCESS.
+
+  The bytes of every file are a seeded pattern, and an edit made with "r+" or "w+" is the bytes of
+  another seed written at the file offsets of the edit, so the audit regenerates what the flash
+  should hold.  An "r+" handle holds the block it modified in its buffer, and writes it when it seeks
+  away from the block, flushes or closes (THEOPSv2.md "Treating a file as Modifiable"); an audit is
+  declared with the edits the flash holds at that point.
+
+  A "w+" file is not on the flash until it is committed: its writes wait in the handle, and once its
+  head block has been rewritten the head is an inactive copy with an ID of its own while the file it
+  replaces stays active and unchanged.  close() or flush() activates the head copy with the ID and
+  the next lifecycle of the head it replaces and cancels the old chain.  So a "w+" file is audited
+  open, with expectOpenWriter(), and again at the commit, with the file it makes or replaces.
 
   The last two cases read and seek inside a new w+ file whose head block is not yet on the flash,
   and write past a full last block.  Each runs on its own formatted filesystem, after every other
@@ -36,6 +49,8 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON ' ---- Test Geometry ----
@@ -62,17 +77,17 @@ CON ' ---- Test Geometry ----
 
 CON ' ---- Test Data ----
 
-    ' the byte of a pattern is its offset, its 256-byte page number and the seed, so a block
-    ' that lands in the wrong place or a stale page shows as a differing byte
-    PATTERN_PAGE_SHIFT         = 8                                  ' 256-byte pages
-    BYTE_MASK                  = $FF                                ' keeps a pattern value to one byte
+    FILE_START                 = 0                                  ' the file offset of a file's first byte
+    NO_BYTES                   = 0                                  ' bytes a file or an edit holds when it holds none
+    ONE_BLOCK                  = 1                                  ' blocks a step rewrites
     SEED_ORIGINAL              = 1                                  ' pattern of the content a file starts with
     SEED_REPLACEMENT           = 2                                  ' pattern of the content that replaces or follows it
     SEED_GUARD                 = 3                                  ' pattern of the file that must stay untouched
     SEED_EXTENSION             = 4                                  ' pattern of bytes written past the end
-    EDIT_FLIP                  = $5A                                ' bits an in-place edit inverts in each byte
+    SEED_EDIT                  = 5                                  ' pattern of an in-place edit, plus the number of the edit
+    MAX_EDITS                  = 4                                  ' edits one file keeps
+    WPLUS_MOVES                = 2                                  ' moves a "w+" writer makes as its file grows into two blocks: one for each block it grows into
     POISON_BYTE                = $A5                                ' value read buffers are filled with before a read
-    NO_MISMATCH                = -1                                 ' firstMismatch() result when the buffers agree
     STRING_TAIL_ONE            = $11                                ' bytes that follow the string in the string file
     STRING_TAIL_TWO            = $22
     STRING_TAIL_THREE          = $33
@@ -111,6 +126,14 @@ stringEnd
     editBuf         BYTE    0[SMALL_EDIT_BYTES]                     ' the bytes a mode case writes
     expectBuf       BYTE    0[EXPECT_BYTES]                         ' what a mode case's file should hold
 
+    modelSeed       LONG    0                                       ' the seed of the file under test
+    modelBytes      LONG    0                                       ' the length of its pattern
+    editCount       LONG    0                                       ' edits made to it
+    editOffset      LONG    0[MAX_EDITS]                            ' file offset of each edit
+    editLength      LONG    0[MAX_EDITS]                            ' its bytes
+    editSeed        LONG    0[MAX_EDITS]                            ' seed of its bytes
+    editOnFlash     LONG    0[MAX_EDITS]                            ' its bytes the flash holds now: none until the block that holds them is rewritten
+
 PUB go() | status, pFailedCall
 '' Run every open-mode and read/modify/write test, then show the result.
 ''
@@ -126,10 +149,14 @@ PUB go() | status, pFailedCall
         status := flash.mount()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
         utils.showChipAndDriverVersion()
         utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
+        audit.patternFill(@origBuf, FILE_START, SMALL_BYTES, SEED_ORIGINAL)
+        audit.patternFill(@editBuf, FILE_START, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
 
         testModeStrings()
         testWriteRows()
@@ -155,12 +182,11 @@ PUB go() | status, pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_rmw_extended_tests")
 
-PRI testModeStrings() | handle, writeCount
+PRI testModeStrings() | handle
 ' Check the "r+" literal, then open an existing file with "R+" and with "W+".
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
-' @local writeCount - bytes written to the file
 
     utils.startTestGroup(@"mode strings")
 
@@ -168,24 +194,34 @@ PRI testModeStrings() | handle, writeCount
     utils.evaluateSubValue(%"r+", @"literal for r+", flash.FILEMODE_READ_EXTENDED)
     utils.evaluateSubValue(%"w+", @"literal for w+", flash.FILEMODE_WRITE_EXTENDED)
 
-    fillPattern(@modelBuf, SMALL_BYTES, SEED_ORIGINAL)
-    createFile(@"set up an existing file", @modelFile, @modelBuf, SMALL_BYTES)
+    fillModel(SMALL_BYTES, SEED_ORIGINAL)
+    createFile(@"set up an existing file", @modelFile, SEED_ORIGINAL, SMALL_BYTES)
 
     ' the upper-case form of an extended mode names the same mode as the lower-case form
+    audit.auditBegin()
     handle := openChecked(@modelFile, MODE_READ_EXTENDED_UPPER, @"open(,R+) on an existing file")
     utils.startTest(@"R+ handle reads the file")
     if requireHandle(handle)
-        readAndCheck(handle, 0, EDIT_BYTES)
+        readAndCheck(handle, FILE_START, EDIT_BYTES)
         closeAndCheck(handle)
+    endNoChange(@"auditEnd(): reading and closing an R+ handle changed no block")
 
-    fillPattern(@editBuf, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
+    ' the file W+ replaces stays whole and no block holds the 120 bytes before the commit: a W+ file whose head has not been rewritten has no copy on the flash (flash_fs.spin2:3550-3554)
+    audit.auditBegin()
     handle := openChecked(@modelFile, MODE_WRITE_EXTENDED_UPPER, @"open(,W+) on an existing file")
+    utils.startTest(@"W+ handle writes: the file it replaces stays whole until the commit")
+    if requireHandle(handle)
+        writePending(handle, FILE_START, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
+    endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_REPLACEMENT, SMALL_BYTES, SMALL_EDIT_BYTES, @"auditEnd(): the file is as it was, no block holds the pending bytes")
+    audit.auditBegin()
     utils.startTest(@"W+ handle replaces the file with what is written")
     if requireHandle(handle)
-        writeCount := flash.write(handle, @editBuf, SMALL_EDIT_BYTES)
-        utils.evaluateSubValue(writeCount, @"write()", SMALL_EDIT_BYTES)
         closeAndCheck(handle)
-        checkFileContent(@modelFile, @editBuf, SMALL_EDIT_BYTES)
+    audit.unsteer()
+    audit.expectFileReplaced(@modelFile, SEED_REPLACEMENT, SMALL_EDIT_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the commit replaced the file, exactly and only", TRUE)
+    checkFileContent(@modelFile, @editBuf, SMALL_EDIT_BYTES)
+    groupEnd()
 
 PRI testWriteRows()
 ' The "w" rows of the mode table: a new and an existing file, with and without writes.
@@ -195,7 +231,7 @@ PRI testWriteRows()
     runModeCase(@"open(,w) on a new file, no write", flash.FILEMODE_WRITE, FALSE, FALSE, OUTCOME_ABSENT)
     runModeCase(@"open(,w) on an existing file, then write", flash.FILEMODE_WRITE, TRUE, TRUE, OUTCOME_WRITTEN)
     runModeCase(@"open(,w) on an existing file, no write", flash.FILEMODE_WRITE, TRUE, FALSE, OUTCOME_ABSENT)
-    emptyNewFileIdCase(@"open(,w) on a new file, no write, counting free block IDs", flash.FILEMODE_WRITE)
+    groupEnd()
 
 PRI testWritePlusRows()
 ' The "w+" rows of the mode table: a new and an existing file, with and without writes.
@@ -205,30 +241,7 @@ PRI testWritePlusRows()
     runModeCase(@"open(,w+) on a new file, no write", flash.FILEMODE_WRITE_EXTENDED, FALSE, FALSE, OUTCOME_ABSENT)
     runModeCase(@"open(,w+) on an existing file, then write", flash.FILEMODE_WRITE_EXTENDED, TRUE, TRUE, OUTCOME_WRITTEN)
     runModeCase(@"open(,w+) on an existing file, no write", flash.FILEMODE_WRITE_EXTENDED, TRUE, FALSE, OUTCOME_ABSENT)
-    emptyNewFileIdCase(@"open(,w+) on a new file, no write, counting free block IDs", flash.FILEMODE_WRITE_EXTENDED)
-
-PRI emptyNewFileIdCase(pTitle, mode) | freeIdsBefore, handle
-' Open a new file in a writing mode and close it without a write: the head block ID the open took is free again.
-
-' @param pTitle - address of zstring naming the open
-' @param mode - open mode that makes a new file: "w", "a" or "w+"
-
-' Local Variables:
-' @local freeIdsBefore - the free block IDs before the open
-' @local handle - handle of the file being tested
-
-    freshFilesystem()
-    freeIdsBefore := flash.TEST_freeBlockIdCount()
-
-    handle := openChecked(@modelFile, mode, pTitle)
-    utils.startTest(@"close the file and check its head block ID is free again")
-    if requireHandle(handle)
-        ' the open takes one block ID for the head block of the new file
-        utils.evaluateSubValue(flash.TEST_freeBlockIdCount(), @"free block IDs while the file is open", freeIdsBefore - 1)
-        closeAndCheck(handle)
-        ' a file with no data is not created, so the close gives the ID back
-        utils.evaluateSubValue(flash.TEST_freeBlockIdCount(), @"free block IDs after close()", freeIdsBefore)
-        checkFileAbsent(@modelFile)
+    groupEnd()
 
 PRI testAppendRows()
 ' The "a" rows of the mode table: a new and an existing file, with and without writes.
@@ -238,65 +251,71 @@ PRI testAppendRows()
     runModeCase(@"open(,a) on a new file, no write", flash.FILEMODE_APPEND, FALSE, FALSE, OUTCOME_ABSENT)
     runModeCase(@"open(,a) on an existing file, then write", flash.FILEMODE_APPEND, TRUE, TRUE, OUTCOME_APPENDED)
     runModeCase(@"open(,a) on an existing file, no write", flash.FILEMODE_APPEND, TRUE, FALSE, OUTCOME_UNCHANGED)
-    emptyNewFileIdCase(@"open(,a) on a new file, no write, counting free block IDs", flash.FILEMODE_APPEND)
+    groupEnd()
 
-PRI testReadPlusRows() | handle, status
+PRI testReadPlusRows()
 ' The "r+" rows of the mode table: an existing file modified in place or left alone, and a missing file.
-
-' Local Variables:
-' @local handle - handle open() returned for the missing file
-' @local status - status of closing a handle open() should not have returned
 
     utils.startTestGroup(@"mode r+")
     runModeCase(@"open(,r+) on an existing file, then write", flash.FILEMODE_READ_EXTENDED, TRUE, TRUE, OUTCOME_MODIFIED)
     runModeCase(@"open(,r+) on an existing file, no write", flash.FILEMODE_READ_EXTENDED, TRUE, FALSE, OUTCOME_UNCHANGED)
 
     ' r+ needs a file that exists: a missing file is refused and none is created
-    freshFilesystem()
-    utils.startTest(@"open(,r+) on a missing file is refused")
-    handle, status := utils.openWaitOnHandle(@missingFile, flash.FILEMODE_READ_EXTENDED)
-    utils.evaluateSubStatus(handle, @"open(,r+) result", flash.E_FILE_NOT_FOUND)
-    utils.evaluateSubStatus(status, @"error() after open(,r+)", flash.E_FILE_NOT_FOUND)
-    if handle >= utils.FIRST_HANDLE
-        status := utils.closeHandle(handle)
-    checkFileAbsent(@missingFile)
+    refusedMissingOpen(flash.FILEMODE_READ_EXTENDED, @"open(,r+) on a missing file is refused", @"open(,r+) result", @"error() after open(,r+)")
+    groupEnd()
 
-PRI testReadRows() | handle, status, readCount, writeCount
+PRI refusedMissingOpen(mode, pTitle, pResultMsg, pErrorMsg) | handle, status
+' Open a missing file with a mode that needs one, as a test: the open is refused, no file is created and no block changes.
+
+' @param mode - open mode that needs a file of the name to exist
+' @param pTitle - address of zstring naming the test
+' @param pResultMsg - address of zstring naming the check of the value open() returned
+' @param pErrorMsg - address of zstring naming the check of error() after open()
+
+' Local Variables:
+' @local handle - value open() returned
+' @local status - error() after open()
+
+    freshFilesystem()
+    audit.auditBegin()
+    utils.startTest(pTitle)
+    handle, status := utils.openWaitOnHandle(@missingFile, mode)
+    utils.evaluateSubStatus(handle, pResultMsg, flash.E_FILE_NOT_FOUND)
+    utils.evaluateSubStatus(status, pErrorMsg, flash.E_FILE_NOT_FOUND)
+    if audit.isUsableHandle(handle)
+        utils.closeHandle(handle)
+    checkFileAbsent(@missingFile)
+    endNoChange(@"auditEnd(): the refused open changed no block")
+
+PRI testReadRows() | handle, readCount, writeCount
 ' The "r" rows of the mode table: an existing file is read and cannot be written, a missing file is refused.
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
-' @local status - status open() reported, or of closing a handle it should not have returned
 ' @local readCount - bytes read from the file
 ' @local writeCount - result of the write the read handle must refuse
 
     utils.startTestGroup(@"mode r")
     freshFilesystem()
-    fillPattern(@origBuf, SMALL_BYTES, SEED_ORIGINAL)
-    fillPattern(@editBuf, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
-    createFile(@"set up an existing file", @modelFile, @origBuf, SMALL_BYTES)
+    createFile(@"set up an existing file", @modelFile, SEED_ORIGINAL, SMALL_BYTES)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_READ, @"open(,r) on an existing file")
     utils.startTest(@"r handle reads, refuses a write and leaves the file unchanged")
     if requireHandle(handle)
         bytefill(@readBuf, POISON_BYTE, SMALL_BYTES)
         readCount := flash.read(handle, @readBuf, SMALL_BYTES)
         utils.evaluateSubValue(readCount, @"read()", SMALL_BYTES)
-        utils.evaluateSubValue(firstMismatch(@origBuf, @readBuf, SMALL_BYTES), @"first byte that differs", NO_MISMATCH)
+        utils.evaluateSubValue(audit.firstMismatch(@origBuf, @readBuf, SMALL_BYTES), @"first byte that differs", audit.AUDIT_NO_MISMATCH)
         writeCount := flash.write(handle, @editBuf, SMALL_EDIT_BYTES)
         utils.evaluateSubStatus(writeCount, @"write() on a read handle", flash.E_FILE_MODE)
         closeAndCheck(handle)
-        checkFileContent(@modelFile, @origBuf, SMALL_BYTES)
+    endNoChange(@"auditEnd(): reading, a refused write and the close changed no block")
+    checkFileContent(@modelFile, @origBuf, SMALL_BYTES)
 
     ' r needs a file that exists: a missing file is refused and none is created
-    freshFilesystem()
-    utils.startTest(@"open(,r) on a missing file is refused")
-    handle, status := utils.openWaitOnHandle(@missingFile, flash.FILEMODE_READ)
-    utils.evaluateSubStatus(handle, @"open(,r) result", flash.E_FILE_NOT_FOUND)
-    utils.evaluateSubStatus(status, @"error() after open(,r)", flash.E_FILE_NOT_FOUND)
-    if handle >= utils.FIRST_HANDLE
-        status := utils.closeHandle(handle)
-    checkFileAbsent(@missingFile)
+    refusedMissingOpen(flash.FILEMODE_READ, @"open(,r) on a missing file is refused", @"open(,r) result", @"error() after open(,r)")
+    groupEnd()
 
 PRI testReadWriteSeekCycle() | handle
 ' Read, overwrite and seek through an r+ handle across all three blocks of a file, then check the whole file.
@@ -306,28 +325,50 @@ PRI testReadWriteSeekCycle() | handle
 
     utils.startTestGroup(@"r+ read, write and seek cycle")
     freshFilesystem()
-    fillPattern(@modelBuf, MODEL_BYTES, SEED_ORIGINAL)
-    createFile(@"set up a three block file", @modelFile, @modelBuf, MODEL_BYTES)
+    fillModel(MODEL_BYTES, SEED_ORIGINAL)
+    createFile(@"set up a three block file", @modelFile, SEED_ORIGINAL, MODEL_BYTES)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_READ_EXTENDED, @"open(,r+) on a three block file")
-    utils.startTest(@"read, overwrite and seek in every block")
+    utils.startTest(@"read the first bytes, then overwrite the bytes that follow them: the head block waits in the buffer")
     if requireHandle(handle)
-        ' read the first bytes, then overwrite the bytes that follow them
-        readAndCheck(handle, 0, EDIT_BYTES)
+        readAndCheck(handle, FILE_START, EDIT_BYTES)
         editAndWrite(handle, EDIT_BYTES, EDIT_BYTES)
-        ' move into the next block, read, skip forward with a relative seek and overwrite
+    endNoChange(@"auditEnd(): the write changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"move into the next block: the head block is rewritten with the edit")
+    if requireHandle(handle)
         seekAndCheck(handle, OFFSET_IN_BODY)
+    flashHoldsAll()
+    endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the head block was rewritten, exactly and only")
+
+    audit.auditBegin()
+    utils.startTest(@"read, skip forward with a relative seek and overwrite: the body block waits in the buffer")
+    if requireHandle(handle)
         readAndCheck(handle, OFFSET_IN_BODY, EDIT_BYTES)
+        audit.steer()
         utils.evaluateSubValue(flash.seek(handle, RELATIVE_SKIP, flash.SK_CURRENT_POSN), @"relative seek()", OFFSET_IN_BODY + EDIT_BYTES + RELATIVE_SKIP)
         editAndWrite(handle, OFFSET_IN_BODY + EDIT_BYTES + RELATIVE_SKIP, EDIT_BYTES)
-        ' return to the first block and read back the earlier overwrite
-        seekAndCheck(handle, 0)
-        readAndCheck(handle, 0, EDIT_BYTES * 2)
-        ' read in the third block
+    endNoChange(@"auditEnd(): the write changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"return to the first block: the body block is rewritten, and the earlier overwrite reads back")
+    if requireHandle(handle)
+        seekAndCheck(handle, FILE_START)
+        readAndCheck(handle, FILE_START, EDIT_BYTES * 2)
+    flashHoldsAll()
+    endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the first body block was rewritten, exactly and only")
+
+    audit.auditBegin()
+    utils.startTest(@"read in the third block, then close")
+    if requireHandle(handle)
         seekAndCheck(handle, OFFSET_IN_TAIL)
         readAndCheck(handle, OFFSET_IN_TAIL, EDIT_BYTES)
         closeAndCheck(handle)
-        checkFileContent(@modelFile, @modelBuf, MODEL_BYTES)
+    endNoChange(@"auditEnd(): the reads and the close changed no block")
+    checkFileContent(@modelFile, @modelBuf, MODEL_BYTES)
+    groupEnd()
 
 PRI testReadsOnReadPlus() | handle, bytesRead
 ' Read a byte and a string through an r+ handle.
@@ -338,15 +379,18 @@ PRI testReadsOnReadPlus() | handle, bytesRead
 
     utils.startTestGroup(@"rd_byte and rd_str on r+")
     freshFilesystem()
-    createFile(@"set up a file holding a string", @stringFile, @stringContent, @stringEnd - @stringContent)
+    createBytesFile(@"set up a file holding a string", @stringFile, @stringContent, @stringEnd - @stringContent)
 
+    audit.auditBegin()
     handle := openChecked(@stringFile, flash.FILEMODE_READ_EXTENDED, @"open(,r+) on the string file")
     utils.startTest(@"rd_byte() on an r+ handle")
     if requireHandle(handle)
         utils.evaluateSubValue(flash.rd_byte(handle), @"rd_byte()", BYTE[@stringContent])
         utils.evaluateSubStatus(flash.error(), @"error() after rd_byte()", flash.SUCCESS)
         closeAndCheck(handle)
+    endNoChange(@"auditEnd(): the read and the close changed no block")
 
+    audit.auditBegin()
     handle := openChecked(@stringFile, flash.FILEMODE_READ_EXTENDED, @"open(,r+) on the string file again")
     utils.startTest(@"rd_str() on an r+ handle")
     if requireHandle(handle)
@@ -356,61 +400,98 @@ PRI testReadsOnReadPlus() | handle, bytesRead
         utils.evaluateSubValue(strcomp(@stringBuf, @stringContent), @"string read", TRUE)
         utils.evaluateSubValue(flash.rd_byte(handle), @"rd_byte() after the string", BYTE[@stringTail])
         closeAndCheck(handle)
+    endNoChange(@"auditEnd(): the reads and the close changed no block")
+    groupEnd()
 
-PRI testFlushRemount() | handle, roundIdx
+PRI testFlushRemount() | handle, roundIdx, status
 ' Write and flush repeatedly through an r+ handle, remount, and check every edit survived.
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
 ' @local roundIdx - number of the write-then-flush round
+' @local status - what flush() returned
 
     utils.startTestGroup(@"flush, write, flush, remount")
     freshFilesystem()
-    fillPattern(@modelBuf, SMALL_BYTES, SEED_ORIGINAL)
-    createFile(@"set up a one block file", @modelFile, @modelBuf, SMALL_BYTES)
+    fillModel(SMALL_BYTES, SEED_ORIGINAL)
+    createFile(@"set up a one block file", @modelFile, SEED_ORIGINAL, SMALL_BYTES)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_READ_EXTENDED, @"open(,r+) for repeated flushes")
-    utils.startTest(@"write then flush, repeatedly")
-    if requireHandle(handle)
-        repeat FLUSH_ROUNDS with roundIdx
+    endNoChange(@"auditEnd(): the open changed no block")
+    repeat FLUSH_ROUNDS with roundIdx
+        audit.auditBegin()
+        utils.startTest(@"write then flush: the flush rewrites the head block with every edit so far")
+        if requireHandle(handle)
             editAndWrite(handle, roundIdx * EDIT_BYTES, EDIT_BYTES)
-            utils.evaluateSubStatus(flash.flush(handle), @"flush()", flash.SUCCESS)
+            audit.steer()
+            status := flash.flush(handle)
+            utils.evaluateSubStatus(status, @"flush()", flash.SUCCESS)
             utils.evaluateSubStatus(flash.error(), @"error() after flush()", flash.SUCCESS)
+        flashHoldsAll()
+        endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the head block was rewritten, exactly and only")
+    audit.auditBegin()
+    utils.startTest(@"close() after the last flush")
+    if requireHandle(handle)
         closeAndCheck(handle)
+    endNoChange(@"auditEnd(): the close had nothing left to write")
 
     remount()
     utils.startTest(@"file holds every flushed edit after the remount")
     checkFileContent(@modelFile, @modelBuf, SMALL_BYTES)
+    groupEnd()
 
-PRI testWritePlusFlushSeek() | handle
+PRI testWritePlusFlushSeek() | handle, status
 ' Write a w+ file over an existing three block file, seek into its head block, flush, then seek and read in every block.
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
+' @local status - what flush() returned
 
     utils.startTestGroup(@"w+ over an existing file, flush, then seek")
     freshFilesystem()
-    fillPattern(@guardBuf, MODEL_BYTES, SEED_ORIGINAL)
-    fillPattern(@modelBuf, MODEL_BYTES, SEED_REPLACEMENT)
-    createFile(@"set up the three block file the w+ file replaces", @modelFile, @guardBuf, MODEL_BYTES)
+    fillModel(MODEL_BYTES, SEED_REPLACEMENT)
+    createFile(@"set up the three block file the w+ file replaces", @modelFile, SEED_ORIGINAL, MODEL_BYTES)
 
+    ' before the commit: the head copy is inactive with an ID of its own, the two body blocks are active and no file's head reaches them, and the file it replaces is whole
+    ' (THEOPSv2.md "Treating a file as Modifiable": a "w+" file is new until close() or flush() commits it; the head copy is programmed for 011 and not activated at flash_fs.spin2:3550-3554 and :3580-3583)
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_WRITE_EXTENDED, @"open(,w+) over an existing three block file")
-    utils.startTest(@"write, seek into the head block, flush, then seek and read in every block")
+    utils.startTest(@"write three blocks, then seek into the head block: the old file is whole and the new head copy is inactive")
     if requireHandle(handle)
-        utils.evaluateSubValue(flash.write(handle, @modelBuf, MODEL_BYTES), @"write()", MODEL_BYTES)
-        ' the flush commits the file under the head block ID of the file it replaces, and returns to this position
+        writePending(handle, FILE_START, MODEL_BYTES, SEED_REPLACEMENT)
         seekAndCheck(handle, OFFSET_IN_HEAD)
-        utils.evaluateSubStatus(flash.flush(handle), @"flush()", flash.SUCCESS)
+    audit.expectMoved(WPLUS_MOVES)
+    endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_REPLACEMENT, MODEL_BYTES, MODEL_BYTES, @"auditEnd(): the old file is as it was and the writer's fork is on the flash")
+
+    ' the flush commits the file under the head block ID of the file it replaces, and returns to this position: the new head takes the old head's ID and its next lifecycle and is
+    ' activated, then the old chain is cancelled and the inactive head copy cancelled (flash_fs.spin2:3598-3601 and :3655-3669)
+    audit.auditBegin()
+    utils.startTest(@"flush() commits the file: the new head takes the old head's ID, the old chain is cancelled")
+    if requireHandle(handle)
+        audit.steer()
+        status := flash.flush(handle)
+        utils.evaluateSubStatus(status, @"flush()", flash.SUCCESS)
+        utils.evaluateSubStatus(flash.error(), @"error() after flush()", flash.SUCCESS)
+    audit.unsteer()
+    audit.expectFileReplaced(@modelFile, SEED_REPLACEMENT, MODEL_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the flush replaced the file, exactly and only", TRUE)
+
+    audit.auditBegin()
+    utils.startTest(@"position after flush(), then seek and read in every block, then close")
+    if requireHandle(handle)
         utils.evaluateSubValue(flash.seek(handle, 0, flash.SK_CURRENT_POSN), @"position after flush()", OFFSET_IN_HEAD)
         readAndCheck(handle, OFFSET_IN_HEAD, EDIT_BYTES)
         seekAndCheck(handle, OFFSET_IN_BODY)
         readAndCheck(handle, OFFSET_IN_BODY, EDIT_BYTES)
         seekAndCheck(handle, OFFSET_IN_TAIL)
         readAndCheck(handle, OFFSET_IN_TAIL, EDIT_BYTES)
-        seekAndCheck(handle, 0)
-        readAndCheck(handle, 0, MODEL_BYTES)
+        seekAndCheck(handle, FILE_START)
+        readAndCheck(handle, FILE_START, MODEL_BYTES)
         closeAndCheck(handle)
-        checkFileContent(@modelFile, @modelBuf, MODEL_BYTES)
+    endNoChange(@"auditEnd(): the reads and the close of the committed file changed no block")
+    checkFileContent(@modelFile, @modelBuf, MODEL_BYTES)
+    groupEnd()
 
 PRI testSeekAfterWrite()
 ' Write, seek within the same block, to the next block and to the previous block, then check the edits after a remount.
@@ -420,6 +501,7 @@ PRI testSeekAfterWrite()
     seekAfterWriteCase(@"open(,r+) for a seek within the block", OFFSET_IN_HEAD, OFFSET_IN_HEAD_LATER, FALSE)
     seekAfterWriteCase(@"open(,r+) for a seek to the next block", OFFSET_IN_HEAD, OFFSET_IN_BODY, TRUE)
     seekAfterWriteCase(@"open(,r+) for a seek to the previous block", OFFSET_IN_BODY, OFFSET_IN_HEAD, TRUE)
+    groupEnd()
 
 PRI testSeekPastEnd() | handle, writeCount
 ' Seek past the end of an r+ file: the seek is refused and the file gains no gap.
@@ -430,28 +512,37 @@ PRI testSeekPastEnd() | handle, writeCount
 
     utils.startTestGroup(@"seek past the end")
     freshFilesystem()
-    fillPattern(@modelBuf, SMALL_BYTES, SEED_ORIGINAL)
-    fillPattern(@editBuf, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
-    createFile(@"set up an existing file", @modelFile, @modelBuf, SMALL_BYTES)
+    fillModel(SMALL_BYTES, SEED_ORIGINAL)
+    createFile(@"set up an existing file", @modelFile, SEED_ORIGINAL, SMALL_BYTES)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_READ_EXTENDED, @"open(,r+) to seek past the end")
-    utils.startTest(@"seek past the end is refused and the file does not grow")
+    utils.startTest(@"seek past the end is refused and changes no block")
     if requireHandle(handle)
         ' the block chain has no holes, so a position beyond the end is an error
+        audit.steer()
         utils.evaluateSubStatus(flash.seek(handle, SMALL_BYTES + 1, flash.SK_FILE_START), @"seek() past the end", flash.E_FILE_SEEK)
         utils.evaluateSubStatus(flash.error(), @"error() after the refused seek", flash.E_FILE_SEEK)
+    endNoChange(@"auditEnd(): the refused seek changed no block")
+
+    ' where the handle is after a refused seek is not stated, so the write that follows is not audited: the file's length is what is checked
+    utils.startTest(@"a write after the refused seek, and the close, leave the file no longer")
+    if requireHandle(handle)
         writeCount := flash.write(handle, @editBuf, SMALL_EDIT_BYTES)
         DEBUG("* write() after the refused seek returned ", sdec_(writeCount), ", error() ", sdec_(flash.error()))
-        closeAndCheck(handle)
+        utils.evaluateSubStatus(utils.closeHandle(handle), @"close()", flash.SUCCESS)
+        audit.auditForget()                             ' the write and the close may have changed the flash outside any audit
         utils.evaluateSubValue(flash.file_size(@modelFile), @"file_size() after the write", SMALL_BYTES)
+    groupEnd()
 
 PRI testExtendInBlock()
 ' Write at the end of a file, and across it, without leaving the last block.
 
     utils.startTestGroup(@"r+ write at and past the end, within a block")
     freshFilesystem()
-    extendCase(@"open(,r+) to write at the end", SMALL_BYTES, SMALL_BYTES, EXTENSION_BYTES)
-    extendCase(@"open(,r+) to write across the end", SMALL_BYTES, SMALL_BYTES - EDIT_BYTES, STRADDLE_BYTES)
+    extendCase(@"open(,r+) to write at the end", SMALL_BYTES, SMALL_BYTES, EXTENSION_BYTES, FALSE)
+    extendCase(@"open(,r+) to write across the end", SMALL_BYTES, SMALL_BYTES - EDIT_BYTES, STRADDLE_BYTES, FALSE)
+    groupEnd()
 
 PRI testNewFileNeighbor() | handle
 ' Create a file with w+ while another file is on the flash: the other file must not change.
@@ -461,16 +552,26 @@ PRI testNewFileNeighbor() | handle
 
     utils.startTestGroup(@"new w+ file beside another file")
     freshFilesystem()
-    fillPattern(@guardBuf, MODEL_BYTES, SEED_GUARD)
-    fillPattern(@editBuf, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
-    createFile(@"set up a file that must stay intact", @guardFile, @guardBuf, MODEL_BYTES)
+    audit.patternFill(@guardBuf, FILE_START, MODEL_BYTES, SEED_GUARD)
+    createFile(@"set up a file that must stay intact", @guardFile, SEED_GUARD, MODEL_BYTES)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_WRITE_EXTENDED, @"open(,w+) on a new file beside another file")
+    utils.startTest(@"w+ new file writes: the file is not on the flash and the other file is intact")
+    if requireHandle(handle)
+        writePending(handle, FILE_START, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
+    endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_REPLACEMENT, NO_BYTES, SMALL_EDIT_BYTES, @"auditEnd(): the name has no file yet and no block changed")
+
+    audit.auditBegin()
     utils.startTest(@"w+ new file holds what was written and the other file is intact")
     if requireHandle(handle)
-        writeAndClose(handle, @editBuf, SMALL_EDIT_BYTES)
-        checkFileContent(@modelFile, @editBuf, SMALL_EDIT_BYTES)
-        checkFileContent(@guardFile, @guardBuf, MODEL_BYTES)
+        closeAndCheck(handle)
+    audit.unsteer()
+    audit.expectNewFile(@modelFile, SEED_REPLACEMENT, SMALL_EDIT_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the close made the new file and no other block changed", TRUE)
+    checkFileContent(@modelFile, @editBuf, SMALL_EDIT_BYTES)
+    checkFileContent(@guardFile, @guardBuf, MODEL_BYTES)
+    groupEnd()
 
 PRI testNewFileReadSeekRewrite() | handle
 ' Read, seek and rewrite inside a new w+ file before it is closed.
@@ -480,30 +581,49 @@ PRI testNewFileReadSeekRewrite() | handle
 
     utils.startTestGroup(@"new w+ file, read, seek and rewrite")
     freshFilesystem()
-    fillPattern(@modelBuf, SMALL_BYTES, SEED_ORIGINAL)
+    fillModel(SMALL_BYTES, SEED_ORIGINAL)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_WRITE_EXTENDED, @"open(,w+) on a new file to rewrite within it")
     utils.startTest(@"w+ new file: read back, rewrite and read back what was written")
     if requireHandle(handle)
-        utils.evaluateSubValue(flash.write(handle, @modelBuf, SMALL_BYTES), @"write()", SMALL_BYTES)
-        seekAndCheck(handle, 0)
-        readAndCheck(handle, 0, SMALL_BYTES)
+        writePending(handle, FILE_START, SMALL_BYTES, SEED_ORIGINAL)
+        seekAndCheck(handle, FILE_START)
+        readAndCheck(handle, FILE_START, SMALL_BYTES)
         seekAndCheck(handle, SMALL_MIDDLE)
         editAndWrite(handle, SMALL_MIDDLE, EDIT_BYTES)
-        seekAndCheck(handle, 0)
-        readAndCheck(handle, 0, SMALL_BYTES)
+        seekAndCheck(handle, FILE_START)
+        readAndCheck(handle, FILE_START, SMALL_BYTES)
+    endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_ORIGINAL, NO_BYTES, SMALL_BYTES, @"auditEnd(): the name has no file yet and no block changed")
+
+    audit.auditBegin()
+    utils.startTest(@"w+ new file: close() makes the file with the rewrite in it")
+    if requireHandle(handle)
         closeAndCheck(handle)
-        checkFileContent(@modelFile, @modelBuf, SMALL_BYTES)
+    audit.unsteer()
+    flashHoldsAll()
+    declareFlash()
+    audit.expectNewFile(@modelFile, SEED_ORIGINAL, SMALL_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the close made the file, exactly and only", TRUE)
+    checkFileContent(@modelFile, @modelBuf, SMALL_BYTES)
+    groupEnd()
 
 PRI testExtendAcrossBlock()
 ' Write at the end of a file whose last block is full, so the write continues in a new block.
 
     utils.startTestGroup(@"r+ write past the end, into a new block")
     freshFilesystem()
-    extendCase(@"open(,r+) to write past a full last block", flash.BYTES_IN_HEAD_BLOCK, flash.BYTES_IN_HEAD_BLOCK, EXTENSION_BYTES)
+    extendCase(@"open(,r+) to write past a full last block", flash.BYTES_IN_HEAD_BLOCK, flash.BYTES_IN_HEAD_BLOCK, EXTENSION_BYTES, TRUE)
+    groupEnd()
 
-PRI runModeCase(pTitle, mode, bFilePresent, bDoWrites, outcome) | handle, writeCount
-' Open a file in a mode, optionally write to it, close it and check what the file holds.
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
+
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI runModeCase(pTitle, mode, bFilePresent, bDoWrites, outcome) | handle, writeStart, committedLength
+' Open a file in a mode, optionally write to it, close it and check what the flash holds, as audits of the open and the write and of the close.
 
 ' @param pTitle - address of zstring naming the case
 ' @param mode - open mode to test
@@ -513,27 +633,67 @@ PRI runModeCase(pTitle, mode, bFilePresent, bDoWrites, outcome) | handle, writeC
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
-' @local writeCount - bytes written to the file
+' @local writeStart - file offset the case writes at: an "a" handle goes on at the end of the file
+' @local committedLength - bytes the file holds before the open
 
     freshFilesystem()
-    fillPattern(@origBuf, SMALL_BYTES, SEED_ORIGINAL)
-    fillPattern(@editBuf, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
+    committedLength := NO_BYTES
     if bFilePresent
-        createFile(@"set up the existing file", @modelFile, @origBuf, SMALL_BYTES)
+        createFile(@"set up the existing file", @modelFile, SEED_ORIGINAL, SMALL_BYTES)
+        committedLength := SMALL_BYTES
+    writeStart := FILE_START
+    if mode == flash.FILEMODE_APPEND
+        writeStart := committedLength
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, mode, pTitle)
+    if bDoWrites
+        utils.startTest(@"write: the bytes wait in the handle, and the file as it was is whole")
+        if requireHandle(handle)
+            writePending(handle, writeStart, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
+        if mode == flash.FILEMODE_READ_EXTENDED
+            endNoChange(@"auditEnd(): an r+ write changed no block")
+        else
+            endWriter(mode, SEED_REPLACEMENT, committedLength, SMALL_EDIT_BYTES, @"auditEnd(): the file is as it was and no block holds the pending bytes")
+        audit.auditBegin()
     utils.startTest(@"close the file and check what it holds")
     if requireHandle(handle)
-        if bDoWrites
-            writeCount := flash.write(handle, @editBuf, SMALL_EDIT_BYTES)
-            utils.evaluateSubValue(writeCount, @"write()", SMALL_EDIT_BYTES)
         closeAndCheck(handle)
-        checkOutcome(outcome)
+    endOutcome(outcome, bFilePresent)
+    checkOutcome(outcome)
+
+PRI endOutcome(outcome, bFilePresent)
+' End the audit of the close of a mode case with the change the close makes to the flash.
+
+' @param outcome - what the file must hold afterwards, an OUTCOME_ value
+' @param bFilePresent - TRUE when the file existed before the open
+
+    audit.unsteer()
+    case outcome
+        OUTCOME_ABSENT:
+            if bFilePresent
+                audit.expectFileRemoved(@modelFile)
+            else
+                audit.expectNoChange()
+        OUTCOME_UNCHANGED:
+            audit.expectNoChange()
+        OUTCOME_WRITTEN:
+            if bFilePresent
+                audit.expectFileReplaced(@modelFile, SEED_REPLACEMENT, SMALL_EDIT_BYTES)
+            else
+                audit.expectNewFile(@modelFile, SEED_REPLACEMENT, SMALL_EDIT_BYTES)
+        OUTCOME_APPENDED:
+            audit.expectAppended(@modelFile, SEED_REPLACEMENT, SMALL_BYTES, SMALL_EDIT_BYTES)
+        OUTCOME_MODIFIED:
+            audit.expectRun(FILE_START, SMALL_BYTES, SEED_ORIGINAL)
+            audit.expectRun(FILE_START, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
+            audit.expectBlocksRewritten(@modelFile, ONE_BLOCK)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the close changed exactly and only what the mode says", TRUE)
 
 PRI checkOutcome(outcome)
 ' Check the file under test against an outcome of a mode case.
 
-' @param outcome - what the file must hold, an OUTCOME_ value
+' @param outcome - what the file must hold afterwards, an OUTCOME_ value
 
     CASE outcome
         OUTCOME_ABSENT:
@@ -544,14 +704,14 @@ PRI checkOutcome(outcome)
             checkFileContent(@modelFile, @editBuf, SMALL_EDIT_BYTES)
         OUTCOME_APPENDED:
             bytemove(@expectBuf, @origBuf, SMALL_BYTES)
-            bytemove(@expectBuf + SMALL_BYTES, @editBuf, SMALL_EDIT_BYTES)
+            audit.patternFill(@expectBuf + SMALL_BYTES, SMALL_BYTES, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
             checkFileContent(@modelFile, @expectBuf, SMALL_BYTES + SMALL_EDIT_BYTES)
         OUTCOME_MODIFIED:
             bytemove(@expectBuf, @origBuf, SMALL_BYTES)
             bytemove(@expectBuf, @editBuf, SMALL_EDIT_BYTES)
             checkFileContent(@modelFile, @expectBuf, SMALL_BYTES)
 
-PRI seekAfterWriteCase(pTitle, firstOffset, secondOffset, bWriteSecond) | handle
+PRI seekAfterWriteCase(pTitle, firstOffset, secondOffset, bWriteSecond) | handle, bLeavesBlock
 ' Write at one offset of a three block file, seek to another, optionally write there, then remount and check both edits.
 
 ' @param pTitle - address of zstring naming the open
@@ -561,95 +721,254 @@ PRI seekAfterWriteCase(pTitle, firstOffset, secondOffset, bWriteSecond) | handle
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
+' @local bLeavesBlock - TRUE when the seek moves out of the head block or into it, so the block the first edit is in is rewritten
 
-    fillPattern(@modelBuf, MODEL_BYTES, SEED_ORIGINAL)
-    createFile(@"set up a three block file", @modelFile, @modelBuf, MODEL_BYTES)
+    fillModel(MODEL_BYTES, SEED_ORIGINAL)
+    createFile(@"set up a three block file", @modelFile, SEED_ORIGINAL, MODEL_BYTES)
+    bLeavesBlock := (firstOffset < flash.BYTES_IN_HEAD_BLOCK) <> (secondOffset < flash.BYTES_IN_HEAD_BLOCK)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_READ_EXTENDED, pTitle)
-    utils.startTest(@"write, seek, and write again")
+    utils.startTest(@"write at the first offset, then seek to the second")
     if requireHandle(handle)
         seekAndCheck(handle, firstOffset)
         editAndWrite(handle, firstOffset, EDIT_BYTES)
         seekAndCheck(handle, secondOffset)
-        if bWriteSecond
+    if bLeavesBlock
+        flashHoldsAll()
+        endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the block of the first edit was rewritten, exactly and only")
+    else
+        endNoChange(@"auditEnd(): the seek inside the block changed no block")
+
+    if bWriteSecond
+        audit.auditBegin()
+        utils.startTest(@"write again at the second offset")
+        if requireHandle(handle)
             editAndWrite(handle, secondOffset, EDIT_BYTES)
+        endNoChange(@"auditEnd(): the write changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"close(): the block of the last edit is written")
+    if requireHandle(handle)
         closeAndCheck(handle)
+    flashHoldsAll()
+    endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the block of the last edit was rewritten, exactly and only")
 
     remount()
     utils.startTest(@"edits are present after the remount")
     checkFileContent(@modelFile, @modelBuf, MODEL_BYTES)
 
-PRI extendCase(pTitle, originalBytes, writeOffset, writeBytes) | handle, writeCount
+PRI extendCase(pTitle, originalBytes, writeOffset, writeBytes, bIntoNewBlock) | handle
 ' Write past the end of an r+ file from a given offset and check the file grew to hold the new bytes.
 
 ' @param pTitle - address of zstring naming the open
 ' @param originalBytes - size of the file before the write
 ' @param writeOffset - file offset the write starts at, at most originalBytes
 ' @param writeBytes - bytes written
+' @param bIntoNewBlock - TRUE when the write goes on in a block the file does not have yet
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
-' @local writeCount - bytes written to the file
 
-    fillPattern(@modelBuf, originalBytes, SEED_ORIGINAL)
-    createFile(@"set up the file to extend", @modelFile, @modelBuf, originalBytes)
+    fillModel(originalBytes, SEED_ORIGINAL)
+    createFile(@"set up the file to extend", @modelFile, SEED_ORIGINAL, originalBytes)
 
+    audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_READ_EXTENDED, pTitle)
     utils.startTest(@"write at and past the end, close and check the file grew")
     if requireHandle(handle)
         seekAndCheck(handle, writeOffset)
-        fillPattern(@modelBuf + writeOffset, writeBytes, SEED_EXTENSION)
-        writeCount := flash.write(handle, @modelBuf + writeOffset, writeBytes)
-        utils.evaluateSubValue(writeCount, @"write()", writeBytes)
-        closeAndCheck(handle)
-        checkFileContent(@modelFile, @modelBuf, writeOffset + writeBytes)
+        editWithSeed(handle, writeOffset, writeBytes, SEED_EXTENSION)
+    if bIntoNewBlock
+        ' the write ends the full last block with a link to a new last block: the head block is rewritten and the new block, which the rewrite moves, is written
+        if requireHandle(handle)
+            closeAndCheck(handle)
+        flashHoldsAll()
+        audit.expectMoved(ONE_BLOCK)
+        endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the head block was rewritten and one block is new, exactly and only")
+    else
+        endNoChange(@"auditEnd(): the write changed no block")
+        audit.auditBegin()
+        utils.startTest(@"close(): the last block is written with the file grown")
+        if requireHandle(handle)
+            closeAndCheck(handle)
+        flashHoldsAll()
+        endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the last block was rewritten, exactly and only")
+    checkFileContent(@modelFile, @modelBuf, writeOffset + writeBytes)
 
-PRI freshFilesystem() | status
-' Format the flash and mount it, leaving no files.
+PRI endNoChange(pMessage)
+' End the audit of a step that changes no block.
+
+' @param pMessage - address of zstring naming the verdict
+
+    audit.unsteer()
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
+
+PRI endRewritten(pFilename, blockCnt, pMessage)
+' End the audit of a step that rewrites blocks of a file: the file's bytes are the bytes the flash holds now.
+
+' @param pFilename - address of zstring with the file name
+' @param blockCnt - blocks the step rewrote
+' @param pMessage - address of zstring naming the verdict
+
+    audit.unsteer()
+    declareFlash()
+    audit.expectBlocksRewritten(pFilename, blockCnt)
+    utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
+
+PRI endWriter(mode, seed, committedLength, pendingLength, pMessage)
+' End the audit of a writer still open: the file of the name as it was, and the bytes written held by the handle.
+
+' @param mode - the mode the writer was opened with
+' @param seed - the seed of the bytes the writer has written
+' @param committedLength - bytes the file of the name held before the open, 0 for none
+' @param pendingLength - bytes the writer has written
+' @param pMessage - address of zstring naming the verdict
+
+    audit.unsteer()
+    audit.expectOpenWriter(@modelFile, mode, seed, committedLength, pendingLength)
+    utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
+
+PRI fillModel(byteCount, seed)
+' Fill the model of the file under test with a seeded pattern and forget its edits.
+
+' @param byteCount - bytes of the pattern
+' @param seed - the pattern's seed
+
+    modelSeed := seed
+    modelBytes := byteCount
+    editCount := 0
+    audit.patternFill(@modelBuf, FILE_START, byteCount, seed)
+
+PRI declareFlash() | editIdx
+' Declare the bytes of the file under test as the flash holds them: its pattern, then each edit the flash holds.
 
 ' Local Variables:
-' @local status - status format() returned
+' @local editIdx - number of the edit declared
+
+    audit.expectRun(FILE_START, modelBytes, modelSeed)
+    editIdx := -1
+    repeat while ++editIdx < editCount
+        if editOnFlash[editIdx] > NO_BYTES
+            audit.expectRun(editOffset[editIdx], editOnFlash[editIdx], editSeed[editIdx])
+
+PRI flashHoldsAll() | editIdx
+' Note that the flash holds every edit whole: the block that holds each has been rewritten.
+
+' Local Variables:
+' @local editIdx - number of the edit
+
+    editIdx := -1
+    repeat while ++editIdx < editCount
+        editOnFlash[editIdx] := editLength[editIdx]
+
+PRI editAndWrite(handle, fileOffset, byteCount)
+' Write the bytes of an edit seed over the file at an offset, and the model of the file with them.
+
+' @param handle - handle of the open file, positioned at fileOffset
+' @param fileOffset - file offset the edit starts at
+' @param byteCount - number of bytes to edit
+
+    editWithSeed(handle, fileOffset, byteCount, SEED_EDIT + editCount)
+
+PRI editWithSeed(handle, fileOffset, byteCount, seed)
+' Write the bytes of a seed at an offset through the handle, a block named for each write, and note the edit in the model of the file.
+
+' @param handle - handle of the open file, positioned at fileOffset
+' @param fileOffset - file offset the write starts at
+' @param byteCount - number of bytes to write
+' @param seed - the seed of the bytes
+
+    if editCount < MAX_EDITS
+        editOffset[editCount] := fileOffset
+        editLength[editCount] := byteCount
+        editSeed[editCount] := seed
+        editOnFlash[editCount] := NO_BYTES
+        editCount++
+    audit.patternFill(@modelBuf + fileOffset, fileOffset, byteCount, seed)
+    writePending(handle, fileOffset, byteCount, seed)
+
+PRI writePending(handle, fileOffset, byteCount, seed)
+' Write the bytes of a seed at an offset through the handle, a block named for each write, as checks of the running test.
+
+' @param handle - handle of the open file, positioned at fileOffset
+' @param fileOffset - file offset the write starts at
+' @param byteCount - number of bytes to write
+' @param seed - the seed of the bytes
+
+    utils.evaluateSubValue(audit.writePattern(handle, fileOffset, byteCount, seed, TRUE), @"write()", TRUE)
+    utils.evaluateSubStatus(flash.error(), @"error() after write()", flash.SUCCESS)
+
+PRI freshFilesystem()
+' Format the flash and mount it, leaving no files.
 
     utils.startTest(@"format() and mount() leave an empty filesystem")
-    status := flash.format()
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    utils.evaluateSubValue(audit.freshFlash(), @"format()", TRUE)
 
 PRI remount() | status
-' Unmount and mount the filesystem, as a power cycle would, keeping only what reached the flash.
+' Unmount and mount the filesystem, as a power cycle would, keeping only what reached the flash, inside an audit that expects no change.
 
 ' Local Variables:
 ' @local status - status of the unmount or the mount
 
+    audit.auditBegin()
     utils.startTest(@"unmount() then mount()")
     status := flash.unmount()
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
     status := flash.mount()
     utils.evaluateSubStatus(status, @"mount()", flash.SUCCESS)
+    endNoChange(@"auditEnd(): unmount() and mount() changed no block")
 
-PRI createFile(pDescription, pFilename, pBuffer, byteCount) | handle, status, writeCount
-' Write bytes to a file opened with "w" and close it, as one test.
+PRI createFile(pDescription, pFilename, seed, byteCount) | bReplace
+' Write bytes of a seeded pattern to a file opened with "w" and close it, as one test, inside an audit that expects the file new or replaced.
 
 ' @param pDescription - address of zstring naming the test
 ' @param pFilename - address of zstring with the file name
-' @param pBuffer - address of the bytes to write
+' @param seed - the pattern's seed
+' @param byteCount - number of bytes to write
+
+' Local Variables:
+' @local bReplace - TRUE when the name already has a file
+
+    utils.startTest(pDescription)
+    bReplace := flash.exists(pFilename)
+    audit.auditBegin()
+    utils.evaluateSubValue(audit.writeFile(pFilename, byteCount, seed, TRUE), @"open(,w), write() and close()", TRUE)
+    if bReplace
+        audit.expectFileReplaced(pFilename, seed, byteCount)
+    else
+        audit.expectNewFile(pFilename, seed, byteCount)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the file", TRUE)
+
+PRI createBytesFile(pDescription, pFilename, pBytes, byteCount) | handle, status
+' Write bytes of any value to a new file opened with "w" and close it, as one test, inside an audit that expects the new file.
+
+' @param pDescription - address of zstring naming the test
+' @param pFilename - address of zstring with the file name
+' @param pBytes - address of the bytes to write
 ' @param byteCount - number of bytes to write
 
 ' Local Variables:
 ' @local handle - handle of the file being created
-' @local status - status of the open or of the close
-' @local writeCount - bytes written to the file
+' @local status - status of the open
 
     utils.startTest(pDescription)
+    audit.auditBegin()
     handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE)
     utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
     if status == flash.SUCCESS
-        writeCount := flash.write(handle, pBuffer, byteCount)
-        utils.evaluateSubValue(writeCount, @"write()", byteCount)
-        status := utils.closeHandle(handle)
-        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        audit.steer()
+        utils.evaluateSubValue(flash.write(handle, pBytes, byteCount), @"write()", byteCount)
+        utils.evaluateSubStatus(audit.closeFile(handle, TRUE), @"close()", flash.SUCCESS)
+        utils.releaseHandle(handle)
+    audit.unsteer()
+    audit.expectRunBytes(pBytes, FILE_START, byteCount)
+    audit.expectNewFile(pFilename, NO_BYTES, byteCount)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the file", TRUE)
 
 PRI openChecked(pFilename, mode, pMessage) : handle
-' Open a file as a test that passes when open() returned a usable handle.
+' Open a file as a test that passes when open() returned a usable handle, inside the audit that began before the call.
 
 ' @param pFilename - address of zstring with the file name
 ' @param mode - open mode
@@ -671,37 +990,25 @@ PRI requireHandle(handle) : bUsable
         utils.evaluateSubValue(handle, @"usable handle", utils.FIRST_HANDLE)
 
 PRI closeAndCheck(handle) | status
-' Close a handle and check that close() and error() both report success.
+' Close a handle, a block named for the write the close may make, and check that close() and error() both report success.
 
 ' @param handle - handle to close
 
 ' Local Variables:
 ' @local status - status close() returned
 
-    status := utils.closeHandle(handle)
+    status := audit.closeFile(handle, TRUE)
+    utils.releaseHandle(handle)
     utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
     utils.evaluateSubStatus(flash.error(), @"error() after close()", flash.SUCCESS)
 
-PRI writeAndClose(handle, pBuffer, byteCount) | writeCount
-' Write bytes through a handle and close it, checking the write count and the close.
-
-' @param handle - handle to write through and close
-' @param pBuffer - address of the bytes to write
-' @param byteCount - number of bytes to write
-
-' Local Variables:
-' @local writeCount - bytes written to the file
-
-    writeCount := flash.write(handle, pBuffer, byteCount)
-    utils.evaluateSubValue(writeCount, @"write()", byteCount)
-    closeAndCheck(handle)
-
 PRI seekAndCheck(handle, position)
-' Seek to a file offset and check the seek reports that offset.
+' Seek to a file offset, a block named for the write the seek may make, and check the seek reports that offset.
 
 ' @param handle - handle of the open file
 ' @param position - file offset to seek to
 
+    audit.steer()
     utils.evaluateSubValue(flash.seek(handle, position, flash.SK_FILE_START), @"seek()", position)
 
 PRI readAndCheck(handle, fileOffset, byteCount) | readCount
@@ -717,24 +1024,7 @@ PRI readAndCheck(handle, fileOffset, byteCount) | readCount
     bytefill(@readBuf, POISON_BYTE, byteCount)
     readCount := flash.read(handle, @readBuf, byteCount)
     utils.evaluateSubValue(readCount, @"read()", byteCount)
-    utils.evaluateSubValue(firstMismatch(@modelBuf + fileOffset, @readBuf, byteCount), @"first byte that differs", NO_MISMATCH)
-
-PRI editAndWrite(handle, fileOffset, byteCount) | byteIdx, writeCount
-' Invert bytes of the model of the file and write them through the handle, which is positioned at fileOffset.
-
-' @param handle - handle of the open file, positioned at fileOffset
-' @param fileOffset - file offset the edit starts at
-' @param byteCount - number of bytes to edit
-
-' Local Variables:
-' @local byteIdx - number of the byte being inverted
-' @local writeCount - bytes written to the file
-
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        BYTE[@modelBuf][fileOffset + byteIdx] ^= EDIT_FLIP
-    writeCount := flash.write(handle, @modelBuf + fileOffset, byteCount)
-    utils.evaluateSubValue(writeCount, @"write()", byteCount)
+    utils.evaluateSubValue(audit.firstMismatch(@modelBuf + fileOffset, @readBuf, byteCount), @"first byte that differs", audit.AUDIT_NO_MISMATCH)
 
 PRI checkFileContent(pFilename, pExpected, expectedBytes) | bExists, handle, status, readCount
 ' Check that a file exists, has the expected size and holds the expected bytes, reading it back with "r".
@@ -759,7 +1049,7 @@ PRI checkFileContent(pFilename, pExpected, expectedBytes) | bExists, handle, sta
             bytefill(@readBuf, POISON_BYTE, expectedBytes)
             readCount := flash.read(handle, @readBuf, expectedBytes)
             utils.evaluateSubValue(readCount, @"read()", expectedBytes)
-            utils.evaluateSubValue(firstMismatch(pExpected, @readBuf, expectedBytes), @"first byte that differs", NO_MISMATCH)
+            utils.evaluateSubValue(audit.firstMismatch(pExpected, @readBuf, expectedBytes), @"first byte that differs", audit.AUDIT_NO_MISMATCH)
             status := utils.closeHandle(handle)
             utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
 
@@ -770,38 +1060,6 @@ PRI checkFileAbsent(pFilename)
 
     utils.evaluateSubValue(flash.exists(pFilename), @"exists()", FALSE)
     utils.evaluateSubStatus(flash.file_size(pFilename), @"file_size()", flash.E_FILE_NOT_FOUND)
-
-PRI fillPattern(pBuffer, byteCount, seed) | byteIdx
-' Fill a buffer with a repeatable pattern that differs by seed and by 256-byte page.
-
-' @param pBuffer - address of the buffer to fill
-' @param byteCount - number of bytes to fill
-' @param seed - number that makes this pattern differ from patterns of other seeds
-
-' Local Variables:
-' @local byteIdx - number of the byte being filled
-
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        BYTE[pBuffer][byteIdx] := (byteIdx + (byteIdx >> PATTERN_PAGE_SHIFT) + seed) & BYTE_MASK
-
-PRI firstMismatch(pFirst, pSecond, byteCount) : mismatchIdx | byteIdx
-' Find the first byte at which two buffers differ.
-
-' @param pFirst - address of the first buffer
-' @param pSecond - address of the second buffer
-' @param byteCount - number of bytes to compare
-' @returns mismatchIdx - offset of the first differing byte, or NO_MISMATCH when the buffers agree
-
-' Local Variables:
-' @local byteIdx - number of the byte being compared
-
-    mismatchIdx := NO_MISMATCH
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        if BYTE[pFirst][byteIdx] <> BYTE[pSecond][byteIdx]
-            mismatchIdx := byteIdx
-            quit
 
 CON { license }
 
