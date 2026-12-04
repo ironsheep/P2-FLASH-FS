@@ -1,16 +1,41 @@
 '' =================================================================================================
 ''
 ''   File....... RT_read_write_8cog_tests.spin2
-''   Purpose.... This object exercises the all cogs writing to the filesystem, then all eight cogs at
+''   Purpose.... This object exercises all cogs writing to the filesystem, then all eight cogs at
 ''               once writing strings with wr_str() and reading them back with rd_str(), timing each call,
-''               then two cogs at once opening a name and a name under it, where exactly one succeeds
+''               then two cogs at once opening a name and a name under it, where exactly one succeeds.
+''               Each cog's files, and the one file the winner of a race writes, are audited on the
+''               flash at the join of the cogs, never while a cog runs
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 29 NOV 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
+
+{ Every cog writes its files from the seeded pattern of RT_audit_utilities, so the flash can be audited
+  against bytes the audit regenerates, and every length comes from the program's own seeded generator,
+  draw(), which is a function of its seed and the cog and file it is asked for, so every cog and the main
+  cog compute the same plan and a run can be repeated.  The seed is shown at the start of the run.
+
+  The cogs write at once, so the audit is made at the join, once every cog has stopped, never while a
+  cog runs: the flash is checked before the first cog starts, and after the last has finished it must
+  hold each cog's files as the plan says, exactly and only.  Each cog reads its files back through the
+  API straight after it wrote them, while the other cogs go on writing.  A worker that has not finished in
+  time fails the run's join test, and the audit is not made, because a cog that is stopped inside a call
+  may hold the driver's lock, which would stop the audit's own raw reads.
+
+  Every call of every cog runs with the others, allocations included, and no block is named for an
+  allocation.  An allocation picks a block at random, and a pick that lands on a block in use moves that
+  block to a free one (THEOPSv2.md "Locating a next block to allocate to a file"), so the number of moves
+  of a join is not known.  Each join of cogs that allocate is declared with expectMovedAny(): any number
+  of moves, each proved as a move, and every other changed block accounted for by the files declared.
+
+  The files of the cogs are of five kinds, written with the calls that name them: bytes with wr_byte(),
+  words with wr_word(), longs with wr_long(), strings with wr_str() and records with write().  The strings
+  are the pattern itself cut where it holds a zero byte, so a string file is the seeded pattern too.
+}
 
 CON
 
@@ -32,40 +57,73 @@ CON
 
 OBJ
     flash       : "flash_fs" | MAX_FILES_OPEN = HANDLES_OPEN
+    audit       : "RT_audit_utilities" | AUDIT_FILES_OPEN = HANDLES_OPEN
     utils       : "RT_utilities" | FILES_OPEN = HANDLES_OPEN
 
-CON
-    RECORD_LEN             = 88                                     ' just for fun, tiny but even number of longs
-    RECORD_DATA_LEN        = RECORD_LEN - 12
+CON ' ---- Cogs and Files ----
 
-    STACK_SIZE_PER_COG     = 256                                    ' hrmf needs to be large, huh?
+    RECORD_LEN             = 88                                     ' bytes of a record, a multiple of 4
+    STACK_SIZE_PER_COG     = 512                                    ' longs of the stack of a worker cog
 
-    FILE_NAME_LEN          = 20
-
-    WORKER_COUNT           = 7                                      ' cogs started besides the main cog, which writes files too
-    FILE_TYPE_COUNT        = 5                                      ' kinds of test file a cog can write: bytes, words, longs, strings, records
+    COG_COUNT              = 8                                      ' cogs of the P2, each of which writes files
+    WORKER_COUNT           = COG_COUNT - 1                          ' cogs started besides the main cog, which writes files too
+    FILES_PER_COG          = 2                                      ' files each cog writes
+    FILE_COUNT             = COG_COUNT * FILES_PER_COG              ' files the cogs write
+    NAME_BYTES             = 12                                     ' bytes of the name of a file, with its terminator
+    FILE_START             = 0                                      ' file offset of the first byte of a file
     MAX_START_DELAY_MS     = 30_000                                 ' a worker waits a random time below this before it starts
     WORKERS_DONE_LIMIT_MS  = 120_000                                ' time the main cog waits, once its own files are done, for the workers: the slowest start delay plus two files
     DONE_POLL_MS           = 100                                    ' pause between looks at the count of finished workers
+    MAIN_COG               = 0                                      ' the cog that runs go(), which shows its own counts at the end
+    NO_COUNT               = 0                                      ' a count of none
 
-CON ' ---- String Stress Run ----
+    ' The kinds of file a cog can write, one for each call that puts a value in a file:
+    '  TYPE_BYTES   - wr_byte() of each byte
+    '  TYPE_WORDS   - wr_word() of each word
+    '  TYPE_LONGS   - wr_long() of each long
+    '  TYPE_STRINGS - wr_str() of each string
+    '  TYPE_RECORDS - write() of each record
+    '  FILE_TYPE_COUNT - the number of kinds
+    #0, TYPE_BYTES, TYPE_WORDS, TYPE_LONGS, TYPE_STRINGS, TYPE_RECORDS, FILE_TYPE_COUNT
 
-    COG_COUNT              = 8                                      ' cogs of the P2, each of which writes and reads one string file
-    STRESS_STRINGS         = 200                                    ' strings each cog writes with wr_str() and reads back with rd_str()
-    STRESS_MAX_CHARS       = 40                                     ' characters of the longest string, so the strings cross block boundaries
-    STRESS_BUF             = STRESS_MAX_CHARS + 1                   ' bytes of a string buffer: the longest string and its terminator
+CON ' ---- The Seeded Generator ----
+
+    DRAW_SEED              = $5EED_0001                             ' the seed of draw(), shown at the start of the run
+    DRAW_COG_MIX           = 977                                    ' the cog's weight in the state draw() steps
+    DRAW_SLOT_MIX          = 131                                    ' the file's weight
+    DRAW_SALT_MIX          = 31                                     ' the weight of what is being drawn
+    DRAW_MULTIPLIER        = 1_103_515_245                          ' the multiplier of the linear step
+    DRAW_INCREMENT         = 12_345                                 ' its increment
+    DRAW_SHIFT             = 8                                      ' the state's low bits are dropped
+    DRAW_MASK              = $7F_FFFF                               ' and the rest kept to a positive number
+    SALT_COUNT             = 1                                      ' what draw() is asked for: the elements of a file
+    MAX_BYTE_COUNT         = 9000                                   ' most bytes of a file of bytes: past its head and one body block into a third
+    MAX_WORD_COUNT         = MAX_BYTE_COUNT / 2                     ' most words of a file of words
+    MAX_LONG_COUNT         = MAX_BYTE_COUNT / 4                     ' most longs of a file of longs
+    MAX_STRING_COUNT       = 5                                      ' most strings of a file of strings, each a run of the pattern to its next zero
+    MAX_RECORD_COUNT       = 100                                    ' most records of a file of records
+    SEED_BASE              = 11                                     ' the pattern seed of file 0; each file's is this plus its number
+    WORD_BYTES             = 2                                      ' bytes of a word
+    LONG_BYTES             = 4                                      ' bytes of a long
+
+CON ' ---- String Files ----
+
+    STRING_BUF             = 512                                    ' bytes of a string buffer: the longest run of the pattern between two zeros, and its terminator
+    STRESS_STRINGS         = 200                                    ' strings each cog writes with wr_str() and reads back with rd_str() in the stress run
     STRESS_NAME_LEN        = 16                                     ' bytes of the name buffer of each cog's string file
     STRESS_NAME_DIGIT      = 3                                      ' offset of the cog digit in that name
+    STRESS_SEED_BASE       = 101                                    ' the pattern seed of the string file of cog 0; each cog's is this plus its number
     STRESS_START_LIMIT_MS  = 5_000                                  ' time the workers have to start and report ready
     STRESS_DONE_LIMIT_MS   = 120_000                                ' time the main cog waits, once its own file is done, for the workers
     STRESS_POLL_MS         = 10                                     ' pause between looks at the ready and done counts
-    LETTER_COUNT           = 26                                     ' letters the string pattern cycles through
     MICROS_PER_SECOND      = 1_000_000                              ' converts a clock frequency to ticks per microsecond
+    NO_WORST               = 0                                      ' the longest call before any call was timed
 
 CON ' ---- Name Race ----
 
     RACE_ROUNDS          = 6                                        ' rounds of the race: half start the cog of the name under the other first, half the other cog first
-    RACE_CHECKS          = 4                                        ' checks of each round
+    RACE_BYTES           = 100                                      ' bytes the winner of a round writes
+    RACE_SEED            = 201                                      ' the pattern seed of the first round's file; each round's is this plus its number
     RACE_START_LIMIT_MS  = 5_000                                    ' time the two cogs have to start and report ready
     RACE_DONE_LIMIT_MS   = 10_000                                   ' time the two cogs have to finish their one open
     RACE_POLL_MS         = 10                                       ' pause between looks at the ready and done counts
@@ -79,33 +137,35 @@ CON ' ---- Name Race ----
 
 DAT
 
-record
-    recordMARK      LONG    $beadfeed                               ' visual start of record marker
-    recordID        LONG    0
-    recordData      LONG    0[RECORD_DATA_LEN/4]
-    recordCRC       LONG    0
-recordEnd
-
-    bufferLock      LONG    -1
     doneLock        LONG    -1                                      ' guards doneCount, which several cogs increment
     doneCount       LONG    0                                       ' workers that have shown their final counts
 
     stack           LONG    0[STACK_SIZE_PER_COG * WORKER_COUNT]
 
-    fileCountAr     BYTE    0[8]
+    fileCountAr     BYTE    0[COG_COUNT]                            ' files each cog wrote
 
-    fileNbr         BYTE    0
+DAT  ' ---- Plan of the Files ----
+
+    fileKind        LONG    0[FILE_COUNT]                           ' the kind of each file
+    fileElems       LONG    0[FILE_COUNT]                           ' its values: bytes, words, longs, strings or records
+    fileBytes       LONG    0[FILE_COUNT]                           ' its length in bytes
+    fileSeed        LONG    0[FILE_COUNT]                           ' the seed of its pattern
+    fileNames       BYTE    0[FILE_COUNT * NAME_BYTES]              ' its name
+    typeLetters     BYTE    "bywdlnzsrc"                            ' two letters of the name for each kind, in the order of the kinds
+
+    recordBuf       BYTE    0[RECORD_LEN * COG_COUNT]               ' the record each cog writes or reads, and the byte its probe reads
+    stringBuf       BYTE    0[STRING_BUF * COG_COUNT]               ' the string each cog writes, and expects to read back
+    readStrBuf      BYTE    0[STRING_BUF * COG_COUNT]               ' the string each cog reads
 
 DAT  ' ---- String Stress Run ----
 
-    stressStart     LONG    FALSE                                   ' set by the main cog to release every cog of the stress run together
+    stressStart     LONG    FALSE                                   ' set by the main cog to release every cog of the run together
     stressReady     LONG    0                                       ' workers waiting for stressStart, guarded by doneLock
-    stressDone      LONG    0                                       ' workers that have finished the stress run, guarded by doneLock
+    stressDone      LONG    0                                       ' workers that have finished the run, guarded by doneLock
     worstWait       LONG    0[COG_COUNT]                            ' longest wr_str() or rd_str() call of each cog, in clock ticks
+    stressBytes     LONG    0[COG_COUNT]                            ' the length of the string file of each cog
     stressStack     LONG    0[STACK_SIZE_PER_COG * WORKER_COUNT]
     stressNames     BYTE    0[STRESS_NAME_LEN * COG_COUNT]          ' the name of each cog's string file
-    stressWrBuf     BYTE    0[STRESS_BUF * COG_COUNT]               ' the string each cog writes, and expects to read back
-    stressRdBuf     BYTE    0[STRESS_BUF * COG_COUNT]               ' the string each cog reads
     stressTemplate  BYTE    "ss-0-strs.txt", 0                      ' the name of a string file, before the cog digit is put in
 
 DAT  ' ---- Name Race ----
@@ -118,56 +178,29 @@ DAT  ' ---- Name Race ----
     raceChildName   BYTE    "race/x", 0                             ' the name under the other
     raceParentName  BYTE    "race", 0                               ' the name the first lies under
 
-PUB go() | cogIdx, totalFiles, status, workerCog, workersStarted, waitLimit
+PUB go() | bReady
+'' Run every test, then show the result.
+''
+
+' Local Variables:
+' @local bReady - TRUE when the flash was formatted
 
     utils.checkDriverInstance(flash.MAX_FILES_OPEN)
+    utils.setCheckCountPerTest(1)                       ' each check of a case is shown on its own
 
+    DEBUG("* the seed of the lengths of the files: ", uhex_long_(DRAW_SEED))
     utils.startTest(@"Format the FLASH")
-    status := flash.format()                            ' Comment out this line to not erase all files
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    bReady := audit.freshFlash()                        ' Comment out this line to not erase all files
+    utils.evaluateSingleValue(bReady, @"format()", TRUE)
 
-    bufferLock := LOCKNEW()                             ' I'm allocating... reserve a lock for RT use
     doneLock := LOCKNEW()                               ' guards doneCount
     doneCount := 0
+    planFiles()
 
     ' ---------------------------------------------------------------------
     ' TEST SCENARIO 1: write tests by all cogs then read by main cog
     ' ---------------------------------------------------------------------
-    ' early cogs get to write two files
-
-    DEBUG("  ")
-    DEBUG("* starting COGs")
-    workersStarted := 0
-    repeat cogIdx from 0 TO WORKER_COUNT - 1
-        workerCog := cogspin(NEWCOG, genTwoFiles(@fileCountAr), @stack[cogIdx * STACK_SIZE_PER_COG])
-        if workerCog >= 0
-            workersStarted++
-
-    DEBUG("* writing own files")
-    ' last cog gets to write two files
-    genTwoFiles(@fileCountAr)
-
-    DEBUG("  ")
-    DEBUG("* ------ waiting for ", udec_(workersStarted), " workers... ------")
-    waitLimit := getms() + WORKERS_DONE_LIMIT_MS
-    repeat while doneCount < workersStarted
-        if getms() - waitLimit > 0                      ' signed difference, so a wrap of the millisecond count is harmless
-            quit
-        waitms(DONE_POLL_MS)
-    DEBUG("* Let's see what happened")
-
-    utils.startTest(@"Workers finished within the time limit")
-    utils.evaluateSingleValue(doneCount, @"workers done", workersStarted)
-
-    DEBUG("*  after waiting on COGs to finish writing")
-    totalFiles := 0
-    repeat cogIdx from 0 TO 7
-        totalFiles += BYTE[@fileCountAr][cogIdx]
-    ' debug(" - found ", udec(totalFiles), " expected 16!")
-    utils.startTest(@"Check Cogs wrote All files")
-    utils.evaluateSingleValue(totalFiles, @"file written count", 16)
-
-    utils.showFiles()
+    runCogWrites()
 
     ' ---------------------------------------------------------------------
     ' TEST SCENARIO 2: read/write tests by all cogs individually but at same time
@@ -183,15 +216,195 @@ PUB go() | cogIdx, totalFiles, status, workerCog, workersStarted, waitLimit
     utils.ShowTestEndCounts()
     utils.ShowMultiCogTestResult(@"RT_read_write_8cog_tests")
 
-CON ' ---- file tests ---
+CON ' ---- The Plan ----
 
-PRI genTwoFiles(pByteFileCountAr) | myId, delayMS, fType1, fType2, status
+PRI draw(cogNumber, slot, salt, limit) : drawn
+' Draw a number from the seeded generator: a function of the seed and of the cog, the file and the quantity asked for, so that every cog draws the same number for the same question.
+
+' @param cogNumber - the cog the file is for
+' @param slot - the number of the file among the cog's files
+' @param salt - which quantity of the file is being drawn
+' @param limit - the number returned is below this
+' @returns drawn - a number from 0 through limit - 1
+
+    drawn := (DRAW_SEED + cogNumber * DRAW_COG_MIX + slot * DRAW_SLOT_MIX + salt * DRAW_SALT_MIX) * DRAW_MULTIPLIER + DRAW_INCREMENT
+    drawn := ((drawn >> DRAW_SHIFT) & DRAW_MASK) +// limit
+
+PRI planFiles() | cogIdx, slotIdx
+' Work out the kind, the values, the length, the seed and the name of every file of the first scenario, before any cog starts.
+
+' Local Variables:
+' @local cogIdx - the cog the file is for
+' @local slotIdx - the number of the file among the cog's files
+
+    cogIdx := -1
+    repeat while ++cogIdx < COG_COUNT
+        slotIdx := -1
+        repeat while ++slotIdx < FILES_PER_COG
+            planFile(cogIdx, slotIdx)
+
+PRI planFile(cogNumber, slot) | fileIdx, fileType, pName
+' Work out one file: its kind turns through the five kinds so that every kind is written, its values and so its length are drawn.
+
+' @param cogNumber - the cog the file is for
+' @param slot - the number of the file among the cog's files
+
+' Local Variables:
+' @local fileIdx - the file's number among all the files
+' @local fileType - the kind of the file
+' @local pName - address of the name of the file
+
+    fileIdx := cogNumber * FILES_PER_COG + slot
+    fileType := fileIdx +// FILE_TYPE_COUNT
+    fileKind[fileIdx] := fileType
+    fileSeed[fileIdx] := SEED_BASE + fileIdx
+    case fileType
+        TYPE_BYTES:
+            fileElems[fileIdx] := 1 + draw(cogNumber, slot, SALT_COUNT, MAX_BYTE_COUNT)
+            fileBytes[fileIdx] := fileElems[fileIdx]
+        TYPE_WORDS:
+            fileElems[fileIdx] := 1 + draw(cogNumber, slot, SALT_COUNT, MAX_WORD_COUNT)
+            fileBytes[fileIdx] := fileElems[fileIdx] * WORD_BYTES
+        TYPE_LONGS:
+            fileElems[fileIdx] := 1 + draw(cogNumber, slot, SALT_COUNT, MAX_LONG_COUNT)
+            fileBytes[fileIdx] := fileElems[fileIdx] * LONG_BYTES
+        TYPE_STRINGS:
+            fileElems[fileIdx] := 1 + draw(cogNumber, slot, SALT_COUNT, MAX_STRING_COUNT)
+            fileBytes[fileIdx] := stringsEnd(fileSeed[fileIdx], fileElems[fileIdx])
+        TYPE_RECORDS:
+            fileElems[fileIdx] := 1 + draw(cogNumber, slot, SALT_COUNT, MAX_RECORD_COUNT)
+            fileBytes[fileIdx] := fileElems[fileIdx] * RECORD_LEN
+    pName := @fileNames[fileIdx * NAME_BYTES]
+    BYTE[pName][0] := typeLetters[fileType * 2]
+    BYTE[pName][1] := typeLetters[fileType * 2 + 1]
+    BYTE[pName][2] := "-"
+    BYTE[pName][3] := "0" + cogNumber
+    BYTE[pName][4] := "-"
+    BYTE[pName][5] := "0" + slot
+    strcopy(@BYTE[pName][6], @".bin", NAME_BYTES - 6)
+
+PRI stringsEnd(seed, stringCount) : endOffset | stringIdx
+' Give the length of the pattern of a seed up to and including its stringCount-th zero byte: the length of a file of that many strings.
+
+' @param seed - the seed of the pattern
+' @param stringCount - the strings the file holds
+' @returns endOffset - the offset just after the last string's terminator
+
+' Local Variables:
+' @local stringIdx - the string being measured
+
+    endOffset := FILE_START
+    stringIdx := -1
+    repeat while ++stringIdx < stringCount
+        repeat while audit.patternByte(endOffset++, seed) <> 0  ' ..to the zero that ends the string, which is part of it
+
+PRI buildString(pBuffer, position, seed) : stringBytes | byteValue
+' Copy the pattern of a seed from a file offset to its next zero byte, that byte included: one string of a string file, with its terminator.
+
+' @param pBuffer - address of a buffer of STRING_BUF bytes
+' @param position - the file offset the string starts at
+' @param seed - the seed of the pattern
+' @returns stringBytes - bytes of the string, with its terminator
+
+' Local Variables:
+' @local byteValue - the byte of the pattern copied
+
+    stringBytes := 0
+    repeat
+        byteValue := audit.patternByte(position + stringBytes, seed)
+        BYTE[pBuffer][stringBytes++] := byteValue
+    until byteValue == 0
+
+CON ' ---- Scenario 1: Every Cog Writes Files ----
+
+PRI waitForCount(pCount, target, limitMs, pollMs) | waitLimit
+' Wait until the LONG at pCount reaches target, or until limitMs have passed, looking at the count every pollMs.
+
+' @param pCount - address of the LONG that counts the finished cogs
+' @param target - count to wait for
+' @param limitMs - milliseconds to wait at most
+' @param pollMs - pause between looks at the count
+
+' Local Variables:
+' @local waitLimit - time at which the wait ends
+
+    waitLimit := getms() + limitMs
+    repeat while LONG[pCount] < target
+        if getms() - waitLimit > 0                      ' signed difference, so a wrap of the millisecond count is harmless
+            quit
+        waitms(pollMs)
+
+PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined
+' Start the workers, write the main cog's own files, wait for the workers, then audit the flash at the join, all inside one audit that is open from before the first cog starts to after the last has stopped. Each cog read its files back itself.
+
+' Local Variables:
+' @local cogIdx - number of the worker being started
+' @local workerCog - cog the worker started in, negative when none was free
+' @local workersStarted - workers that started
+' @local totalFiles - files the cogs say they wrote
+' @local bJoined - TRUE when every worker that started has finished
+
+    DEBUG("  ")
+    DEBUG("* starting COGs")
+    audit.auditBegin()                                  ' the flash as it is before any cog writes
+    workersStarted := 0
+    repeat cogIdx from 0 TO WORKER_COUNT - 1
+        workerCog := cogspin(NEWCOG, genTwoFiles(), @stack[cogIdx * STACK_SIZE_PER_COG])
+        if workerCog >= 0
+            workersStarted++
+
+    DEBUG("* writing own files")
+    genTwoFiles()                                       ' the main cog gets to write two files too
+
+    DEBUG("  ")
+    DEBUG("* ------ waiting for ", udec_(workersStarted), " workers... ------")
+    waitForCount(@doneCount, workersStarted, WORKERS_DONE_LIMIT_MS, DONE_POLL_MS)
+    DEBUG("* Let's see what happened")
+
+    utils.startTest(@"Workers finished within the time limit")
+    utils.evaluateSingleValue(doneCount, @"workers done", workersStarted)
+    bJoined := doneCount == workersStarted
+
+    DEBUG("*  after waiting on COGs to finish writing")
+    totalFiles := NO_COUNT
+    repeat cogIdx from 0 TO COG_COUNT - 1
+        totalFiles += BYTE[@fileCountAr][cogIdx]
+    utils.startTest(@"Check Cogs wrote All files")
+    utils.evaluateSingleValue(totalFiles, @"file written count", FILE_COUNT)
+
+    utils.startTest(@"At the join every cog's files are on the flash exactly as written and nothing else changed")
+    utils.evaluateSubValue(bJoined, @"every worker finished, so no cog holds the driver's lock", TRUE)
+    if bJoined
+        declareFiles()
+        audit.expectMovedAny()                          ' the cogs' allocations pick blocks at random, so the moves are not counted
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the files of the cogs and the moves their allocations made, exactly and only", TRUE)
+        utils.startTest(@"the flash is whole and an unmount() and a mount() change no byte: auditGroupEnd()")
+        utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI declareFiles() | fileIdx
+' Declare to the audit every file the plan says the cogs wrote: new, with its seed and its length.
+
+' Local Variables:
+' @local fileIdx - the file declared
+
+    fileIdx := -1
+    repeat while ++fileIdx < FILE_COUNT
+        audit.expectNewFile(@fileNames[fileIdx * NAME_BYTES], fileSeed[fileIdx], fileBytes[fileIdx])
+
+PRI genTwoFiles() | myId, delayMS, slot, status
+' Run in a cog: wait a random time, mount, then write this cog's files and count them.
+
+' Local Variables:
+' @local myId - cog ID of this cog
+' @local delayMS - time this cog waits before it starts
+' @local slot - the file being written
+' @local status - what mount() returned
 
     myId := COGID()
     delayMS := utils.randomBelow(MAX_START_DELAY_MS)
     DEBUG("   ")
     DEBUG(" ----------------------- ")
-    DEBUG("* Cog #", udec_(myId), " starting after ", udec(delayMS), "ms")
+    DEBUG("* Cog #", udec_(myId), " starting after ", udec_(delayMS), "ms")
     waitms(delayMS)
 
     DEBUG("* Mounting the FLASH")
@@ -199,208 +412,361 @@ PRI genTwoFiles(pByteFileCountAr) | myId, delayMS, fType1, fType2, status
     status := flash.mount()
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
-    utils.startTestGroup(@"Cog write file #1")
-    fType1 := utils.randomBelow(FILE_TYPE_COUNT)
-    writeAndVerifyATestFile(fType1, myId)
-    BYTE[pByteFileCountAr][myId]++
+    repeat slot from 0 TO FILES_PER_COG - 1
+        utils.startTestGroup(@"Cog writes a file")
+        writeTestFile(myId, slot)
+        BYTE[@fileCountAr][myId]++
 
-    utils.startTestGroup(@"Cog write file #2")
-    fType2 := utils.randomBelow(FILE_TYPE_COUNT)
-    writeAndVerifyATestFile(fType2, myId)
-    BYTE[pByteFileCountAr][myId]++
-
-    if myId <> 0
+    if myId <> MAIN_COG
         utils.ShowTestEndCounts()
 
     DEBUG("   ")
     DEBUG("* Cog #", udec_(myId), " DONE")
 
-    if myId <> 0                                        ' a worker's counts are final, so tell the main cog
+    if myId <> MAIN_COG                                 ' a worker's counts are final, so tell the main cog
         repeat while LOCKTRY(doneLock) == 0
         doneCount++
         LOCKREL(doneLock)
 
-PRI testWriteRecords(pFilename, recordCount) | handle, status, testValue, writeLength, recordNbr, expectedFileSize, expectedFileBlocks, sizeUnused, allocatedFileSize
-' ----------------------------------
-' TEST
-'  open file for write
-'  ensure returns SUCCESS
+PRI writeTestFile(cogNumber, slot) | fileIdx, handle, status, bWritten, bFileOk
+' Open one file of the plan with "w", write its values and close it, as one test, then read it back with the calls that name its values, as a second; the other cogs go on writing meanwhile.
 
-    DEBUG("- testWriteRecords(", zstr_(pFilename), ", ", udec_(recordCount), ")")
-    utils.startTest(@"Open File for write")
-    handle, status := utils.openWaitOnHandle(pFilename, "w")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    utils.startTest(@"validate handle")
-    utils.evaluateHandle(handle, @"open(,'w')")
-    if handle >= utils.FIRST_HANDLE
-        repeat while LOCKTRY(bufferLock) == 0                                   ' lock for exlusive use
-
-        utils.startTest(@"Write N Records")
-        utils.setCheckCountPerTest(2)
-        status := flash.SUCCESS
-        repeat recordNbr from 1 TO recordCount
-            testValue := COGID() << 8 + ($40 + recordNbr)                       ' A, B, C, etc.
-            recordId := recordNbr
-            wordfill(@recordData, testValue, RECORD_DATA_LEN/2)
-            recordCRC := utils.record_crc(@record, RECORD_LEN)
-            ' debug("* write rcd #", udec_(recordNbr), " of 10")
-            ' utils.dbgMemDump(@"Record", @record, RECORD_LEN)
-            writeLength := flash.write(handle, @record, RECORD_LEN)
-            utils.evaluateSubValue(writeLength, @"write()", RECORD_LEN)
-            status := flash.error()
-            utils.evaluateSubStatus(status, @"write()", flash.SUCCESS)
-
-        utils.startTest(@"ensure no errors on Record writes")
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-        '  dump commit chain
-        utils.showPendingCommitChain(handle)
-
-        '  close file
-        utils.startTest(@"Close written file")
-        status := utils.closeHandle(handle)
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-        LOCKREL(bufferLock)                                                     ' release the lock, we're done with it
-
-        expectedFileSize := recordCount * RECORD_LEN
-
-        expectedFileBlocks := utils.blockCountForFileSize(expectedFileSize)
-
-        '  get single file stats and verify against expectation
-        utils.startTest(@"Ensure expected file stats")
-        utils.evaluateFileStats(pFilename, expectedFileBlocks, expectedFileSize)
-
-        utils.startTest(@"Ensure expected unused bytes stats")
-        sizeUnused := flash.file_size_unused(pFilename)
-
-        expectedFileSize := recordCount * RECORD_LEN
-        allocatedFileSize := flash.BYTES_IN_HEAD_BLOCK
-        if expectedFileBlocks > 2
-            allocatedFileSize += (flash.BYTES_IN_BODY_BLOCK * 2)
-        elseif expectedFileBlocks > 1
-            allocatedFileSize += flash.BYTES_IN_BODY_BLOCK
-        utils.evaluateSingleValue(sizeUnused, @"file_size_unused()", allocatedFileSize - expectedFileSize)
-
-        utils.startTest(@"Ensure no error on size unused call")
-        status := flash.error()
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-PRI testVerifyRecords(pFilename, recordCount) | handle, status, recordNbr, rdLength, calcCRC
-'  open file for read
-
-    utils.startTest(@"Open File for read")
-    handle, status := utils.openWaitOnHandle(pFilename, "r")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    '    seek to various locations and read longs validating for correct value
-
-    utils.startTest(@"validate handle")
-    utils.evaluateHandle(handle, @"open(,'r')")
-    if handle >= utils.FIRST_HANDLE
-        repeat while LOCKTRY(bufferLock) == 0           ' lock for exlusive use
-
-        dumpRecords(pFilename, handle, recordCount)
-
-        utils.startTest(@"read expected N RECORDs")
-        utils.setCheckCountPerTest(3)
-        repeat recordNbr from 1 TO recordCount
-            rdLength := flash.read(handle, @record, RECORD_LEN)
-            ' ensure length is same as expected
-            utils.evaluateSubValue(rdLength, @"read()", RECORD_LEN)
-            ' ensure record ID is same as expected
-            utils.evaluateSubValue(recordId, @"recordId", recordNbr)
-            ' ensure record CRC is same as expected
-            calcCRC := utils.record_crc(@record, RECORD_LEN)
-            utils.evaluateSubValue(calcCRC, @"recordCRC", recordCRC)
-            ' IF WE HAVE a CRC error then show buffers!
-            if calcCRC <> recordCRC
-                utils.dumpBlocksAtSplice(pFilename, recordNbr - 1, @record, RECORD_LEN, utils.RCD_DUMP_BYTES, utils.SPLICE_DUMP_BYTES)
-            if rdLength <> RECORD_LEN
-                DEBUG("- ABORT bad rcd length")
-                status := flash.error()
-                quit
-
-        utils.startTest(@"ensure no errors on read RECORDs")
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-        '  read past end of file to verify read returns error
-        utils.startTest(@"BAD: read one more Record than written")
-        utils.setCheckCountPerTest(2)
-        rdLength := flash.read(handle, @record, RECORD_LEN)
-        utils.evaluateSubValue(rdLength, @"read()", 0)
-        status := flash.error()
-        utils.evaluateSubStatus(status, @"read()", flash.E_END_OF_FILE)
-
-        '  close file
-        utils.startTest(@"Close read file")
-        status := utils.closeHandle(handle)
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-        LOCKREL(bufferLock)                             ' release the lock, we're done with it
-
-        utils.showFiles()
-
-CON ' ---- string stress run ---
-
-PRI runStringStress() | cogIdx, workerCog, workersStarted, waitLimit, worstTicks, ticksPerMicro
-' Run the string stress run on every cog at once: each cog writes its own file with wr_str(), reads it back with rd_str()
-' and times every call, then show the longest call any cog made, the worst lock wait observed.
+' @param cogNumber - the cog writing
+' @param slot - the number of the file among the cog's files
 
 ' Local Variables:
-' @local cogIdx - number of the worker being started, or of the cog whose longest call is compared
+' @local fileIdx - the file's number among all the files
+' @local handle - handle of the file
+' @local status - what close() returned
+' @local bWritten - TRUE when every value was written
+' @local bFileOk - TRUE when the file was written and closed
+
+    fileIdx := cogNumber * FILES_PER_COG + slot
+    DEBUG("- write ", zstr_(@fileNames[fileIdx * NAME_BYTES]), ": ", udec_(fileBytes[fileIdx]), " bytes of seed ", udec_(fileSeed[fileIdx]))
+    utils.startTest(@"Open a file for write, write its values and close it")
+    handle, status := utils.openWaitOnHandle(@fileNames[fileIdx * NAME_BYTES], "w")
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+    bFileOk := FALSE
+    if handle >= utils.FIRST_HANDLE
+        bWritten := writeValues(handle, fileIdx, cogNumber)
+        utils.evaluateSubValue(bWritten, @"every value is written", TRUE)
+        status := flash.close(handle)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        bFileOk := bWritten AND status == flash.SUCCESS
+    utils.startTest(@"Read the file back and compare every value with the pattern of its seed")
+    utils.evaluateSubValue(bFileOk,@"the file was written and closed", TRUE)
+    utils.evaluateSubValue(verifyFile(fileIdx), @"every value read is the value written", TRUE)
+
+PRI writeValues(handle, fileIdx, cogNumber) : bWritten | position, valueIdx, status, valueBytes, pString, pRecord
+' Write the values of a file, one call for each.
+
+' @param handle - handle of the file
+' @param fileIdx - the file's number among all the files
+' @param cogNumber - the cog writing, which owns the buffers used
+' @returns bWritten - TRUE when every call returned SUCCESS
+
+' Local Variables:
+' @local position - the file offset the next value is written at
+' @local valueIdx - the value being written
+' @local status - what the call returned
+' @local valueBytes - bytes of the value
+' @local pString - address of the string buffer of this cog
+' @local pRecord - address of the record buffer of this cog
+
+    bWritten := TRUE
+    position := FILE_START
+    pString := @stringBuf[cogNumber * STRING_BUF]
+    pRecord := @recordBuf[cogNumber * RECORD_LEN]
+    valueIdx := -1
+    repeat while ++valueIdx < fileElems[fileIdx]
+        case fileKind[fileIdx]
+            TYPE_BYTES:
+                valueBytes := 1
+            TYPE_WORDS:
+                valueBytes := WORD_BYTES
+            TYPE_LONGS:
+                valueBytes := LONG_BYTES
+            TYPE_STRINGS:
+                valueBytes := buildString(pString, position, fileSeed[fileIdx])
+            TYPE_RECORDS:
+                valueBytes := RECORD_LEN
+                audit.patternFill(pRecord, position, RECORD_LEN, fileSeed[fileIdx])
+        case fileKind[fileIdx]
+            TYPE_BYTES:
+                status := flash.wr_byte(handle, audit.patternByte(position, fileSeed[fileIdx]))
+            TYPE_WORDS:
+                status := flash.wr_word(handle, audit.patternValue(position, WORD_BYTES, fileSeed[fileIdx]))
+            TYPE_LONGS:
+                status := flash.wr_long(handle, audit.patternValue(position, LONG_BYTES, fileSeed[fileIdx]))
+            TYPE_STRINGS:
+                status := flash.wr_str(handle, pString)
+            TYPE_RECORDS:
+                status := flash.write(handle, pRecord, RECORD_LEN) == RECORD_LEN ? flash.SUCCESS : flash.error()
+        if status <> flash.SUCCESS
+            bWritten := FALSE
+            quit
+        position += valueBytes
+
+PRI verifyFile(fileIdx) : bGood | handle, position, valueIdx, badCount, valueBytes, pString, pRecord, readLength, closeStatus, pName
+' Open a file with "r", read its values with the calls that name them, count the values that differ from the regenerated pattern, then read once more past the end, which must give E_END_OF_FILE.
+
+' @param fileIdx - the file's number among all the files
+' @returns bGood - TRUE when its length, every value, the end of file and the close are right
+
+' Local Variables:
+' @local handle - handle of the file
+' @local position - the file offset the next value is read from
+' @local valueIdx - the value being read
+' @local badCount - values that differ
+' @local valueBytes - bytes of the value
+' @local pString - address of the string buffer of the calling cog
+' @local pRecord - address of the record buffer of the calling cog
+' @local readLength - what the read returned
+' @local closeStatus - what close() returned
+' @local pName - address of the name of the file
+
+    pName := @fileNames[fileIdx * NAME_BYTES]
+    pString := @stringBuf[COGID() * STRING_BUF]
+    pRecord := @recordBuf[COGID() * RECORD_LEN]
+    bGood := flash.file_size(pName) == fileBytes[fileIdx]
+    handle := flash.open(pName, flash.FILEMODE_READ)
+    if audit.isUsableHandle(handle)
+        position := FILE_START
+        badCount := NO_COUNT
+        valueIdx := -1
+        repeat while ++valueIdx < fileElems[fileIdx]
+            case fileKind[fileIdx]
+                TYPE_BYTES:
+                    valueBytes := 1
+                    if flash.rd_byte(handle) <> audit.patternByte(position, fileSeed[fileIdx])
+                        badCount++
+                TYPE_WORDS:
+                    valueBytes := WORD_BYTES
+                    if flash.rd_word(handle) <> audit.patternValue(position, WORD_BYTES, fileSeed[fileIdx])
+                        badCount++
+                TYPE_LONGS:
+                    valueBytes := LONG_BYTES
+                    if flash.rd_long(handle) <> audit.patternValue(position, LONG_BYTES, fileSeed[fileIdx])
+                        badCount++
+                TYPE_STRINGS:
+                    valueBytes := buildString(pString, position, fileSeed[fileIdx])
+                    readLength := flash.rd_str(handle, @readStrBuf[COGID() * STRING_BUF], STRING_BUF)
+                    if readLength <> valueBytes - 1 OR NOT strcomp(@readStrBuf[COGID() * STRING_BUF], pString)
+                        badCount++
+                TYPE_RECORDS:
+                    valueBytes := RECORD_LEN
+                    audit.patternFill(pString, position, RECORD_LEN, fileSeed[fileIdx])
+                    readLength := flash.read(handle, pRecord, RECORD_LEN)
+                    if readLength <> RECORD_LEN OR audit.firstMismatch(pRecord, pString, RECORD_LEN) <> audit.AUDIT_NO_MISMATCH
+                        badCount++
+            position += valueBytes
+        readLength := flash.read(handle, pRecord, 1)
+        bGood := bGood AND badCount == NO_COUNT AND readLength == NO_COUNT AND flash.error() == flash.E_END_OF_FILE
+        closeStatus := flash.close(handle)
+        bGood := bGood AND closeStatus == flash.SUCCESS
+    else
+        bGood := FALSE
+
+CON ' ---- Scenario 2: String Stress Run ----
+
+PRI runStringStress() | cogIdx, bJoined
+' Run the string stress run: every cog writes its file with wr_str() and reads it back with rd_str(), all eight at once, and the flash is audited once at the join. Then show the longest call any cog made, the worst lock wait observed.
+
+' Local Variables:
+' @local cogIdx - number of the cog whose file is declared
+' @local bJoined - TRUE when every cog finished
+
+    longfill(@worstWait, NO_WORST, COG_COUNT)
+    cogIdx := -1
+    repeat while ++cogIdx < COG_COUNT
+        stressBytes[cogIdx] := stringsEnd(STRESS_SEED_BASE + cogIdx, STRESS_STRINGS)
+
+    utils.startTestGroup(@"String stress run: every cog writes and reads strings at once, audited at the join")
+    audit.auditBegin()
+    bJoined := runStressRun()
+    utils.startTest(@"At the join every cog's string file is on the flash exactly as written and nothing else changed")
+    utils.evaluateSubValue(bJoined, @"every worker finished, so no cog holds the driver's lock", TRUE)
+    if bJoined
+        repeat cogIdx from 0 TO COG_COUNT - 1
+            audit.expectNewFile(@stressNames[cogIdx * STRESS_NAME_LEN], STRESS_SEED_BASE + cogIdx, stressBytes[cogIdx])
+        audit.expectMovedAny()                          ' the cogs' allocations pick blocks at random, so the moves are not counted
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the string files of the cogs and the moves their allocations made, exactly and only", TRUE)
+        utils.startTest(@"the flash is whole and an unmount() and a mount() change no byte: auditGroupEnd()")
+        utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+    showWorstWait()
+
+PRI runStressRun() : bJoined | cogIdx, workerCog, workersStarted
+' Run the stress run on every cog at once: start the workers, release every cog together once they are ready, run the main cog's own part, and wait for the workers.
+
+' @returns bJoined - TRUE when every worker started and finished within the time limits
+
+' Local Variables:
+' @local cogIdx - number of the worker being started
 ' @local workerCog - cog the worker started in, negative when none was free
 ' @local workersStarted - workers that started
-' @local waitLimit - time at which the wait being made ends
-' @local worstTicks - longest call of any cog, in clock ticks
-' @local ticksPerMicro - clock ticks in one microsecond at the running clock frequency
 
     DEBUG("  ")
     DEBUG("* starting COGs for the string stress run")
     stressStart := FALSE
     stressReady := 0
     stressDone := 0
-    longfill(@worstWait, 0, COG_COUNT)
     workersStarted := 0
-    repeat WORKER_COUNT with cogIdx
+    repeat cogIdx from 0 TO WORKER_COUNT - 1
         workerCog := cogspin(NEWCOG, stressWorker(), @stressStack[cogIdx * STACK_SIZE_PER_COG])
         if workerCog >= 0
             workersStarted++
 
-    waitLimit := getms() + STRESS_START_LIMIT_MS
-    repeat while stressReady < workersStarted
-        if getms() - waitLimit > 0                      ' signed difference, so a wrap of the millisecond count is harmless
-            quit
-        waitms(STRESS_POLL_MS)
+    waitForCount(@stressReady, workersStarted, STRESS_START_LIMIT_MS, STRESS_POLL_MS)
     stressStart := TRUE                                 ' every cog of the run begins together
 
-    stressStrings()                                     ' the main cog writes and reads its own file too
+    stressStrings()                                     ' the main cog runs its own part too
 
-    waitLimit := getms() + STRESS_DONE_LIMIT_MS
-    repeat while stressDone < workersStarted
-        if getms() - waitLimit > 0
-            quit
-        waitms(STRESS_POLL_MS)
+    waitForCount(@stressDone, workersStarted, STRESS_DONE_LIMIT_MS, STRESS_POLL_MS)
 
     utils.startTest(@"Every worker of the string stress run started")
     utils.evaluateSingleValue(workersStarted, @"stress workers started", WORKER_COUNT)
-    utils.startTest(@"Every worker finished the string stress run within the time limit")
+    utils.startTest(@"Every worker finished its part of the string stress run within the time limit")
     utils.evaluateSingleValue(stressDone, @"stress workers done", workersStarted)
+    bJoined := workersStarted == WORKER_COUNT AND stressDone == workersStarted
 
-    worstTicks := 0
+PRI showWorstWait() | cogIdx, worstTicks, ticksPerMicro
+' Show the longest call any cog made, the worst lock wait observed.
+
+' Local Variables:
+' @local cogIdx - number of the cog whose longest call is compared
+' @local worstTicks - longest call of any cog, in clock ticks
+' @local ticksPerMicro - clock ticks in one microsecond at the running clock frequency
+
+    worstTicks := NO_WORST
     repeat COG_COUNT with cogIdx
         if worstWait[cogIdx] +> worstTicks              ' unsigned: a tick count above POSX is still a count
             worstTicks := worstWait[cogIdx]
     ticksPerMicro := clkfreq +/ MICROS_PER_SECOND
     DEBUG("* string stress run: worst lock wait observed (one wr_str() or rd_str() call) ", udec_(worstTicks), " ticks = ", udec_(worstTicks +/ ticksPerMicro), " us at ", udec_(clkfreq), " Hz")
 
-CON ' ---- name race ---
+PRI stressWorker()
+' Run in its own cog: report ready, wait for the main cog's release, run this cog's part of the run, then report done.
 
-PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, waitLimit, bChildFirst, bChildWon, winners, pLoserResult, expectedCode
+    repeat while LOCKTRY(doneLock) == 0
+    stressReady++
+    LOCKREL(doneLock)
+    repeat until stressStart
+    stressStrings()
+    utils.ShowTestEndCounts()
+    repeat while LOCKTRY(doneLock) == 0
+    stressDone++
+    LOCKREL(doneLock)
+
+PRI stressStrings() | myId, pName
+' Run this cog's part of the stress run: write its string file, then read it back.
+
+' Local Variables:
+' @local myId - cog ID of this cog, the index of its file, buffers and longest call
+' @local pName - address of the name of this cog's file
+
+    myId := COGID()
+    pName := @stressNames[myId * STRESS_NAME_LEN]
+    strcopy(pName, @stressTemplate, STRESS_NAME_LEN - 1)
+    BYTE[pName][STRESS_NAME_DIGIT] := "0" + myId
+    stressWrite(myId, pName)
+    stressRead(myId, pName)
+
+PRI stressWrite(myId, pName) | pWrite, handle, status, strIdx, position, stringBytes, badCount, startTicks
+' Write STRESS_STRINGS strings to this cog's own file with wr_str(), timing every call, then close it.
+
+' @param myId - cog ID of this cog
+' @param pName - address of the name of this cog's file
+
+' Local Variables:
+' @local pWrite - address of the string written
+' @local handle - handle of the file
+' @local status - what open, wr_str() and close returned
+' @local strIdx - number of the string
+' @local position - the file offset the string is written at
+' @local stringBytes - bytes of the string, with its terminator
+' @local badCount - calls that did not do what they should
+' @local startTicks - getct() just before the call being timed
+
+    pWrite := @stringBuf[myId * STRING_BUF]
+    utils.startTestGroup(@"String stress run: every cog writes strings at once")
+    utils.startTest(@"Open string file for write")
+    handle, status := utils.openWaitOnHandle(pName, "w")
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(@"wr_str() of every string")
+        badCount := NO_COUNT
+        position := FILE_START
+        repeat strIdx from 0 TO STRESS_STRINGS - 1
+            stringBytes := buildString(pWrite, position, STRESS_SEED_BASE + myId)
+            startTicks := GETCT()
+            status := flash.wr_str(handle, pWrite)
+            noteWait(myId, GETCT() - startTicks)
+            if status <> flash.SUCCESS
+                badCount++
+            position += stringBytes
+        utils.evaluateSingleValue(badCount, @"wr_str() calls that failed", NO_COUNT)
+        utils.startTest(@"Close written string file")
+        status := flash.close(handle)
+        utils.evaluateResultNegError(status, flash.SUCCESS)
+
+PRI stressRead(myId, pName) | pWrite, pRead, handle, status, strIdx, position, stringBytes, badCount, startTicks, readLength
+' Read this cog's string file back with rd_str(), timing every call, and compare every string with the pattern it was written from.
+
+' @param myId - cog ID of this cog
+' @param pName - address of the name of this cog's file
+
+' Local Variables:
+' @local pWrite - address of the string expected back
+' @local pRead - address of the string read
+' @local handle - handle of the file
+' @local status - what open and close returned
+' @local strIdx - number of the string
+' @local position - the file offset the string is read from
+' @local stringBytes - bytes of the string expected, with its terminator
+' @local badCount - calls that did not do what they should
+' @local startTicks - getct() just before the call being timed
+' @local readLength - what rd_str() returned
+
+    pWrite := @stringBuf[myId * STRING_BUF]
+    pRead := @readStrBuf[myId * STRING_BUF]
+    utils.startTestGroup(@"String stress run: every cog reads strings at once")
+    utils.startTest(@"Open string file for read")
+    handle, status := utils.openWaitOnHandle(pName, "r")
+    utils.evaluateResultNegError(status, flash.SUCCESS)
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(@"rd_str() of every string returns it whole")
+        badCount := NO_COUNT
+        position := FILE_START
+        repeat strIdx from 0 TO STRESS_STRINGS - 1
+            stringBytes := buildString(pWrite, position, STRESS_SEED_BASE + myId)
+            startTicks := GETCT()
+            readLength := flash.rd_str(handle, pRead, STRING_BUF)
+            noteWait(myId, GETCT() - startTicks)
+            if flash.error() <> flash.SUCCESS OR readLength <> stringBytes - 1 OR NOT strcomp(pRead, pWrite)
+                badCount++
+            position += stringBytes
+        utils.evaluateSingleValue(badCount, @"rd_str() calls that did not return the string written", NO_COUNT)
+        utils.startTest(@"Close read string file")
+        status := flash.close(handle)
+        utils.evaluateResultNegError(status, flash.SUCCESS)
+
+PRI noteWait(myId, elapsedTicks)
+' Keep the longest call of a cog.
+
+' @param myId - cog ID of the cog that made the call
+' @param elapsedTicks - clock ticks the call took, getct() after less getct() before
+
+    if elapsedTicks +> worstWait[myId]                  ' unsigned: a tick count above POSX is still a count
+        worstWait[myId] := elapsedTicks
+
+CON ' ---- Scenario 3: Name Race ----
+
+PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, bChildFirst, bChildWon, winners, pLoserResult, expectedCode, bJoined
 ' Race two cogs for a name and a name under it: both cogs open their name for writing together, and neither writes or closes
 ' before both have tried. A name is a file or a folder, never both, so exactly one open succeeds and the other is refused:
 ' E_NOT_A_DIR for the name under the other, E_NOT_A_FILE for the name the other lies under. Each round starts the cogs in
-' the other order.
+' the other order. At the join the main cog writes a file through the handle of the winner and closes it, and the audit of
+' the round shows that file, and nothing else, on the flash.
 
 ' Local Variables:
 ' @local roundIdx - number of the round
@@ -408,22 +774,21 @@ PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, waitLim
 ' @local slot - which of the two names the cog being started opens
 ' @local workerCog - cog the worker started in, negative when none was free
 ' @local workersStarted - workers that started in the round
-' @local waitLimit - time at which the wait being made ends
 ' @local bChildFirst - TRUE when the cog of the name under the other starts first
 ' @local bChildWon - TRUE when the cog of the name under the other opened its name
 ' @local winners - cogs whose open returned a handle
 ' @local pLoserResult - address of the result of the cog that did not open its name
 ' @local expectedCode - the code the refused cog must have been given
+' @local bJoined - TRUE when both cogs finished their open
 
-    utils.setCheckCountPerTest(RACE_CHECKS)
-    flash.delete(@raceChildName)                        ' no file of either name is left from an earlier run
-    flash.delete(@raceParentName)
+    utils.startTestGroup(@"Name race: two cogs open a name and a name under it, audited at each join")
     repeat RACE_ROUNDS with roundIdx
         bChildFirst := (roundIdx & 1) == 0
         raceStart := FALSE
         raceReady := 0
         raceDone := 0
         longfill(@raceResult, NO_RESULT, RACE_SLOTS)
+        audit.auditBegin()                              ' the flash before the cogs start
 
         workersStarted := 0
         repeat RACE_SLOTS with startIdx
@@ -432,18 +797,11 @@ PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, waitLim
             if workerCog >= 0
                 workersStarted++
 
-        waitLimit := getms() + RACE_START_LIMIT_MS
-        repeat while raceReady < workersStarted
-            if getms() - waitLimit > 0                  ' signed difference, so a wrap of the millisecond count is harmless
-                quit
-            waitms(RACE_POLL_MS)
+        waitForCount(@raceReady, workersStarted, RACE_START_LIMIT_MS, RACE_POLL_MS)
         raceStart := TRUE                               ' both cogs open together
 
-        waitLimit := getms() + RACE_DONE_LIMIT_MS
-        repeat while raceDone < workersStarted
-            if getms() - waitLimit > 0
-                quit
-            waitms(RACE_POLL_MS)
+        waitForCount(@raceDone, workersStarted, RACE_DONE_LIMIT_MS, RACE_POLL_MS)
+        bJoined := workersStarted == RACE_SLOTS AND raceDone == workersStarted
 
         if bChildFirst
             utils.startTest(@"Two cogs open race/x and race together, the cog of race/x started first: exactly one opens")
@@ -463,13 +821,66 @@ PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, waitLim
         utils.evaluateSubValue(workersStarted, @"cogs that started", RACE_SLOTS)
         utils.evaluateSubValue(winners, @"cogs whose open returned a handle", 1)
         utils.evaluateSubStatus(LONG[pLoserResult], @"the open of the other cog", expectedCode)
+        if bJoined AND winners == 1
+            raceJoin(roundIdx, bChildWon)
+        else
+            utils.evaluateSubValue(bJoined, @"both cogs finished their open, so no cog holds the driver's lock", TRUE)
+            repeat RACE_SLOTS with slot                 ' the round is not audited: give back what the cogs opened
+                if raceResult[slot] >= utils.FIRST_HANDLE
+                    flash.close(raceResult[slot])
 
-        repeat RACE_SLOTS with slot                     ' neither cog wrote: closing the handle that opened leaves no file
-            if raceResult[slot] >= utils.FIRST_HANDLE
-                flash.close(raceResult[slot])
-        utils.evaluateSubValue(flash.exists(@raceChildName) OR flash.exists(@raceParentName), @"a file of either name is left", FALSE)
-        flash.delete(@raceChildName)
-        flash.delete(@raceParentName)
+PRI raceJoin(roundIdx, bChildWon) | winnerSlot, pWinnerName, pLoserName, bWritten, status
+' At the join of a round: the main cog writes a file through the handle the winner got and closes it, in the audit that began before the cogs started; then the loser's name has no file, the winner's file reads back, and its delete is audited.
+
+' @param roundIdx - number of the round
+' @param bChildWon - TRUE when the cog of the name under the other opened its name
+
+' Local Variables:
+' @local winnerSlot - the slot of the cog that opened its name
+' @local pWinnerName - address of the name that cog opened
+' @local pLoserName - address of the name the other cog was refused
+' @local bWritten - TRUE when the bytes were written
+' @local status - what delete() returned
+
+    winnerSlot := bChildWon ? SLOT_CHILD : SLOT_PARENT
+    pWinnerName := bChildWon ? @raceChildName : @raceParentName
+    pLoserName := bChildWon ? @raceParentName : @raceChildName
+    bWritten := audit.writeAndClose(raceResult[winnerSlot], FILE_START, RACE_BYTES, RACE_SEED + roundIdx, TRUE)
+    utils.evaluateSubValue(bWritten, @"the winner's handle writes its file and closes", TRUE)
+    audit.expectNewFile(pWinnerName, RACE_SEED + roundIdx, RACE_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the winner's file, exactly and only", TRUE)
+    utils.evaluateSubValue(flash.exists(pLoserName), @"a file has the name of the refused cog", FALSE)
+    utils.evaluateSubValue(raceFileHolds(pWinnerName, RACE_SEED + roundIdx), @"the winner's file reads back", TRUE)
+    audit.auditBegin()
+    status := flash.delete(pWinnerName)
+    utils.evaluateSubStatus(status, @"delete() of the winner's file", flash.SUCCESS)
+    audit.expectFileRemoved(pWinnerName)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): every block of the winner's file is cancelled", TRUE)
+
+PRI raceFileHolds(pName, seed) : bMatches | handle, readCount, pRead, pWant
+' Read the file the winner of a round wrote and tell whether it holds the pattern of its seed and nothing more.
+
+' @param pName - address of zstring with the file name
+' @param seed - the seed of its bytes
+' @returns bMatches - TRUE when the size and every byte match
+
+' Local Variables:
+' @local handle - handle of the file
+' @local readCount - what read() returned
+' @local pRead - address of the buffer read into
+' @local pWant - address of the buffer the pattern is regenerated into
+
+    pRead := @stringBuf[COGID() * STRING_BUF]
+    pWant := @readStrBuf[COGID() * STRING_BUF]
+    bMatches := flash.file_size(pName) == RACE_BYTES
+    handle := flash.open(pName, flash.FILEMODE_READ)
+    if audit.isUsableHandle(handle)
+        readCount := flash.read(handle, pRead, RACE_BYTES)
+        audit.patternFill(pWant, FILE_START, RACE_BYTES, seed)
+        bMatches := bMatches AND readCount == RACE_BYTES AND audit.firstMismatch(pRead, pWant, RACE_BYTES) == audit.AUDIT_NO_MISMATCH
+        flash.close(handle)
+    else
+        bMatches := FALSE
 
 PRI raceWorker(slot) | pName
 ' Run in its own cog: report ready, wait for the main cog's release, open this cog's name for writing once, keep the handle open, then report done.
@@ -488,165 +899,6 @@ PRI raceWorker(slot) | pName
     repeat while LOCKTRY(doneLock) == 0
     raceDone++
     LOCKREL(doneLock)
-
-PRI stressWorker()
-' Run in its own cog: report ready, wait for the main cog's release, run the string stress run, then report done.
-
-    repeat while LOCKTRY(doneLock) == 0
-    stressReady++
-    LOCKREL(doneLock)
-    repeat until stressStart
-    stressStrings()
-    utils.ShowTestEndCounts()
-    repeat while LOCKTRY(doneLock) == 0
-    stressDone++
-    LOCKREL(doneLock)
-
-PRI stressStrings() | myId, pName, pWrite, pRead, handle, status, strIdx, startTicks, badCount, readLength
-' Write STRESS_STRINGS strings to this cog's own file with wr_str(), read them back with rd_str(), and time every call.
-
-' Local Variables:
-' @local myId - cog ID of this cog, the index of its file, buffers and longest call
-' @local pName - address of the name of this cog's file
-' @local pWrite - address of the string written, and expected back
-' @local pRead - address of the string read
-' @local handle - handle of the file
-' @local status - what open, wr_str() and close returned
-' @local strIdx - number of the string
-' @local startTicks - getct() just before the call being timed
-' @local badCount - calls that did not do what they should
-' @local readLength - what rd_str() returned
-
-    myId := COGID()
-    pName := @stressNames[myId * STRESS_NAME_LEN]
-    pWrite := @stressWrBuf[myId * STRESS_BUF]
-    pRead := @stressRdBuf[myId * STRESS_BUF]
-    strcopy(pName, @stressTemplate, STRESS_NAME_LEN - 1)
-    BYTE[pName][STRESS_NAME_DIGIT] := "0" + myId
-
-    utils.startTestGroup(@"String stress run: every cog writes and reads strings at once")
-    utils.startTest(@"Open string file for write")
-    handle, status := utils.openWaitOnHandle(pName, "w")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    if handle >= utils.FIRST_HANDLE
-        utils.startTest(@"wr_str() of every string")
-        badCount := 0
-        repeat STRESS_STRINGS with strIdx
-            fillString(pWrite, myId, strIdx)
-            startTicks := GETCT()
-            status := flash.wr_str(handle, pWrite)
-            noteWait(myId, GETCT() - startTicks)
-            if status <> flash.SUCCESS
-                badCount++
-        utils.evaluateSingleValue(badCount, @"wr_str() calls that failed", 0)
-        utils.startTest(@"Close written string file")
-        status := utils.closeHandle(handle)
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    utils.startTest(@"Open string file for read")
-    handle, status := utils.openWaitOnHandle(pName, "r")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-    if handle >= utils.FIRST_HANDLE
-        utils.startTest(@"rd_str() of every string returns it whole")
-        badCount := 0
-        repeat STRESS_STRINGS with strIdx
-            fillString(pWrite, myId, strIdx)
-            startTicks := GETCT()
-            readLength := flash.rd_str(handle, pRead, STRESS_BUF)
-            noteWait(myId, GETCT() - startTicks)
-            if flash.error() <> flash.SUCCESS OR readLength <> strsize(pWrite) OR NOT strcomp(pRead, pWrite)
-                badCount++
-        utils.evaluateSingleValue(badCount, @"rd_str() calls that did not return the string written", 0)
-        utils.startTest(@"Close read string file")
-        status := utils.closeHandle(handle)
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
-PRI fillString(pDest, myId, strIdx) | charCount, charIdx
-' Build one string of the stress run: the cog's letter, then lower-case letters, 1 to STRESS_MAX_CHARS characters long.
-
-' @param pDest - address of a buffer of STRESS_BUF bytes
-' @param myId - cog ID of the writing cog
-' @param strIdx - number of the string, which sets its length and letters
-
-' Local Variables:
-' @local charCount - characters of the string, without the terminator
-' @local charIdx - number of the letter after the first
-
-    charCount := (strIdx +// STRESS_MAX_CHARS) + 1
-    BYTE[pDest][0] := "A" + myId
-    if charCount > 1
-        charIdx := -1
-        repeat while ++charIdx < charCount - 1
-            BYTE[pDest][charIdx + 1] := "a" + ((strIdx + charIdx) +// LETTER_COUNT)
-    BYTE[pDest][charCount] := 0
-
-PRI noteWait(myId, elapsedTicks)
-' Keep the longest call of a cog.
-
-' @param myId - cog ID of the cog that made the call
-' @param elapsedTicks - clock ticks the call took, getct() after less getct() before
-
-    if elapsedTicks +> worstWait[myId]                  ' unsigned: a tick count above POSX is still a count
-        worstWait[myId] := elapsedTicks
-
-CON ' ---- Utility Methods ---
-
-PRI dumpRecords(pFilename, handle, totalRecordsWritten) | lenBytes, recordNbr, rdLength, pErr
-' Show every record of an open file, then return the file to its start.
-
-'  file is already open  for read
-
-    lenBytes := flash.file_size(pFilename)
-
-    DEBUG("   ")
-    DEBUG("** /----- dumping ", udec_(totalRecordsWritten), " records [contains ", udec_(lenBytes/RECORD_LEN), " records]")
-    repeat recordNbr from 1 TO totalRecordsWritten
-        rdLength := flash.read(handle, @record, RECORD_LEN)
-        if rdLength >= 0 AND rdLength <> RECORD_LEN
-            DEBUG("-- bad length [", udec_(rdLength), " vs. ", udec_(RECORD_LEN), "]")
-        elseif rdLength < 0
-            pErr := flash.string_for_error(rdLength)
-            DEBUG("-- read error: ", zstr_(pErr))
-        utils.dbgMemDump(utils.recordTitle(recordNbr), @record, RECORD_LEN)
-    DEBUG("** \----- ----- ----- ----- ----- ----- ----- ")
-    DEBUG("   ")
-    flash.seek(handle, 0, flash.SK_FILE_START)
-
-PRI writeAndVerifyATestFile(fileType, myId) | BYTE filename[FILE_NAME_LEN]
-    case fileType
-        0:
-            fillinFilename(@filename, myId, @"by", @"file.bin", FILE_NAME_LEN)
-            utils.testWriteBytes(@filename, 5, utils.SKIP_FS_STATS, 0)
-            utils.testVerifyBytes(@filename, 5)
-        1:
-            fillinFilename(@filename, myId, @"wd", @"file.bin", FILE_NAME_LEN)
-            utils.testWriteWords(@filename, 5, utils.SKIP_FS_STATS, 0)
-            utils.testVerifyWords(@filename, 5)
-        2:
-            fillinFilename(@filename, myId, @"ln", @"file.bin", FILE_NAME_LEN)
-            utils.testWriteLongs(@filename, 5, utils.SKIP_FS_STATS, 0)
-            utils.testVerifyLongs(@filename, 5)
-        3:
-            fillinFilename(@filename, myId, @"zs", @"file.str", FILE_NAME_LEN)
-            utils.testWriteStrings(@filename, 5, utils.SKIP_FS_STATS, 0)
-            utils.testVerifyStrings(@filename, 5)
-        4:
-            fillinFilename(@filename, myId, @"rc", @"file.bin", FILE_NAME_LEN)
-            testWriteRecords(@filename, 5)
-            testVerifyRecords(@filename, 5)
-
-    ' debug(" - Wrote: [", zstr_(@filename), "]")
-
-PRI fillinFilename(pFilename, cogIdNbr, pType2ltr, pSuffix, bffrLen) | fileID
-
-    fileID := ++fileNbr                                 ' yeah don't let this get past 99
-    strcopy(pFilename, pType2ltr, 2)
-    BYTE[pFilename][2] := $2d
-    BYTE[pFilename][3] := cogIdNbr + $30
-    BYTE[pFilename][4] := (fileID / 10) + $30
-    BYTE[pFilename][5] := (fileID +// 10) + $30
-    BYTE[pFilename][6] := $2d
-    strcopy(@BYTE[pFilename][7], pSuffix, bffrLen - 7)
 
 CON { license }
 

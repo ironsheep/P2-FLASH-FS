@@ -216,6 +216,15 @@
   expectation accounts for, being free before by this rule; A reads cancelled as it was only when
   the call stopped before its own write there, and is then accounted for with F.
 
+  expectMovedAny(): calls that run in parallel allocate at random, so the moves of an audit cannot be
+  counted.  THEOPSv2.md "Locating a next block to allocate to a file [L]" lets a pick land on any block
+  that is not B_TEMP: a block of the begin, and a block another call wrote and activated inside the audit.
+  The first is a moved copy as above, and a copy may be picked and moved again, so with this expectation
+  its lifecycle is one or two steps on from the old block's; the second is a block of a file the audit
+  walks, whose steps round the ring beyond its cancelled copies are counted as moves inside the audit
+  (R3).  The count is then not compared with a number.  Every changed block must still be accounted for
+  by an expectation, so a change that is no valid move is a finding.
+
   Repairs, auditBeginFaulted() and expectRepair(rule, blockAddr): auditBeginFaulted() records the
   violations check() finds on a flash planted with faults instead of failing on them.  Each
   violation names one block, and by THEOPSv2.md "What mount() repairs" mount() repairs each of
@@ -302,12 +311,13 @@ CON ' ---- Expectations ----
     '  KIND_DAMAGED          - expectDamaged()
     '  KIND_TRIMMED          - expectTrimmed()
     '  KIND_FORK_CANCELLED   - expectForkCancelled()
+    '  KIND_MOVED_ANY        - expectMovedAny()
     #0, KIND_NONE, KIND_NEW_FILE, KIND_FILE_UNCHANGED, KIND_FILE_REPLACED, KIND_APPENDED, KIND_FILE_REMOVED
     KIND_RENAMED, KIND_BLOCKS_REWRITTEN, KIND_MOVED, KIND_NO_CHANGE, KIND_OPEN_WRITER, KIND_REPAIR, KIND_DAMAGED
-    KIND_TRIMMED, KIND_FORK_CANCELLED
-    KIND_LAST = KIND_FORK_CANCELLED                                 ' the highest kind
+    KIND_TRIMMED, KIND_FORK_CANCELLED, KIND_MOVED_ANY
+    KIND_LAST = KIND_MOVED_ANY                                ' the highest kind
 
-    AUDIT_MAX_EXPECTATIONS = 16                                     ' expectations one audit holds; more fail the audit
+    AUDIT_MAX_EXPECTATIONS = 20                                    ' expectations one audit holds; more fail the audit
     AUDIT_MAX_RUNS         = 128                                    ' data runs one audit holds; more fail the audit
     AUDIT_MAX_FAULTS       = 32                                     ' violations auditBeginFaulted() records; more fail the audit
     AUDIT_FINDINGS_SHOWN   = 24                                     ' findings one audit shows; the rest are counted
@@ -416,7 +426,7 @@ DAT ' ---- Expectation Names ----
 
     ' The name of each kind of expectation, indexed by kind; the last entry names a value that is no kind
     kindTexts           LONG    @textNone, @textNewFile, @textUnchanged, @textReplaced, @textAppended, @textRemoved
-                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textTrimmed, @textForkCancelled, @textNotKind
+                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textTrimmed, @textForkCancelled, @textMovedAny, @textNotKind
 
     textNone            BYTE    "no expectation", 0
     textNewFile         BYTE    "expectNewFile()", 0
@@ -433,6 +443,7 @@ DAT ' ---- Expectation Names ----
     textDamaged         BYTE    "expectDamaged()", 0
     textTrimmed         BYTE    "expectTrimmed()", 0
     textForkCancelled   BYTE    "expectForkCancelled()", 0
+    textMovedAny        BYTE    "expectMovedAny()", 0
     textNotKind         BYTE    "not an expectation", 0
 
 DAT ' ---- The Ring ----
@@ -454,6 +465,7 @@ DAT ' ---- Audit State ----
     beginFileCount      LONG    0                                   ' files the begin's check() found: the entries of the snapshot's file table
     expectCount         LONG    0                                   ' expectations declared since the begin, those held and any beyond
     bDamageDeclared     LONG    FALSE                               ' TRUE once an expectDamaged() of the audit open is held in the table
+    bMovedAny           LONG    FALSE                               ' TRUE once an expectMovedAny() of the audit open is held in the table
     findingCount        LONG    0                                   ' findings of the audit running
     contextText         LONG    0                                   ' address of the name of the rule or expectation being checked
     selfMoves           LONG    0                                   ' moves inside the audit, counted by R3
@@ -695,6 +707,18 @@ PUB expectMoved(blockCnt)
 
     recordExpectation(KIND_MOVED, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, blockCnt, AUDIT_NO_COUNT)
 
+PUB expectMovedAny()
+'' Expect any number of blocks moved by wear leveling, for an audit of calls that run in parallel, whose
+'' allocations pick blocks at random. Each move is proved as expectMoved() proves one: a moved copy of a
+'' block of the begin is active, free before, holds that block's first long but for a lifecycle that is
+'' one or two steps on round the ring (a copy that was itself moved again inside the audit), and its
+'' block CRC computed with the old lifecycle equals the old block's stored CRC, so its payload is
+'' unchanged. A block written inside the audit and moved by a later allocation is proved by the ring
+'' arithmetic of its file's blocks (R2, R3). Every other changed block must be accounted for by the
+'' other expectations: the count of moves is not checked, nothing else is excused
+
+    recordExpectation(KIND_MOVED_ANY, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, AUDIT_NO_COUNT, AUDIT_NO_COUNT)
+
 PUB expectNoChange()
 '' Expect the operation to change no block. It is declared alone: an audit that declares it beside
 '' another expectation fails
@@ -783,6 +807,7 @@ PUB auditEnd() : bPassed | status
     bFaulted := FALSE
     expectCount := 0
     bDamageDeclared := FALSE
+    bMovedAny := FALSE
     runTotal := 0
     runTaken := 0
 
@@ -1604,6 +1629,7 @@ PRI beginAudit(bFaultedMode) : status
 
     expectCount := 0
     bDamageDeclared := FALSE
+    bMovedAny := FALSE
     findingCount := 0
     runTotal := 0
     runTaken := 0
@@ -1728,6 +1754,8 @@ PRI recordExpectation(kind, pName, pOtherName, mode, seed, firstCount, secondCou
         expectRunCounts[entryIdx] := AUDIT_NO_COUNT
         if kind == KIND_DAMAGED
             bDamageDeclared := TRUE                                             ' for auditEnd(): a held expectDamaged(), as the table records it
+        if kind == KIND_MOVED_ANY
+            bMovedAny := TRUE                                                   ' for checkMoves() and isMovedCopy(): any number of moves, a block moved again included
         if kind == KIND_BLOCKS_REWRITTEN or kind == KIND_DAMAGED or kind == KIND_TRIMMED or defaultLength > AUDIT_NO_COUNT
             if (runTotal <# AUDIT_MAX_RUNS) == runTaken and defaultLength > AUDIT_NO_COUNT
                 addRun(defaultStart, defaultLength, seed, FALSE)
@@ -3018,7 +3046,7 @@ PRI checkMoves(declaredMoves) | blockAddr, movedCnt, sourceAddr
                     sourceAddr := idMapBefore[formatId(fsck.block_first_long(blockAddr))]
                     if accountedMarks[sourceAddr] == AUDIT_MARK_NONE and isCancelledOld(sourceAddr)
                         accountedMarks[sourceAddr] := AUDIT_MARK_ACCOUNTED     ' the call stopped before it wrote its own block there
-    if movedCnt + selfMoves <> declaredMoves
+    if bMovedAny == FALSE and movedCnt + selfMoves <> declaredMoves
         noteValue(@"moves found, against the moves declared", AUDIT_NO_BLOCK, AUDIT_NO_NAME, movedCnt + selfMoves, declaredMoves)
         if findingCount <= AUDIT_FINDINGS_SHOWN
             DEBUG("    moved copies of blocks of the begin ", udec_(movedCnt), ", moves inside the audit ", udec_(selfMoves))
@@ -3055,7 +3083,7 @@ PRI isMovedCopy(blockAddr) : bMoved | firstLong, beforeAddr, beforeLong, pBlock
     beforeAddr := idMapBefore[formatId(firstLong)]
     if fsck.block_class(blockAddr) == fsck.CLASS_ACTIVE and beforeClass(blockAddr) <> fsck.CLASS_ACTIVE and beforeAddr <> AUDIT_NO_ADDR and beforeAddr <> blockAddr
         beforeLong := beforeFirst(beforeAddr)
-        if (firstLong & !FORMAT_LIFE_BYTE_MASK) == (beforeLong & !FORMAT_LIFE_BYTE_MASK) and formatLife(firstLong) == formatNextLife(formatLife(beforeLong))
+        if (firstLong & !FORMAT_LIFE_BYTE_MASK) == (beforeLong & !FORMAT_LIFE_BYTE_MASK) and (formatLife(firstLong) == formatNextLife(formatLife(beforeLong)) or (bMovedAny and formatLife(firstLong) == formatNextLife(formatNextLife(formatLife(beforeLong)))))
             pBlock := flash.raw_read_block(blockAddr)
             if pBlock >= 0
                 bytemove(@compareImage, pBlock, FORMAT_BLOCK_BYTES)

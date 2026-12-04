@@ -4,12 +4,13 @@
 ''   Purpose.... This object times the flash filesystem: write and read of 4 KB, 64 KB and 690 KB,
 ''               open() of a file and of a new name with 1, 50 and 100 files present, the write that
 ''               programs a full block, a seek to the far end of a file, and mount(), can_mount() and
-''               format() on a populated flash, then shows every measurement as one row of a table
+''               format() on a populated flash, then shows every measurement as one row of a table.
+''               The flash is audited after each timed step, outside the timed window
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 30 NOV 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
 
@@ -28,17 +29,32 @@
   driver's block debug output the first time it is used, and that output would be printed inside the
   timed calls.  The measurements are recorded in tables as they are made and the checks are made
   afterwards, one test for each row.  A row passes when every call of its bracket completed inside a
-  sound bracket and the data it moved was verified.
+  sound bracket, the data it moved was verified, and the audit of its step passed.
+
+  The flash is audited after each timed step and never inside a bracket: the audit of a step begins
+  before the first bracket of the step opens and ends after the last has closed, and the audit's own
+  scans, checks and output happen in those two places only.  A bracket holds the driver call and nothing
+  else.  What the audit of a step expects is what the step does on the flash: a step that only opens, reads,
+  seeks, unmounts or mounts changes no block (expectNoChange()), and a step that writes a file creates it,
+  with the bytes of its seeded pattern.  The format of the populated flash cancels every file, so it is
+  checked by a full scan that finds no violation, no file and no active block.  The group of the open()
+  rows and the group of the transfers each end with the full audit.
+
+  Every call that allocates a block is made with a free block named, outside its bracket, so that no
+  random pick of the allocator moves a block: a move is a change the audit has to be told of by number,
+  and a random pick makes the number unknowable.  The writes of the table therefore measure an allocation
+  that takes the block it is given, with no move of another block, which a write that picks at random
+  makes about as often as a block in use is picked.
 
   The write and read of a file move the data in the chunks the file is stored in: the head block, then
   one body block at a time.  Every chunk but the first starts by making the driver program the full
   block before it, so the mean of those calls is the time to write one 4 KB block, and the slowest of
-  them is the longest a write() holds the filesystem lock.  The data is verified by a CRC of the chunks
-  written and a CRC of the chunks read back, which must be equal.
+  them is the longest a write() holds the filesystem lock.  The data is verified by comparing each chunk
+  read back with the pattern the file was written from, outside the timed brackets.
 
   The files of the run take the blocks of 4 KB, 64 KB and 690 KB files, one block for each of 100 small
   files, and a few more.  The program checks that the formatted flash has that many free blocks, and its
-  buffers are two chunk buffers and two lists of chunk CRCs, far less than the hub RAM.
+  buffers are two chunk buffers, far less than the hub RAM.
 }
 
 CON
@@ -56,6 +72,8 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON ' ---- Measured Sizes ----
@@ -78,23 +96,20 @@ CON ' ---- Measured Sizes ----
     POP_DIGITS        = 3                                                                      ' digits of that number
     NO_BLOCKS         = 0                                                                      ' blocks in use on an empty flash
     NO_FILES          = 0                                                                      ' files on an empty flash
+    NO_VIOLATIONS     = 0                                                                      ' violations the checker finds on a flash that is whole
 
 CON ' ---- Chunks and Data ----
 
     FIRST_CHUNK         = 0                                                     ' number of the chunk that fills the head block
     CHUNK_BYTES         = flash.BYTES_IN_BODY_BLOCK                             ' bytes of the largest chunk
-    MAX_CHUNKS          = 2 + (LARGE_BYTES / flash.BYTES_IN_BODY_BLOCK)         ' chunks of the largest file, with room to spare
-    BYTES_PER_LONG      = 4                                                     ' bytes of one chunk CRC
     SPARE_BLOCKS        = 8                                                     ' free blocks the run needs beyond the blocks of its files
-    CRC_POLYNOMIAL      = $EDB8_8320                                            ' polynomial of every CRC the program computes
-    PATTERN_PAGE_SHIFT  = 8                                                     ' 256-byte pages
-    BYTE_MASK           = $FF                                                   ' keeps a pattern value to one byte
-    SEED_SMALL          = 11                                                    ' pattern of the first transfer
+    FILE_START          = 0                                                     ' file offset of the first byte of a file
+    SEED_SMALL         = 11                                                    ' pattern of the first transfer
     SEED_MEDIUM         = 13                                                    ' pattern of the second transfer
     SEED_LARGE          = 17                                                    ' pattern of the third transfer
     SEED_FLUSH          = 19                                                    ' pattern of the file of the write that programs a full block
     POISON_BYTE         = $A5                                                   ' value read buffers are filled with before a read
-    NO_MISMATCH         = -1                                                    ' firstMismatch() result when the buffers agree
+    NO_MISMATCH         = audit.AUDIT_NO_MISMATCH                               ' firstMismatch() result when the buffers agree
 
 CON ' ---- Time Conversion ----
 
@@ -143,9 +158,7 @@ DAT  ' ---- Measurement Records ----
     rowTickLow      LONG    0[ROW_COUNT]                            ' ticks of each row below a billion
     rowCompleted    LONG    FALSE[ROW_COUNT]                        ' TRUE when every bracketed call completed inside a sound bracket
     rowVerified     LONG    FALSE[ROW_COUNT]                        ' TRUE when the data of the row was verified
-
-    writeDigests    LONG    0[MAX_CHUNKS]                           ' CRC of each chunk written
-    readDigests     LONG    0[MAX_CHUNKS]                           ' CRC of each chunk read back
+    rowAudited      LONG    FALSE[ROW_COUNT]                        ' TRUE when the audit of the row's step passed
 
     swHigh          LONG    0                                       ' whole billions of ticks timed since swReset()
     swLow           LONG    0                                       ' ticks timed since swReset(), below a billion
@@ -159,7 +172,10 @@ DAT  ' ---- Measurement Records ----
     blockSound      LONG    TRUE                                    ' TRUE while every whole-body-block write bracket was sound
 
     populatedCount  LONG    0                                       ' small files written so far
-    populationOk    LONG    TRUE                                    ' TRUE while every small file was written
+    populationOk    LONG    TRUE                                    ' TRUE while every small file was written inside an audit that passed
+    bOpensGroupOk   LONG    FALSE                                   ' TRUE when the full audit after the open() rows passed
+    bTransfersGroupOk LONG  FALSE                                   ' TRUE when the full audit after the transfers and the seek passed
+    bLastWriteAudited LONG  FALSE                                   ' TRUE when the audit of the last file written passed
     popUsedBlocks   LONG    0                                       ' blocks in use before the flash is unmounted
     popFileCount    LONG    0                                       ' files present before the flash is unmounted
     bSpaceOk        LONG    FALSE                                   ' TRUE when the formatted flash had room for every file of the run
@@ -174,6 +190,8 @@ PUB go() | status, pFailedCall
 
     pFailedCall := @"format()"
     status := flash.format()
+    audit.auditForget()                                 ' the format changed every block outside any audit
+    audit.steerReset()                                  ' the blocks the writes are steered to start at the top
     if status == flash.SUCCESS
         pFailedCall := @"mount()"
         status := flash.mount()
@@ -190,13 +208,15 @@ PUB go() | status, pFailedCall
     utils.ShowTestResult(@"RT_performance_baseline")
 
 PRI measureAll()
-' Take every measurement, in the order of the table rows, recording each; no RT_utilities method is called.
+' Take every measurement, in the order of the table rows, recording each; no RT_utilities method is called. The full audit ends each group, between two timed steps and never inside one.
 
     checkSpace()
     measureOpens()
+    bOpensGroupOk := audit.auditGroupEnd()
     measureFlush()
     measureTransfers()
     measureSeek()
+    bTransfersGroupOk := audit.auditGroupEnd()
     measureMountOps()
 
 PRI checkSpace() | freeBlocks, neededBlocks
@@ -221,8 +241,8 @@ PRI measureOpens()
     measureOpen(ROW_OPEN_HUNDRED, POP_HUNDRED)
     measureNewOpen(ROW_NEW_HUNDRED, POP_HUNDRED)
 
-PRI measureNewOpen(rowIdx, fileTotal) | handle, startMs, startCt, elapsedTicks, bSound, closeStatus, fileCount, bCompleted, bVerified
-' Time open(,w) of a name no file has while fileTotal small files are present, then close it with nothing written, as one row.
+PRI measureNewOpen(rowIdx, fileTotal) | handle, startMs, startCt, elapsedTicks, bSound, closeStatus, fileCount, bCompleted, bVerified, bAudited
+' Time open(,w) of a name no file has while fileTotal small files are present, then close it with nothing written, as one row; the open and the close change no block.
 ' -- a new name is checked against the name of every file, so this open reads the start of every file's name
 
 ' @param rowIdx - the row of the measurement, one of the ROW_ values
@@ -238,7 +258,9 @@ PRI measureNewOpen(rowIdx, fileTotal) | handle, startMs, startCt, elapsedTicks, 
 ' @local fileCount - files the filesystem holds after the close
 ' @local bCompleted - TRUE when the call completed inside a sound bracket
 ' @local bVerified - TRUE when the close left no file of the new name and the file count unchanged
+' @local bAudited - TRUE when the audit of the step passed
 
+    audit.auditBegin()                                  ' before the bracket
     swReset()
     startMs := getms()
     startCt := GETCT()
@@ -249,14 +271,19 @@ PRI measureNewOpen(rowIdx, fileTotal) | handle, startMs, startCt, elapsedTicks, 
 
     bCompleted := populationOk AND handle >= utils.FIRST_HANDLE AND swSound
     bVerified := FALSE
+    closeStatus := flash.E_BAD_HANDLE
     if handle >= utils.FIRST_HANDLE
         closeStatus := flash.close(handle)              ' nothing was written, so no file is left
+    audit.expectNoChange()                              ' an open(,w) of a new name closed with nothing written leaves no file and changes no block
+    bAudited := audit.auditEnd()                        ' after the bracket
+    if handle >= utils.FIRST_HANDLE
         _, _, fileCount := flash.stats()
         bVerified := closeStatus == flash.SUCCESS AND fileCount == fileTotal AND NOT flash.exists(@newFile)
     recordRow(rowIdx, NO_BYTES, bCompleted, bVerified)
+    setAudited(rowIdx, bAudited)
 
-PRI measureOpen(rowIdx, fileTotal) | bPopulated, lastIdx, handle, startMs, startCt, elapsedTicks, bSound, readCount, closeStatus, fileCount, bCompleted, bVerified
-' Write small files until fileTotal are present, then time open(,r) of the last one and check its content, as one row.
+PRI measureOpen(rowIdx, fileTotal) | bPopulated, lastIdx, handle, startMs, startCt, elapsedTicks, bSound, readCount, closeStatus, fileCount, bCompleted, bVerified, bAudited
+' Write small files until fileTotal are present, each inside an audit, then time open(,r) of the last one and check its content, as one row; the open and the read change no block.
 
 ' @param rowIdx - the row of the measurement, one of the ROW_ values
 ' @param fileTotal - small files that must be present
@@ -274,10 +301,12 @@ PRI measureOpen(rowIdx, fileTotal) | bPopulated, lastIdx, handle, startMs, start
 ' @local fileCount - files the filesystem holds
 ' @local bCompleted - TRUE when the call completed inside a sound bracket
 ' @local bVerified - TRUE when the file holds what was written and the file count is the one expected
+' @local bAudited - TRUE when the audit of the step passed
 
     bPopulated := populateTo(fileTotal)
     lastIdx := fileTotal - 1
     setPopName(lastIdx)
+    audit.auditBegin()                                  ' before the bracket
     swReset()
     startMs := getms()
     startCt := GETCT()
@@ -288,23 +317,29 @@ PRI measureOpen(rowIdx, fileTotal) | bPopulated, lastIdx, handle, startMs, start
 
     bCompleted := bPopulated AND handle >= utils.FIRST_HANDLE AND swSound
     bVerified := FALSE
+    readCount := NO_BYTES
+    closeStatus := flash.E_BAD_HANDLE
     if handle >= utils.FIRST_HANDLE
-        fillPattern(@chunkBuf, 0, POP_FILE_BYTES, lastIdx)
         bytefill(@checkBuf, POISON_BYTE, POP_FILE_BYTES)
         readCount := flash.read(handle, @checkBuf, POP_FILE_BYTES)
         closeStatus := flash.close(handle)
+    audit.expectNoChange()                              ' the open, the read and the close change no block
+    bAudited := audit.auditEnd()                        ' after the bracket
+    if handle >= utils.FIRST_HANDLE
+        audit.patternFill(@chunkBuf, FILE_START, POP_FILE_BYTES, lastIdx)
         _, _, fileCount := flash.stats()
-        bVerified := readCount == POP_FILE_BYTES AND firstMismatch(@chunkBuf, @checkBuf, POP_FILE_BYTES) == NO_MISMATCH AND fileCount == fileTotal AND closeStatus == flash.SUCCESS
+        bVerified := readCount == POP_FILE_BYTES AND audit.firstMismatch(@chunkBuf, @checkBuf, POP_FILE_BYTES) == NO_MISMATCH AND fileCount == fileTotal AND closeStatus == flash.SUCCESS
     recordRow(rowIdx, NO_BYTES, bCompleted, bVerified)
+    setAudited(rowIdx, bAudited)
 
 PRI populateTo(fileTotal) : bAllWritten | bWritten
-' Write small files, numbered from the count written so far, until fileTotal have been written.
+' Write small files, numbered from the count written so far, until fileTotal have been written, each inside an audit.
 
 ' @param fileTotal - small files that must be present
-' @returns bAllWritten - TRUE when every small file written so far was written and closed
+' @returns bAllWritten - TRUE when every small file written so far was written, closed and audited
 
 ' Local Variables:
-' @local bWritten - TRUE when the file just written was written and closed
+' @local bWritten - TRUE when the file just written was written, closed and audited
 
     repeat while populatedCount < fileTotal
         bWritten := writePopFile(populatedCount)
@@ -312,28 +347,17 @@ PRI populateTo(fileTotal) : bAllWritten | bWritten
         populatedCount++
     bAllWritten := populationOk
 
-PRI writePopFile(fileIdx) : bWritten | handle, writeCount, closeStatus
-' Write one small file with the pattern of its number and close it.
+PRI writePopFile(fileIdx) : bWritten
+' Write one small file with the pattern of its number and close it, inside an audit that expects exactly that file.
 
 ' @param fileIdx - number of the small file
-' @returns bWritten - TRUE when every byte was written and the close succeeded
+' @returns bWritten - TRUE when every byte was written, the close succeeded and the audit passed
 
-' Local Variables:
-' @local handle - handle of the file
-' @local writeCount - what write() returned
-' @local closeStatus - what close() returned
-
-    bWritten := FALSE
     setPopName(fileIdx)
-    fillPattern(@chunkBuf, 0, POP_FILE_BYTES, fileIdx)
-    handle := flash.open(@popFile, flash.FILEMODE_WRITE)
-    if handle >= utils.FIRST_HANDLE
-        writeCount := flash.write(handle, @chunkBuf, POP_FILE_BYTES)
-        closeStatus := flash.close(handle)
-        bWritten := writeCount == POP_FILE_BYTES AND closeStatus == flash.SUCCESS
+    bWritten := audit.auditedWrite(@popFile, POP_FILE_BYTES, fileIdx)
 
-PRI measureFlush() | handle, startMs, startCt, elapsedTicks, bSound, headCount, flushCount, closeStatus, readCount, readCrc, expectedCrc, bCompleted, bVerified
-' Fill a head block, then time the write of the one byte after it, which makes the driver program the full block, as one row.
+PRI measureFlush() | handle, startMs, startCt, elapsedTicks, bSound, headCount, flushCount, closeStatus, readCount, bCompleted, bVerified, bAudited
+' Fill a head block, then time the write of the one byte after it, which makes the driver program the full block, as one row; the audit of the file made, from the open to the close, ends after the bracket.
 
 ' Local Variables:
 ' @local handle - handle of the file
@@ -345,73 +369,86 @@ PRI measureFlush() | handle, startMs, startCt, elapsedTicks, bSound, headCount, 
 ' @local flushCount - what the timed write returned
 ' @local closeStatus - what close() returned
 ' @local readCount - bytes read back
-' @local readCrc - CRC of the bytes read back
-' @local expectedCrc - CRC of the bytes written
 ' @local bCompleted - TRUE when the calls completed inside a sound bracket
 ' @local bVerified - TRUE when the file read back holds the bytes written
+' @local bAudited - TRUE when the audit of the step passed
 
-    fillPattern(@chunkBuf, 0, FLUSH_FILE_BYTES, SEED_FLUSH)
-    expectedCrc := getcrc(@chunkBuf, CRC_POLYNOMIAL, FLUSH_FILE_BYTES)
+    audit.patternFill(@chunkBuf, FILE_START, FLUSH_FILE_BYTES, SEED_FLUSH)
     swReset()
     bCompleted := FALSE
+    audit.auditBegin()                                  ' before the bracket
     handle := flash.open(@flushFile, flash.FILEMODE_WRITE)
     if handle >= utils.FIRST_HANDLE
         headCount := flash.write(handle, @chunkBuf, flash.BYTES_IN_HEAD_BLOCK)  ' fills the head block; nothing is programmed yet
+        audit.steer()                                   ' names the block the next write takes, before the bracket
         startMs := getms()
         startCt := GETCT()
         flushCount := flash.write(handle, @chunkBuf + flash.BYTES_IN_HEAD_BLOCK, ONE_BYTE)
         elapsedTicks := GETCT() - startCt
         bSound := bracketSound(elapsedTicks, startMs)
         swAdd(elapsedTicks, bSound)
-        closeStatus := flash.close(handle)
+        closeStatus := audit.closeFile(handle, TRUE)    ' names the block the close takes, then clears the name
         bCompleted := headCount == flash.BYTES_IN_HEAD_BLOCK AND flushCount == ONE_BYTE AND closeStatus == flash.SUCCESS AND swSound
+    audit.expectNewFile(@flushFile, SEED_FLUSH, FLUSH_FILE_BYTES)
+    bAudited := audit.auditEnd()                        ' after the bracket
 
-    readCount, readCrc := readWholeFile(@flushFile, FLUSH_FILE_BYTES)
-    bVerified := readCount == FLUSH_FILE_BYTES AND readCrc == expectedCrc AND flash.file_size(@flushFile) == FLUSH_FILE_BYTES
+    readCount := readWholeFile(@flushFile, FLUSH_FILE_BYTES)
+    bVerified := readCount == FLUSH_FILE_BYTES AND audit.firstMismatch(@chunkBuf, @checkBuf, FLUSH_FILE_BYTES) == NO_MISMATCH AND flash.file_size(@flushFile) == FLUSH_FILE_BYTES
     recordRow(ROW_FLUSH_HEAD, ONE_BYTE, bCompleted, bVerified)
+    setAudited(ROW_FLUSH_HEAD, bAudited)
 
 PRI measureTransfers() | bLargeVerified
 ' Write and read the 4 KB, 64 KB and 690 KB files, then record the rows of the whole-body-block writes of the last.
 
 ' Local Variables:
-' @local bLargeVerified - TRUE when the large file was read back with the CRC it was written with
+' @local bLargeVerified - TRUE when the large file was read back as the pattern it was written from
 
     measureTransfer(@smallFile, SMALL_BYTES, SEED_SMALL, ROW_WRITE_SMALL, ROW_READ_SMALL)
     measureTransfer(@mediumFile, MEDIUM_BYTES, SEED_MEDIUM, ROW_WRITE_MEDIUM, ROW_READ_MEDIUM)
     bLargeVerified := measureTransfer(@largeFile, LARGE_BYTES, SEED_LARGE, ROW_WRITE_LARGE, ROW_READ_LARGE)
     recordBlockRows(bLargeVerified)
 
-PRI measureTransfer(pFilename, byteCount, seed, writeRow, readRow) : bVerified | bWritten, writeCrc, bRead, readCrc
-' Write a file, then read it back, and record the two rows; both are verified when the CRC of the chunks read equals the CRC of the chunks written.
+PRI measureTransfer(pFilename, byteCount, seed, writeRow, readRow) : bVerified | bWritten, bRead, bMatched, bWriteAudited, bReadAudited
+' Write a file, then read it back, and record the two rows, each audited after its brackets close; both are verified when every chunk read matches the pattern the write took its bytes from.
 
 ' @param pFilename - address of zstring with the file name
 ' @param byteCount - bytes of the file
 ' @param seed - number that makes the pattern differ from patterns of other seeds
 ' @param writeRow - the row of the write, one of the ROW_ values
 ' @param readRow - the row of the read, one of the ROW_ values
-' @returns bVerified - TRUE when the file was written, read back whole, and the two CRCs are equal
+' @returns bVerified - TRUE when the file was written, read back whole, and every chunk read matches the pattern written
 
 ' Local Variables:
 ' @local bWritten - TRUE when the write completed
-' @local writeCrc - CRC of the chunks written
 ' @local bRead - TRUE when the read completed
-' @local readCrc - CRC of the chunks read
+' @local bMatched - TRUE when every chunk read matches the pattern written
+' @local bWriteAudited - TRUE when the audit of the write passed
+' @local bReadAudited - TRUE when the audit of the read passed
 
-    bWritten, writeCrc := transferWrite(pFilename, byteCount, seed)
+    audit.auditBegin()                                  ' before the first bracket of the write
+    bWritten := transferWrite(pFilename, byteCount, seed)
     recordRow(writeRow, byteCount, bWritten, FALSE)
-    bRead, readCrc := transferRead(pFilename, byteCount)
-    bVerified := bWritten AND bRead AND readCrc == writeCrc AND flash.file_size(pFilename) == byteCount
+    audit.expectNewFile(pFilename, seed, byteCount)     ' the pattern the write took its bytes from
+    bWriteAudited := audit.auditEnd()                   ' after the last bracket of the write
+    bLastWriteAudited := bWriteAudited
+    setAudited(writeRow, bWriteAudited)
+
+    audit.auditBegin()                                  ' before the first bracket of the read
+    bRead, bMatched := transferRead(pFilename, byteCount, seed)
+    audit.expectNoChange()                              ' reading a file changes no block
+    bReadAudited := audit.auditEnd()                    ' after the last bracket of the read
+    bVerified := bWritten AND bRead AND bMatched AND flash.file_size(pFilename) == byteCount
     recordRow(readRow, byteCount, bRead, bVerified)
+    setAudited(readRow, bReadAudited)
     setVerified(writeRow, bVerified)
 
-PRI transferWrite(pFilename, byteCount, seed) : bCompleted, streamCrc | handle, chunkIdx, chunkLen, writtenCount, writeCount, startMs, startCt, elapsedTicks, bSound, closeStatus
-' Write a file one chunk at a time, timing every write() and the close(), and reduce the CRC of each chunk written to one CRC.
+PRI transferWrite(pFilename, byteCount, seed) : bCompleted | handle, chunkIdx, chunkLen, writtenCount, writeCount, startMs, startCt, elapsedTicks, bSound, closeStatus
+' Write a file one chunk at a time, timing every write() and the close().
 
 ' @param pFilename - address of zstring with the file name
 ' @param byteCount - bytes of the file
 ' @param seed - number that makes the pattern differ from patterns of other seeds
 ' @returns bCompleted - TRUE when every byte was written, the close succeeded and every bracket was sound
-' @returns streamCrc - CRC of the CRCs of the chunks written
 
 ' Local Variables:
 ' @local handle - handle of the file
@@ -426,7 +463,6 @@ PRI transferWrite(pFilename, byteCount, seed) : bCompleted, streamCrc | handle, 
 ' @local closeStatus - status close() returned
 
     bCompleted := FALSE
-    streamCrc := 0
     swReset()
     blockReset()
     handle := flash.open(pFilename, flash.FILEMODE_WRITE)
@@ -435,8 +471,8 @@ PRI transferWrite(pFilename, byteCount, seed) : bCompleted, streamCrc | handle, 
         chunkIdx := 0
         repeat while writtenCount < byteCount
             chunkLen := chunkLength(chunkIdx, byteCount - writtenCount)
-            fillPattern(@chunkBuf, writtenCount, chunkLen, seed)
-            LONG[@writeDigests][chunkIdx] := getcrc(@chunkBuf, CRC_POLYNOMIAL, chunkLen)
+            audit.patternFill(@chunkBuf, writtenCount, chunkLen, seed)
+            audit.steer()                               ' names the block the call takes, before its bracket
             startMs := getms()
             startCt := GETCT()
             writeCount := flash.write(handle, @chunkBuf, chunkLen)
@@ -449,22 +485,24 @@ PRI transferWrite(pFilename, byteCount, seed) : bCompleted, streamCrc | handle, 
             if writeCount <> chunkLen
                 quit
             writtenCount += writeCount
+        audit.steer()                                   ' names the block the close takes, before its bracket
         startMs := getms()
         startCt := GETCT()
         closeStatus := flash.close(handle)
         elapsedTicks := GETCT() - startCt
         bSound := bracketSound(elapsedTicks, startMs)
         swAdd(elapsedTicks, bSound)
-        streamCrc := getcrc(@writeDigests, CRC_POLYNOMIAL, chunkIdx * BYTES_PER_LONG)
+        audit.unsteer()                                 ' no later allocation takes the block it named
         bCompleted := writtenCount == byteCount AND closeStatus == flash.SUCCESS AND swSound
 
-PRI transferRead(pFilename, byteCount) : bCompleted, streamCrc | handle, chunkIdx, chunkLen, readTotal, readCount, startMs, startCt, elapsedTicks, bSound, closeStatus
-' Read a file one chunk at a time, timing every read(), and reduce the CRC of each chunk read to one CRC.
+PRI transferRead(pFilename, byteCount, seed) : bCompleted, bMatched | handle, chunkIdx, chunkLen, readTotal, readCount, startMs, startCt, elapsedTicks, bSound, closeStatus
+' Read a file one chunk at a time, timing every read(), and compare each chunk read with the pattern the file was written from.
 
 ' @param pFilename - address of zstring with the file name
 ' @param byteCount - bytes of the file
+' @param seed - number that makes the pattern differ from patterns of other seeds
 ' @returns bCompleted - TRUE when every byte was read, the close succeeded and every bracket was sound
-' @returns streamCrc - CRC of the CRCs of the chunks read
+' @returns bMatched - TRUE when every chunk read matches the pattern written
 
 ' Local Variables:
 ' @local handle - handle of the file
@@ -479,7 +517,7 @@ PRI transferRead(pFilename, byteCount) : bCompleted, streamCrc | handle, chunkId
 ' @local closeStatus - status close() returned
 
     bCompleted := FALSE
-    streamCrc := 0
+    bMatched := TRUE
     swReset()
     handle := flash.open(pFilename, flash.FILEMODE_READ)
     if handle >= utils.FIRST_HANDLE
@@ -494,13 +532,13 @@ PRI transferRead(pFilename, byteCount) : bCompleted, streamCrc | handle, chunkId
             elapsedTicks := GETCT() - startCt
             bSound := bracketSound(elapsedTicks, startMs)
             swAdd(elapsedTicks, bSound)
-            LONG[@readDigests][chunkIdx] := getcrc(@chunkBuf, CRC_POLYNOMIAL, readCount)
+            audit.patternFill(@checkBuf, readTotal, readCount, seed)
+            bMatched := bMatched AND audit.firstMismatch(@chunkBuf, @checkBuf, readCount) == NO_MISMATCH
             chunkIdx++
             readTotal += readCount
             if readCount <> chunkLen
                 quit
         closeStatus := flash.close(handle)
-        streamCrc := getcrc(@readDigests, CRC_POLYNOMIAL, chunkIdx * BYTES_PER_LONG)
         bCompleted := readTotal == byteCount AND closeStatus == flash.SUCCESS AND swSound
 
 PRI recordBlockRows(bVerified) | meanHigh, meanLow, maxHigh, maxLow, bBlocksOk
@@ -521,9 +559,11 @@ PRI recordBlockRows(bVerified) | meanHigh, meanLow, maxHigh, maxLow, bBlocksOk
     maxHigh := blockMaxTicks +/ TICK_UNIT
     maxLow := blockMaxTicks +// TICK_UNIT
     recordRowTicks(ROW_BLOCK_MAX, flash.BYTES_IN_BODY_BLOCK, ONE_CALL, maxHigh, maxLow, bBlocksOk, bVerified)
+    setAudited(ROW_BLOCK_MEAN, bLastWriteAudited)       ' these writes are the writes of the file whose audit passed or failed
+    setAudited(ROW_BLOCK_MAX, bLastWriteAudited)
 
-PRI measureSeek() | handle, startMs, startCt, elapsedTicks, bSound, seekPosition, readCount, closeStatus, bCompleted, bVerified
-' Time a seek from the start of the large file to its last byte, then read that byte, as one row.
+PRI measureSeek() | handle, startMs, startCt, elapsedTicks, bSound, seekPosition, readCount, closeStatus, bCompleted, bVerified, bAudited
+' Time a seek from the start of the large file to its last byte, then read that byte, as one row; the open, the seek and the read change no block.
 
 ' Local Variables:
 ' @local handle - handle of the file
@@ -536,10 +576,12 @@ PRI measureSeek() | handle, startMs, startCt, elapsedTicks, bSound, seekPosition
 ' @local closeStatus - what close() returned
 ' @local bCompleted - TRUE when the seek reached the offset inside a sound bracket
 ' @local bVerified - TRUE when the byte read is the byte of the pattern at that offset
+' @local bAudited - TRUE when the audit of the step passed
 
     swReset()
     bCompleted := FALSE
     bVerified := FALSE
+    audit.auditBegin()                                  ' before the bracket
     handle := flash.open(@largeFile, flash.FILEMODE_READ)
     if handle >= utils.FIRST_HANDLE
         startMs := getms()
@@ -551,8 +593,11 @@ PRI measureSeek() | handle, startMs, startCt, elapsedTicks, bSound, seekPosition
         readCount := flash.read(handle, @oneByte, ONE_BYTE)
         closeStatus := flash.close(handle)
         bCompleted := seekPosition == FAR_OFFSET AND swSound
-        bVerified := readCount == ONE_BYTE AND BYTE[@oneByte] == patternByte(FAR_OFFSET, SEED_LARGE) AND closeStatus == flash.SUCCESS
+        bVerified := readCount == ONE_BYTE AND BYTE[@oneByte] == audit.patternByte(FAR_OFFSET, SEED_LARGE) AND closeStatus == flash.SUCCESS
+    audit.expectNoChange()                              ' the open, the seek, the read and the close change no block
+    bAudited := audit.auditEnd()                        ' after the bracket
     recordRow(ROW_SEEK_FAR, NO_BYTES, bCompleted, bVerified)
+    setAudited(ROW_SEEK_FAR, bAudited)
 
 PRI measureMountOps() | status
 ' Unmount the populated flash, then time can_mount(), mount() and format() in that order.
@@ -561,13 +606,14 @@ PRI measureMountOps() | status
 ' @local status - what unmount() returned
 
     popUsedBlocks, _, popFileCount := flash.stats()
+    audit.auditBegin()                                  ' before the unmount and before the bracket of can_mount()
     status := flash.unmount()
     measureCanMount(status == flash.SUCCESS AND flash.mounted() == FALSE)
     measureMount()
     measureFormat()
 
-PRI measureCanMount(bUnmounted) | startMs, startCt, elapsedTicks, bSound, bCanMount
-' Time can_mount() of the unmounted populated flash, as one row.
+PRI measureCanMount(bUnmounted) | startMs, startCt, elapsedTicks, bSound, bCanMount, bAudited
+' Time can_mount() of the unmounted populated flash, as one row; the unmount and the call change no block.
 
 ' @param bUnmounted - TRUE when the filesystem was unmounted before the call
 
@@ -577,6 +623,7 @@ PRI measureCanMount(bUnmounted) | startMs, startCt, elapsedTicks, bSound, bCanMo
 ' @local elapsedTicks - ticks the bracket counted
 ' @local bSound - TRUE when the bracket agrees with getms()
 ' @local bCanMount - what can_mount() returned
+' @local bAudited - TRUE when the audit of the step passed
 
     swReset()
     startMs := getms()
@@ -585,10 +632,13 @@ PRI measureCanMount(bUnmounted) | startMs, startCt, elapsedTicks, bSound, bCanMo
     elapsedTicks := GETCT() - startCt
     bSound := bracketSound(elapsedTicks, startMs)
     swAdd(elapsedTicks, bSound)
+    audit.expectNoChange()                              ' can_mount() reads the flash and changes no block
+    bAudited := audit.auditEnd()                        ' after the bracket
     recordRow(ROW_CAN_MOUNT, NO_BYTES, bUnmounted AND bCanMount == TRUE AND swSound, flash.mounted() == FALSE)
+    setAudited(ROW_CAN_MOUNT, bAudited)
 
-PRI measureMount() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks, fileCount, bSame
-' Time mount() of the populated flash, as one row; the blocks and files after it must be those before the unmount.
+PRI measureMount() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks, fileCount, bSame, bAudited
+' Time mount() of the populated flash, as one row; the blocks and files after it must be those before the unmount, and the mount changes no block.
 
 ' Local Variables:
 ' @local startMs - getms() before the bracket
@@ -599,7 +649,9 @@ PRI measureMount() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks,
 ' @local usedBlocks - blocks in use after the mount
 ' @local fileCount - files present after the mount
 ' @local bSame - TRUE when mount() succeeded and the flash holds what it held before the unmount
+' @local bAudited - TRUE when the audit of the step passed
 
+    audit.auditBegin()                                  ' before the bracket
     swReset()
     startMs := getms()
     startCt := GETCT()
@@ -607,13 +659,16 @@ PRI measureMount() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks,
     elapsedTicks := GETCT() - startCt
     bSound := bracketSound(elapsedTicks, startMs)
     swAdd(elapsedTicks, bSound)
+    audit.expectNoChange()                              ' mount() of a whole flash changes no block
+    bAudited := audit.auditEnd()                        ' after the bracket
     usedBlocks, _, fileCount := flash.stats()
     bSame := status == flash.SUCCESS AND usedBlocks == popUsedBlocks AND fileCount == popFileCount AND flash.file_size(@smallFile) == SMALL_BYTES
     recordRow(ROW_MOUNT, NO_BYTES, status == flash.SUCCESS AND swSound, bSame)
+    setAudited(ROW_MOUNT, bAudited)
     setVerified(ROW_CAN_MOUNT, LONG[@rowVerified][ROW_CAN_MOUNT] AND bSame)
 
-PRI measureFormat() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks, fileCount, bEmpty
-' Time format() of the populated flash, which also mounts it, as one row; the flash must then hold no file.
+PRI measureFormat() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks, fileCount, bEmpty, bAudited
+' Time format() of the populated flash, which also mounts it, as one row; the flash must then hold no file, and a full scan of it finds no violation, no file and no active block.
 
 ' Local Variables:
 ' @local startMs - getms() before the bracket
@@ -624,6 +679,7 @@ PRI measureFormat() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks
 ' @local usedBlocks - blocks in use after the format
 ' @local fileCount - files present after the format
 ' @local bEmpty - TRUE when the flash is mounted and holds no block and no file
+' @local bAudited - TRUE when the scan found the flash whole and empty
 
     swReset()
     startMs := getms()
@@ -632,17 +688,37 @@ PRI measureFormat() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks
     elapsedTicks := GETCT() - startCt
     bSound := bracketSound(elapsedTicks, startMs)
     swAdd(elapsedTicks, bSound)
+    bAudited := flashIsEmpty()                          ' after the bracket
     usedBlocks, _, fileCount := flash.stats()
     bEmpty := flash.mounted() == TRUE AND usedBlocks == NO_BLOCKS AND fileCount == NO_FILES AND flash.exists(@smallFile) == FALSE
     recordRow(ROW_FORMAT, NO_BYTES, status == flash.SUCCESS AND swSound, bEmpty)
+    setAudited(ROW_FORMAT, bAudited)
 
-PRI readWholeFile(pFilename, byteCount) : readCount, readCrc | handle
-' Read a file whole into the check buffer, outside any bracket, and compute the CRC of what was read.
+PRI flashIsEmpty() : bEmpty | blockAddr, bChecked
+' Scan the whole flash raw with the checker and tell whether it is whole and holds nothing: no violation, no file and no active block. A format changes every block outside any audit, so the next audit begins with a scan.
+
+' @returns bEmpty - TRUE when the scan found the flash whole and empty
+
+' Local Variables:
+' @local blockAddr - the block being looked at
+' @local bChecked - TRUE when the scan read every block
+
+    bChecked := audit.runCheck(TRUE)
+    bEmpty := bChecked AND fsck.violation_count() == NO_VIOLATIONS AND fsck.file_count() == NO_FILES
+    if bEmpty
+        blockAddr := -1
+        repeat while ++blockAddr < flash.BLOCKS
+            if fsck.block_class(blockAddr) == fsck.CLASS_ACTIVE
+                bEmpty := FALSE
+                quit
+    audit.auditForget()
+
+PRI readWholeFile(pFilename, byteCount) : readCount | handle
+' Read a file whole into the check buffer, outside any bracket.
 
 ' @param pFilename - address of zstring with the file name
 ' @param byteCount - bytes to read, at most CHUNK_BYTES
 ' @returns readCount - bytes read, or 0 when the file did not open
-' @returns readCrc - CRC of the bytes read
 
 ' Local Variables:
 ' @local handle - handle of the file
@@ -653,7 +729,6 @@ PRI readWholeFile(pFilename, byteCount) : readCount, readCrc | handle
     if handle >= utils.FIRST_HANDLE
         readCount := flash.read(handle, @checkBuf, byteCount)
         flash.close(handle)
-    readCrc := getcrc(@checkBuf, CRC_POLYNOMIAL, readCount)
 
 PRI reportAll() | rowIdx
 ' Show the table, then make one test of the clock, one of the room and one of each row.
@@ -671,10 +746,17 @@ PRI reportAll() | rowIdx
     utils.evaluateSubValue(clkfreq, @"clkfreq", _CLKFREQ)
     utils.startTest(@"the formatted flash has room for every file of the run")
     utils.evaluateSubValue(bSpaceOk, @"free blocks cover the files and the spare blocks", TRUE)
+    utils.startTest(@"every small file was written inside an audit that passed")
+    utils.evaluateSubValue(populationOk, @"each of the small files is the one new file of its audit", TRUE)
+    utils.startTest(@"the flash after the open() rows is whole and mount-stable: auditGroupEnd()")
+    utils.evaluateSubValue(bOpensGroupOk, @"auditGroupEnd()", TRUE)
+    utils.startTest(@"the flash after the transfers and the seek is whole and mount-stable: auditGroupEnd()")
+    utils.evaluateSubValue(bTransfersGroupOk, @"auditGroupEnd()", TRUE)
     repeat ROW_COUNT with rowIdx
         utils.startTest(rowName(rowIdx))
         utils.evaluateSubValue(LONG[@rowCompleted][rowIdx], @"every timed call completed inside a sound bracket", TRUE)
         utils.evaluateSubValue(LONG[@rowVerified][rowIdx], @"the data was verified", TRUE)
+        utils.evaluateSubValue(LONG[@rowAudited][rowIdx], @"the flash changed exactly as the step should, audited outside the timed window", TRUE)
 
 PRI showTable() | rowIdx, tickHigh, tickLow, pStatus
 ' Show every row of the measurements, with the clock the ticks were counted at.
@@ -692,7 +774,7 @@ PRI showTable() | rowIdx, tickHigh, tickLow, pStatus
         tickHigh := LONG[@rowTickHigh][rowIdx]
         tickLow := LONG[@rowTickLow][rowIdx]
         ticksText(@textBuf, tickHigh, tickLow)
-        pStatus := LONG[@rowCompleted][rowIdx] AND LONG[@rowVerified][rowIdx] ? @"ok" : @"NOT OK"
+        pStatus := LONG[@rowCompleted][rowIdx] AND LONG[@rowVerified][rowIdx] AND LONG[@rowAudited][rowIdx] ? @"ok" : @"NOT OK"
         DEBUG("PERF| ", udec_(rowIdx + 1), " | ", zstr_(rowName(rowIdx)), " | ", udec_(LONG[@rowBytes][rowIdx]), " B | ", udec_(LONG[@rowCalls][rowIdx]), " calls | ", zstr_(@textBuf), " ticks | ", udec_(microsOf(tickHigh, tickLow)), " us | ", zstr_(pStatus))
     DEBUG(" ")
 
@@ -758,6 +840,14 @@ PRI setVerified(rowIdx, bVerified)
 ' @param bVerified - TRUE when the data of the row was verified
 
     LONG[@rowVerified][rowIdx] := bVerified
+
+PRI setAudited(rowIdx, bAudited)
+' Set whether the audit of the step of a row passed.
+
+' @param rowIdx - the row, one of the ROW_ values
+' @param bAudited - TRUE when the audit of the step passed
+
+    LONG[@rowAudited][rowIdx] := bAudited
 
 PRI swReset()
 ' Clear the stopwatch.
@@ -940,48 +1030,6 @@ PRI layoutBlocks(byteCount) : occupiedBlocks | capacityBytes
     repeat while capacityBytes < byteCount
         occupiedBlocks++
         capacityBytes += flash.BYTES_IN_BODY_BLOCK
-
-PRI patternByte(fileOffset, seed) : patternValue
-' Compute the byte a pattern holds at a file offset.
-
-' @param fileOffset - offset of the byte from the start of the pattern
-' @param seed - number that makes this pattern differ from patterns of other seeds
-' @returns patternValue - the byte at the offset
-
-    patternValue := (fileOffset + (fileOffset >> PATTERN_PAGE_SHIFT) + seed) & BYTE_MASK
-
-PRI fillPattern(pBuffer, startOffset, byteCount, seed) | byteIdx
-' Fill a buffer with a repeatable pattern that differs by seed and by 256-byte page, starting at a pattern offset.
-
-' @param pBuffer - address of the buffer to fill
-' @param startOffset - pattern offset of the first byte of the buffer
-' @param byteCount - number of bytes to fill
-' @param seed - number that makes this pattern differ from patterns of other seeds
-
-' Local Variables:
-' @local byteIdx - number of the byte being filled
-
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        BYTE[pBuffer][byteIdx] := patternByte(startOffset + byteIdx, seed)
-
-PRI firstMismatch(pFirst, pSecond, byteCount) : mismatchIdx | byteIdx
-' Find the first byte at which two buffers differ.
-
-' @param pFirst - address of the first buffer
-' @param pSecond - address of the second buffer
-' @param byteCount - number of bytes to compare
-' @returns mismatchIdx - offset of the first differing byte, or NO_MISMATCH when the buffers agree
-
-' Local Variables:
-' @local byteIdx - number of the byte being compared
-
-    mismatchIdx := NO_MISMATCH
-    byteIdx := -1
-    repeat while ++byteIdx < byteCount
-        if BYTE[pFirst][byteIdx] <> BYTE[pSecond][byteIdx]
-            mismatchIdx := byteIdx
-            quit
 
 CON { license }
 
