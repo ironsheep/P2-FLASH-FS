@@ -4,14 +4,15 @@
 ''   Purpose.... This object exercises the mount state of the flash filesystem: the first mount() with no
 ''               free hub lock, mounted() and null(), mount() again from the same cog and from another cog,
 ''               can_mount() on a clean flash, on a flash with a bad block and while mounted, the handle
-''               pool after every open mode, unmount() with a writer of each kind still open, mount()
-''               from two cogs at once, unmount() while every other cog waits for the lock, format() while
-''               another cog loops on open(), and mount() from another cog after an unmount
+''               pool after every open mode, unmount() with a writer of each kind still open, a handle
+''               reused after a flash fault or format() dropped it, mount() from two cogs at once,
+''               unmount() while every other cog waits for the lock, format() while another cog loops
+''               on open(), and mount() from another cog after an unmount
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 24 NOV 2026
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
 
@@ -20,7 +21,9 @@
   no block, so it is TRUE while the filesystem is mounted, and FALSE once a block's CRC no longer
   matches.  close() gives every handle back whatever mode opened it, so the pool holds MAX_FILES_OPEN
   handles again after every mode.  unmount() commits each writer still open, so every byte written
-  before it is in the file after the next mount().
+  before it is in the file after the next mount().  A handle dropped while a file is open in it, by a
+  flash fault that unmounts the filesystem or by format(), is free again with the driver's per-handle
+  fields as the file left them, and the next open() that takes its slot starts them as declared.
 
   Several groups start other cogs that call the driver.  Every wait for them is bounded by this
   program's own time limit: a worker that has not returned by then is recorded as a failure and stopped,
@@ -47,6 +50,17 @@
     lock before it tells the opener a format is coming, so an open() begun after that cannot run before
     format() does; it must return E_NOT_MOUNTED or E_FILE_NOT_FOUND, the answer of the formatted
     filesystem fully mounted, and never a handle to the file the format removed.
+  - The handle reuse group runs on one cog, with the audit of RT_audit_utilities proving each result from
+    the raw flash and never through read().  A case holds a read handle open in each slot before the last,
+    so that the open after the drop takes the last slot, the slot the dropped handle held.  The dropped
+    handle holds an 'r+' write of one byte, or an 'r' open after seek(), or an open_circular() 'r' open
+    with a limit.  A flash fault is armed on the last page program of that handle's flush(), which
+    unmounts the filesystem and frees every handle, and mount() follows; or format() runs with the handle
+    open.  The open that reuses the slot then writes a new file of three blocks with 'w', appends to a
+    file with 'a', opens a new name with 'w' and closes it with nothing written, or rewrites bytes past
+    the dropped handle's limit with 'r+'; each is declared to the audit.  Two other drops are not made:
+    mount() of a mounted filesystem runs nothing, and can_mount() and the TEST_dumpMountMap() scan run
+    only on an unmounted filesystem, whose handles are all free already.
   - Before an unmount every entry of the lock election is given the lowest count an earlier mount can
     leave in it.  A mount() from another cog after the unmount must still return.  This case runs last;
     after it the election entries are put back as they are at power-up, and no lock is held.
@@ -67,6 +81,7 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON ' ---- Test Geometry ----
@@ -139,6 +154,51 @@ CON ' ---- Writers and Open Modes ----
     '  POOL_MODES                            - the number of modes
     #0, POOL_READ, POOL_READ_EXT, POOL_APPEND, POOL_CIRC_READ, POOL_CIRC_APPEND, POOL_WRITE, POOL_WRITE_EXT, POOL_MODES
 
+CON ' ---- Handle Reuse ----
+
+    REUSE_SLOT            = flash.MAX_FILES_OPEN - 1                    ' slot of the handle a case drops: the last, so that a read handle holds each slot before it
+    REUSE_FILLERS         = REUSE_SLOT                                  ' read handles a case holds open in the slots before the dropped handle's
+    REUSE_TAIL_BYTES      = 500                                         ' bytes a file holds beyond its whole blocks
+    REUSE_TARGET_BYTES    = audit.FORMAT_HEAD_BYTES + REUSE_TAIL_BYTES  ' the existing file: a head block and a body block
+    REUSE_TARGET_SEED     = $11                                         ' seed of the existing file's bytes
+    REUSE_FILLER_BYTES    = 100                                         ' bytes of the file the read handles hold open
+    REUSE_FILLER_SEED     = $21                                         ' seed of its bytes
+    REUSE_NEW_BYTES       = audit.FORMAT_HEAD_BYTES + audit.FORMAT_BODY_BYTES + REUSE_TAIL_BYTES  ' the new file of three blocks
+    REUSE_NEW_SEED        = $31                                         ' seed of its bytes
+    REUSE_ADD_BYTES       = 5000                                        ' bytes appended to the existing file: past its last block into a new one
+    REUSE_ADD_SEED        = $41                                         ' seed of the appended bytes
+    REUSE_EDIT_POS        = 3000                                        ' file offset of the rewrite: inside the head block and past CIRC_LIMIT_BYTES
+    REUSE_EDIT_BYTES      = 10                                          ' bytes the rewrite replaces
+    REUSE_EDIT_SEED       = $51                                         ' seed of the rewritten bytes
+    REUSE_SEEK_POS        = 2000                                        ' file offset the read handle seeks to before it is dropped
+    REUSE_ONE_BYTE        = 1                                           ' bytes of the write the dropped handle holds
+    REUSE_ONE_BLOCK       = 1                                           ' blocks the rewrite replaces
+    REUSE_FILE_START      = 0                                           ' file offset of the first byte of a file
+    REUSE_NO_BLOCK        = -1                                          ' block address of a search that found no free block
+    REUSE_FAULT_ERASE     = 1                                           ' the flash waits of a block program, counted from 1: the erase..
+    REUSE_FAULT_PAGES     = 16                                          ' ..then one for each page
+    REUSE_FAULT_LAST_PAGE = REUSE_FAULT_ERASE + REUSE_FAULT_PAGES       ' the wait of the last page, which the chip has been sent
+    REUSE_FAULT_DISARM    = 0                                           ' TEST_armFlashFault() value that disarms the countdown
+    REUSE_SETTLE_MS       = 5                                           ' longer than a page program the reported timeout did not wait for
+
+    ' How a case drops the handle:
+    '  DROP_FAULT  - a flash fault in the flush() of the handle unmounts the filesystem, and mount() follows
+    '  DROP_FORMAT - format() runs with the handle open
+    #0, DROP_FAULT, DROP_FORMAT
+
+    ' What the dropped handle holds:
+    '  STALE_WRITE    - open() "r+" and a write of one byte, so the handle is modified and in seek mode
+    '  STALE_SEEK     - open() "r" and seek() into the file, so the handle is in seek mode
+    '  STALE_CIRCULAR - open_circular() "r" with a limit
+    #0, STALE_WRITE, STALE_SEEK, STALE_CIRCULAR
+
+    ' How the open after the drop uses the slot:
+    '  REUSE_WRITE   - open() "w" of a new name, a file of three blocks written and closed
+    '  REUSE_APPEND  - open() "a" of the existing file, bytes appended and closed
+    '  REUSE_EMPTY   - open() "w" of a new name and close() with nothing written
+    '  REUSE_REWRITE - open() "r+" of the existing file, bytes rewritten past the circular limit and closed
+    #0, REUSE_WRITE, REUSE_APPEND, REUSE_EMPTY, REUSE_REWRITE
+
 DAT  ' ---- Worker Flags and Stacks ----
 
     raceStart       LONG    FALSE                                   ' set by the main cog to release the workers
@@ -151,6 +211,7 @@ DAT  ' ---- Worker Flags and Stacks ----
     crcHeadAddr     LONG    0                                       ' the one block of the file the can_mount() case corrupts
     bCrcSetUp       LONG    FALSE                                   ' TRUE when that file was written and its block found
     heldHandles     LONG    0[HANDLE_SLOTS]                         ' handles the pool cases hold
+    fillerHandles   LONG    0[HANDLE_SLOTS]                         ' read handles the handle reuse cases hold open before the dropped handle's slot
     heldLocks       LONG    0[HUB_LOCKS]                            ' hub locks the case with no free hub lock holds
     dirBlockId      LONG    0                                       ' block ID the directory() lock waiter starts from
     dirFileSize     LONG    0                                       ' file size the directory() lock waiter is given
@@ -183,6 +244,11 @@ DAT  ' ---- Files and Buffers ----
     writerModFile   BYTE    "ms_modify.bin", 0                      ' the file of the "r+" writer
     writerCircFile  BYTE    "ms_circular.bin", 0                    ' the new file of the circular writer
     poolFile        BYTE    "pool00.bin", 0                         ' template of the names of the files the pool cases open
+    reuseTargetName BYTE    "hr_target.bin", 0                      ' the existing file the dropped handle opens and the append and rewrite reuse opens
+    reuseFillerName BYTE    "hr_filler.bin", 0                      ' the file the read handles hold open before the dropped handle's slot
+    reuseNewName    BYTE    "hr_new.bin", 0                         ' the new file the "w" reuse writes
+    reuseEmptyName  BYTE    "hr_empty.bin", 0                       ' the new name the "w" reuse closes with nothing written
+    staleByte       BYTE    0                                       ' the byte the dropped handle writes
 
     writeBuf        BYTE    0[DATA_BUF_BYTES]                       ' what a file is written from
     expectBuf       BYTE    0[DATA_BUF_BYTES]                       ' what a file must hold
@@ -216,6 +282,7 @@ PUB go() | status, pFailedCall
         testCanMount()
         testHandlePool()
         testUnmountWriters()
+        testHandleReuse()
         DEBUG("* The next cases start other cogs that call the driver; a worker that has not returned in time is stopped")
         testConcurrentMount()
         testUnmountWithWaiters()
@@ -593,6 +660,263 @@ PRI expectWriterFile(writerKind) : fileBytes
         other:
             fillPattern(@expectBuf, FILE_BYTES, WRITER_SEED)
             fileBytes := FILE_BYTES
+
+PRI testHandleReuse()
+' A handle dropped with a file open in it, by a flash fault or by format(), then reused by the next open(): the file written, appended or rewritten through it is exactly what the audit declares.
+
+    utils.startTestGroup(@"a handle reused after it was dropped starts clean")
+    reuseCase(@"a flash fault drops an 'r+' handle that wrote one byte, then 'w' of a new file of three blocks reuses it: the file is exactly what was written", DROP_FAULT, STALE_WRITE, REUSE_WRITE)
+    reuseCase(@"a flash fault drops an 'r+' handle that wrote one byte, then 'a' to an existing file reuses it: the bytes are appended exactly", DROP_FAULT, STALE_WRITE, REUSE_APPEND)
+    reuseCase(@"a flash fault drops an 'r+' handle that wrote one byte, then 'w' of a new name closed with nothing written reuses it: no file is made", DROP_FAULT, STALE_WRITE, REUSE_EMPTY)
+    reuseCase(@"format() drops an 'r+' handle that wrote one byte, then 'w' of a new file of three blocks reuses it: the file is exactly what was written", DROP_FORMAT, STALE_WRITE, REUSE_WRITE)
+    reuseCase(@"format() drops an 'r+' handle that wrote one byte, then 'a' to an existing file reuses it: the bytes are appended exactly", DROP_FORMAT, STALE_WRITE, REUSE_APPEND)
+    reuseCase(@"format() drops an 'r+' handle that wrote one byte, then 'w' of a new name closed with nothing written reuses it: no file is made", DROP_FORMAT, STALE_WRITE, REUSE_EMPTY)
+    reuseCase(@"format() drops an 'r' handle after seek(), then 'w' of a new file of three blocks reuses it: the file is exactly what was written", DROP_FORMAT, STALE_SEEK, REUSE_WRITE)
+    reuseCase(@"format() drops an open_circular() 'r' handle, then 'r+' reuses it and rewrites past the limit: the rewrite is made and the file is not trimmed", DROP_FORMAT, STALE_CIRCULAR, REUSE_REWRITE)
+    reuseGroupEnd()
+
+PRI reuseCase(pTitle, dropKind, staleKind, reuseKind) | bReady, staleHandle, bDropped
+' One case, as one test: format, write the existing and filler files, open the handle that is dropped, drop it, then reuse its slot inside an audit.
+
+' @param pTitle - address of zstring naming the test
+' @param dropKind - how the handle is dropped, one of the DROP_ values
+' @param staleKind - what the dropped handle holds, one of the STALE_ values
+' @param reuseKind - how the open after the drop uses the slot, one of the REUSE_ values
+
+' Local Variables:
+' @local bReady - TRUE when the flash is formatted and holds the existing and filler files
+' @local staleHandle - handle of the file the drop abandons
+' @local bDropped - TRUE when the drop was made and the filesystem is mounted again
+
+    utils.startTest(pTitle)
+    bReady := prepareFlash()
+    if bReady
+        staleHandle := openStaleHandle(staleKind)
+        if isUsableHandle(staleHandle)
+            if dropKind == DROP_FAULT
+                bDropped := dropByFault(staleHandle)
+            else
+                bDropped := dropByFormat(staleHandle)
+            if bDropped
+                reuseSlot(reuseKind)
+
+PRI prepareFlash() : bReady | status
+' Format the flash and write the existing file and the filler file.
+
+' @returns bReady - TRUE when format() succeeded and both files were written
+
+' Local Variables:
+' @local status - what format() returned
+
+    audit.unsteer()                                     ' no block is named for an allocation
+    status := flash.format()
+    utils.evaluateSubStatus(status, @"format() before the case", flash.SUCCESS)
+    audit.auditForget()                                 ' format() changed every block outside any audit
+    audit.steerReset()                                  ' the blocks named inside the audit start at the top
+    bReady := FALSE
+    if status == flash.SUCCESS
+        bReady := writeReuseFiles()
+
+PRI writeReuseFiles() : bWritten
+' Write the existing file and the filler file, each by an open() that takes the first slot and frees it again.
+
+' @returns bWritten - TRUE when both files were written and closed
+
+    bWritten := audit.writeFile(@reuseTargetName, REUSE_TARGET_BYTES, REUSE_TARGET_SEED, FALSE)
+    bWritten := audit.writeFile(@reuseFillerName, REUSE_FILLER_BYTES, REUSE_FILLER_SEED, FALSE) AND bWritten
+    utils.evaluateSubValue(bWritten, @"the existing file and the filler file are written", TRUE)
+
+PRI slotHandle() : handle
+' Return the handle value of the slot the dropped handle holds.
+
+' @returns handle - the handle open() returns for that slot
+
+    handle := utils.FIRST_HANDLE + REUSE_SLOT
+
+PRI openFillers() : bOpened | fillIdx
+' Open the filler file for reading in each slot before the dropped handle's.
+
+' @returns bOpened - TRUE when each open returned the handle of its own slot
+
+' Local Variables:
+' @local fillIdx - number of the filler being opened
+
+    bOpened := TRUE
+    fillIdx := -1
+    repeat while ++fillIdx < REUSE_FILLERS
+        fillerHandles[fillIdx] := flash.open(@reuseFillerName, flash.FILEMODE_READ)
+        if fillerHandles[fillIdx] <> utils.FIRST_HANDLE + fillIdx
+            bOpened := FALSE
+
+PRI closeFillers(expectedStatus) : bAsExpected | fillIdx, status
+' Close each filler handle.
+
+' @param expectedStatus - the status each close() must return
+' @returns bAsExpected - TRUE when every close() returned it
+
+' Local Variables:
+' @local fillIdx - number of the filler being closed
+' @local status - what close() returned
+
+    bAsExpected := TRUE
+    fillIdx := -1
+    repeat while ++fillIdx < REUSE_FILLERS
+        status := flash.close(fillerHandles[fillIdx])
+        if status <> expectedStatus
+            bAsExpected := FALSE
+
+PRI openStaleHandle(staleKind) : handle | bFillers, writeCount, seekPos
+' Open the filler handles, then open the existing file in the last slot and give the handle the state of its kind.
+
+' @param staleKind - what the handle holds, one of the STALE_ values
+' @returns handle - handle of the file, or a negative error code
+
+' Local Variables:
+' @local bFillers - TRUE when the filler files are open
+' @local writeCount - what write() returned
+' @local seekPos - what seek() returned
+
+    bFillers := openFillers()
+    utils.evaluateSubValue(bFillers, @"the filler files are open in the slots before the last", TRUE)
+    case staleKind
+        STALE_WRITE:
+            handle := flash.open(@reuseTargetName, flash.FILEMODE_READ_EXTENDED)
+            if isUsableHandle(handle)
+                BYTE[@staleByte] := audit.patternByte(REUSE_FILE_START, REUSE_TARGET_SEED)             ' the byte the file holds, so the rewrite changes no data
+                writeCount := flash.write(handle, @staleByte, REUSE_ONE_BYTE)
+                utils.evaluateSubValue(writeCount, @"write() of the first byte of the file", REUSE_ONE_BYTE)
+        STALE_SEEK:
+            handle := flash.open(@reuseTargetName, flash.FILEMODE_READ)
+            if isUsableHandle(handle)
+                seekPos := flash.seek(handle, REUSE_SEEK_POS, flash.SK_FILE_START)
+                utils.evaluateSubValue(seekPos, @"seek() into the file", REUSE_SEEK_POS)
+        other:
+            handle := flash.open_circular(@reuseTargetName, flash.FILEMODE_READ, CIRC_LIMIT_BYTES)
+    utils.evaluateSubValue(handle, @"the handle to drop is the one of the last slot", slotHandle())
+
+PRI dropByFault(staleHandle) : bDropped | targetBlock, nameStatus, flushStatus, clearStatus, closeStatus, mountStatus
+' Make the last page program of the handle's flush() report a timeout, which unmounts the filesystem and frees every handle, then mount again.
+
+' @param staleHandle - handle of the "r+" file that holds a write
+' @returns bDropped - TRUE when the flush() reported the timeout and mount() succeeded
+
+' Local Variables:
+' @local targetBlock - the free block named for the copy the flush() writes
+' @local nameStatus - what naming the block returned
+' @local flushStatus - what flush() returned
+' @local clearStatus - what clearing the name returned
+' @local closeStatus - what close() of the dropped handle returned
+' @local mountStatus - what mount() returned
+
+    targetBlock := firstFreeBlock()
+    nameStatus := flash.TEST_setTargetBlock(targetBlock)
+    ' this program runs this group on one cog, so no other cog calls the filesystem while the countdown is armed
+    flash.TEST_armFlashFault(REUSE_FAULT_LAST_PAGE)
+    flushStatus := flash.flush(staleHandle)             ' the last page was sent before its wait reports a timeout
+    flash.TEST_armFlashFault(REUSE_FAULT_DISARM)
+    clearStatus := flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+    closeStatus := flash.close(staleHandle)             ' the fault unmounted the filesystem and freed every handle
+    waitms(REUSE_SETTLE_MS)                             ' the chip finishes the page program the reported timeout did not wait for
+    utils.evaluateSubStatus(nameStatus, @"name the block", flash.SUCCESS)
+    utils.evaluateSubStatus(flushStatus, @"the flush() of the handle", flash.E_FLASH_TIMEOUT)
+    utils.evaluateSubStatus(clearStatus, @"clear the name", flash.SUCCESS)
+    utils.evaluateSubStatus(closeStatus, @"close() of the dropped handle", flash.E_NOT_MOUNTED)
+    utils.evaluateSubValue(closeFillers(flash.E_NOT_MOUNTED), @"close() of each filler handle", TRUE)
+    utils.evaluateSubValue(flash.mounted(), @"the filesystem is not mounted", FALSE)
+    mountStatus := flash.mount()                        ' the next mount() recovers the flash as it would after a power loss
+    utils.evaluateSubStatus(mountStatus, @"mount() after the fault", flash.SUCCESS)
+    audit.auditForget()                                 ' the fault and the mount changed blocks outside any audit
+    bDropped := flushStatus == flash.E_FLASH_TIMEOUT AND mountStatus == flash.SUCCESS
+
+PRI dropByFormat(staleHandle) : bDropped | status, closeStatus
+' Format with the handle open, then write the existing file and the filler file again; each is written by an open() that takes the first slot and frees it again.
+
+' @param staleHandle - handle of the open file
+' @returns bDropped - TRUE when format() succeeded and both files were written
+
+' Local Variables:
+' @local status - what format() returned
+' @local closeStatus - what close() of the dropped handle returned
+
+    status := flash.format()
+    utils.evaluateSubStatus(status, @"format() with the handle open", flash.SUCCESS)
+    audit.auditForget()                                 ' format() changed every block outside any audit
+    audit.steerReset()
+    closeStatus := flash.close(staleHandle)             ' format() freed every handle
+    utils.evaluateSubStatus(closeStatus, @"close() of the dropped handle", flash.E_BAD_HANDLE)
+    utils.evaluateSubValue(closeFillers(flash.E_BAD_HANDLE), @"close() of each filler handle", TRUE)
+    bDropped := FALSE
+    if status == flash.SUCCESS
+        bDropped := writeReuseFiles()
+
+PRI firstFreeBlock() : blockAddr | scanAddr
+' Find the highest block the driver's table holds free.
+
+' @returns blockAddr - the block, or REUSE_NO_BLOCK when there is none
+
+' Local Variables:
+' @local scanAddr - the block looked at
+
+    blockAddr := REUSE_NO_BLOCK
+    scanAddr := flash.BLOCKS
+    repeat while --scanAddr >= 0
+        if flash.TEST_blockStateOf(scanAddr) == flash.B_FREE
+            blockAddr := scanAddr
+            quit
+
+PRI reuseSlot(reuseKind) | status, bFillers, handle, bDone, closeStatus
+' Inside an audit, hold the filler handles open, take the dropped handle's slot with the open of one kind, use it and close it, and declare the one change the use makes.
+
+' @param reuseKind - how the open uses the slot, one of the REUSE_ values
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local bFillers - TRUE when the filler files are open
+' @local handle - what the open returned
+' @local bDone - TRUE when the bytes were written and the handle closed
+' @local closeStatus - what close() of the handle returned
+
+    status := audit.auditBegin()
+    utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+    bFillers := openFillers()
+    utils.evaluateSubValue(bFillers, @"the filler files are open in the slots before the last", TRUE)
+    case reuseKind
+        REUSE_WRITE: handle := flash.open(@reuseNewName, flash.FILEMODE_WRITE)
+        REUSE_APPEND: handle := flash.open(@reuseTargetName, flash.FILEMODE_APPEND)
+        REUSE_EMPTY: handle := flash.open(@reuseEmptyName, flash.FILEMODE_WRITE)
+        other: handle := flash.open(@reuseTargetName, flash.FILEMODE_READ_EXTENDED)
+    utils.evaluateSubValue(handle, @"the open takes the slot of the dropped handle", slotHandle())
+
+    case reuseKind
+        REUSE_WRITE:
+            bDone := audit.writeAndClose(handle, REUSE_FILE_START, REUSE_NEW_BYTES, REUSE_NEW_SEED, TRUE)
+            utils.evaluateSubValue(bDone, @"the new file is written and closed", TRUE)
+            audit.expectNewFile(@reuseNewName, REUSE_NEW_SEED, REUSE_NEW_BYTES)
+        REUSE_APPEND:
+            bDone := audit.writeAndClose(handle, REUSE_TARGET_BYTES, REUSE_ADD_BYTES, REUSE_ADD_SEED, TRUE)
+            utils.evaluateSubValue(bDone, @"the bytes are appended and the file closed", TRUE)
+            audit.expectAppended(@reuseTargetName, REUSE_ADD_SEED, REUSE_TARGET_BYTES, REUSE_ADD_BYTES)
+        REUSE_EMPTY:
+            closeStatus := audit.closeFile(handle, FALSE)
+            utils.evaluateSubStatus(closeStatus, @"close() with nothing written", flash.SUCCESS)
+            audit.expectNoChange()                      ' a new name closed with nothing written leaves no file and changes no block
+        other:
+            bDone := audit.rewriteAt(handle, REUSE_EDIT_POS, REUSE_EDIT_BYTES, REUSE_EDIT_SEED)
+            utils.evaluateSubValue(bDone, @"the seek past the old limit reached its offset and the bytes were written", TRUE)
+            closeStatus := audit.closeFile(handle, TRUE)
+            utils.evaluateSubStatus(closeStatus, @"close()", flash.SUCCESS)
+            audit.expectRun(REUSE_FILE_START, REUSE_TARGET_BYTES, REUSE_TARGET_SEED)
+            audit.expectRun(REUSE_EDIT_POS, REUSE_EDIT_BYTES, REUSE_EDIT_SEED)
+            audit.expectBlocksRewritten(@reuseTargetName, REUSE_ONE_BLOCK)
+    utils.evaluateSubValue(closeFillers(flash.SUCCESS), @"close() of each filler handle", TRUE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the use of the slot changed exactly that", TRUE)
+
+PRI reuseGroupEnd()
+' The flash the cases left is whole and mount-stable, as one test.
+
+    utils.startTest(@"the flash of the handle reuse cases is whole and mount-stable")
+    audit.unsteer()
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd(): the flash is whole and mount-stable", TRUE)
 
 PRI testConcurrentMount()
 ' mount() from two cogs released together, after a check that the table sampler sees a table build.

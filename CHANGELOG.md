@@ -22,6 +22,7 @@ Folders over the flash, `sync()`, the rule that a name is a file or a folder, ne
 ### Bug Fixes
 
 - A block damaged after `mount()` is never copied or rewritten with a fresh CRC. The call returns `E_BAD_BLOCK`, and the next `mount()` removes the file
+- A handle reused after a file was left open across a flash failure, `mount()` or `format()` starts clean. Before, it kept the old file's position, so a "w" or "a" file written through it could have its bytes shifted and its length recorded wrong, with no error reported, and it kept the old file's size limit, so `seek()` could refuse a position inside the file. Affects v2.1.0 and earlier
 
 ## v2.1.0 (2026-11-26)
 

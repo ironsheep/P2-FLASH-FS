@@ -494,8 +494,7 @@ PUB format() : status | block_address, cycleBits
         repeat while LOCKTRY(fsLock) == 0               ' lock for exlusive use
 
         fsMounted := FALSE                              ' every call that takes the lock until the mount below finds the filesystem not mounted
-        bytefill(@hStatus, 0, MAX_FILES_OPEN)           ' every handle is freed, any open handle is abandoned
-        fsFreeHndlCt := MAX_FILES_OPEN
+        release_all_handles()                           ' every handle is freed, any open handle is abandoned
 
         status := clear_device_fault()                  ' wait out any erase or program a failed flash wait left running
 
@@ -618,7 +617,7 @@ PUB can_mount() : bool | status, block_address, signature, BYTE blockTypeBits, d
                 badBlockCount := dupeIdCount := fileCount := 0
 
                 ' debug("- mounting...")
-                bytefill(@hStatus, 0, MAX_FILES_OPEN)                                     ' clear handles
+                release_all_handles()                                                     ' clear handles
 
                 wordfill(@IDToBlocks, 0, ID_TO_BLOCKS_SZ)                                 ' clear ID-to-block translation table
                 bytefill(@IDValids, 0, FLAGS_SIZE)                                        ' clear ID flags
@@ -719,7 +718,6 @@ PUB unmount() : status | handle, tmpStatus
                     if fsDeviceFault                                            ' ..the flash failed: no further file is committed
                         quit
                     hStatus[handle]~                                            ' ..then free it
-                    hCircularLength[handle] := 0                                ' clear prior length
 
             if fsDeviceFault == FALSE                                           ' after a flash failure the release below unmounts
                 fsFreeHndlCt := MAX_FILES_OPEN
@@ -1119,11 +1117,7 @@ PUB close(handle) : status
             status := E_NOT_MOUNTED
         elseif hStatus[handle]                          ' is this handle open?
             status := close_no_lock(handle, TRUE)       ' commit our file changes, SUCCESS or the reason the commit failed
-            hCircularLength[handle] := 0                ' clear prior length
-            hHeadBlockID[handle] := NOT_VALID           ' clear association with external file
-
-            fsFreeHndlCt++                              ' show that handle is now avail
-            hStatus[handle]~                            ' show no file-mode associated
+            free_handle(handle)                         ' the handle is available again
         else
             status := E_BAD_HANDLE                      ' a handle that is not open frees nothing
 
@@ -2646,15 +2640,44 @@ PRI new_handle(p_filename) : handle | possible_handle
     if handle < 0                                                                    ' if error, set error code
         LONG[@errorCode][COGID()] := handle
     else
+        reset_handle(handle)                                                         ' the handle starts as declared, however it was last freed
         ' record the filename for this handle
         ' NOTE this buffer is $00-filled while in our blocks they are $FF-filled
-        bytefill(@hFilename + handle * FILENAME_SIZE, 0, FILENAME_SIZE)              ' empty filename buffer
         strcopy(@hFilename + handle * FILENAME_SIZE, p_filename, FILENAME_SIZE - 1)  ' copy new filename into buffer
-        hHeadPending[handle] := FALSE                                                ' a handle starts with no new head and replaces no file,
-        hTrimPending[handle] := FALSE                                                ' .. owes no trim,
-        hReplacedID[handle] := NOT_VALID                                             ' .. whatever a handle abandoned by mount() left here
-        hWindowStart[handle] := 0                                                    ' and its positions count from the first byte of the file
-        hCacheBlockID[handle] := NO_CACHED_BLOCK                                     ' its seek cache holds no block of a file it had open before
+
+PRI reset_handle(handle)
+' Set every field of a handle to the value it is declared with: the one place a handle's state is cleared. new_handle()
+' calls it as it takes the handle, so a handle in use never holds a value left by the file it had open before, whether
+' close() freed it or an unmount, mount(), format() or flash fault abandoned it. A free handle's fields are never read.
+' The 4KB buffer is not cleared: every open builds or reads the block it starts from into it.
+'
+' @param handle - index in the handle tables of the handle
+
+    hStatus[handle]~                                    ' no file-mode associated
+    hHeadBlockID[handle] := NOT_VALID                   ' no association with a file
+    hChainBlockID[handle] := 0                          ' no commit chain
+    hChainBlockAddr[handle] := 0
+    hChainLifeCycle[handle] := 0
+    hModified[handle]~                                  ' nothing modified
+    hEndPtr[handle] := 0                                ' no valid end pointer
+    hSeekPtr[handle] := NOT_ENABLED                     ' seek mode disabled
+    hSeekFileOffset[handle] := 0                        ' no position within a file
+    hCircularLength[handle] := 0                        ' no size limit
+    hHeadPending[handle] := FALSE                       ' no new head, and no file replaced
+    hTrimPending[handle] := FALSE                       ' no trim owed
+    hWindowStart[handle] := 0                           ' positions count from the first byte of the file
+    hReplacedID[handle] := NOT_VALID
+    hCacheBlockID[handle] := NO_CACHED_BLOCK            ' the seek cache holds no block
+    hCacheStart[handle] := 0
+    hCacheOldFmt[handle] := FALSE
+    bytefill(@hFilename + handle * FILENAME_SIZE, 0, FILENAME_SIZE)  ' no file name
+
+PRI release_all_handles()
+' Free every handle, abandoning any file open in it: the handles are marked free and counted, and nothing of their
+' files is committed. new_handle() clears a handle's fields as it takes it again.
+
+    bytefill(@hStatus, 0, MAX_FILES_OPEN)               ' every handle is freed
+    fsFreeHndlCt := MAX_FILES_OPEN
 
 PRI filename_crc(p_filename) : filenameCRC
 ' Return the CRC19 value calculated for the filename zstring
@@ -3723,22 +3746,11 @@ PRI load_file_block(handle, block_id) : status | pBuff
 PRI free_handle(handle)
 ' Free a handle as close() frees one, with nothing committed: a handle whose open, or whose reopen after a commit, met
 ' a block that fails its CRC check, and a handle abandon() closes
-' -- the handle holds nothing that is not on the flash
+' -- the handle holds nothing that is not on the flash; new_handle() clears its fields as it takes it again
 '
 ' @param handle - index in the handle tables of the handle
 
     hStatus[handle]~                                    ' no file-mode associated
-    hCircularLength[handle] := 0                        ' no size limit
-    hHeadBlockID[handle] := NOT_VALID                   ' no association with a file
-    hEndPtr[handle] := 0                                ' no valid end pointer
-    hSeekPtr[handle] := NOT_ENABLED                     ' seek mode disabled
-    hSeekFileOffset[handle] := 0                        ' no position within a file
-    hChainBlockID[handle] := 0                          ' no commit chain
-    hChainBlockAddr[handle] := 0
-    hChainLifeCycle[handle] := 0
-    hModified[handle]~                                  ' nothing modified
-    hHeadPending[handle] := FALSE                       ' no new head, and no file replaced
-    hReplacedID[handle] := NOT_VALID
     fsFreeHndlCt++                                      ' the handle is available again
 
 CON ' >>>  parameter type (block_id)  <<<
@@ -4406,9 +4418,7 @@ PRI mount_no_lock() : status | block_address, signature
     status := (LONG[@errorCode][COGID()] := SUCCESS)                            ' preset to success
 
     ' debug("- mounting...")
-    bytefill(@hStatus, 0, MAX_FILES_OPEN)                                       ' clear handles
-    fsFreeHndlCt := MAX_FILES_OPEN                                              ' every handle is free again, any open handle is abandoned
-    wordfill(@hCacheBlockID, NO_CACHED_BLOCK, MAX_FILES_OPEN)                   ' and no handle's seek cache holds a block
+    release_all_handles()                                                       ' every handle is free again, any open handle is abandoned
 
     wordfill(@IDToBlocks, 0, ID_TO_BLOCKS_SZ)                                   ' clear ID-to-block translation table
     bytefill(@IDValids, 0, FLAGS_SIZE)                                          ' clear ID flags
@@ -4509,8 +4519,7 @@ PRI unmount_on_fault() : status
 ' @returns status - E_FLASH_TIMEOUT
 
     fsMounted := FALSE                                  ' every later call finds the filesystem not mounted
-    bytefill(@hStatus, 0, MAX_FILES_OPEN)               ' every handle is freed, any open handle is abandoned
-    fsFreeHndlCt := MAX_FILES_OPEN
+    release_all_handles()                               ' every handle is freed, any open handle is abandoned
     LOCKREL(fsLock)                                     ' release the lock, it is kept for the next mount()
     status := E_FLASH_TIMEOUT
 
@@ -5360,6 +5369,8 @@ PUB TEST_getCommitBlockSignatures(handle, p_sigLong) : sigCount | pBuff, endPtr,
         LONG[@errorCode][cogid()] := E_NOT_MOUNTED
     elseif handle < 0 or handle > MAX_FILES_OPEN - 1
         LONG[@errorCode][cogid()] := E_BAD_HANDLE
+    elseifnot hStatus[handle]                                                   ' a free handle has no file
+        LONG[@errorCode][cogid()] := E_BAD_HANDLE
     else
         repeat while locktry(fsLock) == 0                                       ' lock for exlusive use
 
@@ -5483,6 +5494,8 @@ PUB TEST_filename_for_handle(handle) : pStr
   ifnot fsMounted
     LONG[@errorCode][cogid()] := E_NOT_MOUNTED
   elseif handle < 0 or handle > MAX_FILES_OPEN - 1
+    LONG[@errorCode][cogid()] := E_BAD_HANDLE
+  elseifnot hStatus[handle]                                                     ' a free handle has no file
     LONG[@errorCode][cogid()] := E_BAD_HANDLE
   else
     LONG[@errorCode][cogid()] := SUCCESS
@@ -5872,7 +5885,7 @@ PUB TEST_dumpMountMap(pFileBlocks, pFragments): fileLen, badLen | bReady, bFileF
     if bReady
         repeat while locktry(fsLock) == 0                                       ' lock for exlusive use
 
-        bytefill(@hStatus, 0, MAX_FILES_OPEN)                                   ' clear handles
+        release_all_handles()                                                   ' clear handles
 
         wordfill(@IDToBlocks, 0, ID_TO_BLOCKS_SZ)                               ' clear ID-to-block translation table
         bytefill(@IDValids, 0, FLAGS_SIZE)                                      ' clear ID flags
