@@ -1,14 +1,30 @@
 '' =================================================================================================
 ''
 ''   File....... RT_write_append_tests.spin2
-''   Purpose.... This object exercises the append and flush() functionality of the flash filesystem
+''   Purpose.... This object exercises the append and flush() functionality of the flash filesystem: each
+''               append and each flush is audited on the flash, and the file is then read back through the API
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 18 DEC 2023
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
+
+{ Every operation that changes the flash is audited with RT_audit_utilities: the flash is checked before
+  it, the operation is made, and the audit proves from the flash, read raw, that it changed exactly the
+  blocks the expectation names and that every byte of the file is the one expected.  An append rewrites
+  the file's last block as a copy one lifecycle on, whose bytes below the old length are the old block's,
+  and adds the blocks after it; each new block is the first copy of its ID.  Only then is the file read
+  back through the API against the same bytes regenerated.
+
+  The BYTE, WORD and LONG values a file holds are assembled, least significant byte first, from the
+  bytes patternByte() gives at their file offsets, one seed for a file, so an append goes on from where
+  the file ends.  The strings of the string file are runs of one letter and the zero that ends each, whose
+  lengths the program computes.  A flush() commits the bytes written since the open or the last flush, and
+  leaves the handle open with nothing on the flash that no file reaches, so each is audited as an
+  append.  Each group ends with auditGroupEnd().
+}
 
 CON
 
@@ -25,9 +41,50 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
-DAT
+CON ' ---- Test Geometry ----
+
+    HEAD_LONGS          = audit.FORMAT_HEAD_BYTES / utils.VALUE_LONG    ' LONGs a head block holds
+    BODY_LONGS          = audit.FORMAT_BODY_BYTES / utils.VALUE_LONG    ' LONGs a body block holds
+
+    FIRST_BYTES         = 10                                            ' BYTEs written first, and appended
+    WORD_COUNT          = 9                                             ' WORDs written first, and appended
+    LONG_COUNT          = 12                                            ' LONGs written first, and appended
+    STRING_COUNT        = 10                                            ' strings written first, and appended
+    NEW_APPEND_BYTES    = 5                                             ' BYTEs a new file takes through open(,"a")
+    HEAD_PLUS_LONGS     = HEAD_LONGS + 2                                ' a full head block and two LONGs in a body block
+    TWO_BODY_LONGS      = HEAD_LONGS + BODY_LONGS + 2                   ' a full head block, a full body block and two LONGs
+    NEAR_END_LONGS      = HEAD_LONGS + BODY_LONGS + BODY_LONGS - 3      ' two blocks full and the third three LONGs short
+    NEAR_FULL_LONGS     = HEAD_LONGS - 5                                ' a head block five LONGs short of full
+    FILL_LONGS          = 5                                             ' the LONGs that fill it exactly
+    HEAD_APPEND_LONGS   = 8                                             ' LONGs appended to a head block that is exactly full: they start a new block
+    APPEND_LONGS        = 8                                             ' LONGs appended to the files that end in a block
+    CROSS_LONGS         = 9                                             ' LONGs appended to the file that has room for 3: the block fills and a new block follows
+    FIRST_FLUSH_LONGS   = 6                                             ' LONGs written before the first flush()
+    SECOND_FLUSH_LONGS  = 22                                            ' LONGs written before the second flush()
+
+    STRING_FIRST_LENGTH = 20                                            ' characters of the first string
+    STRING_LENGTH_STEP  = 7                                             ' characters each string has more than the one before
+    STRING_AREA_BYTES   = 512                                           ' bytes that hold one string and its terminator
+    STRING_LETTER       = "a"                                           ' the letter of the first string: each string is one letter, the next after the one before
+    STRING_TERMINATOR   = 0                                             ' the byte that ends a string
+    ONE_BYTE            = 1                                             ' bytes of a string's terminator
+
+    FILE_START          = 0                                             ' the file offset of a file's first byte
+    NO_SEED             = 0                                             ' the seed of an expectation whose bytes are all declared with runs
+
+    SEED_BYTES          = $31                                           ' seeds of the files: one pattern each
+    SEED_WORDS          = $32
+    SEED_LONGS          = $33
+    SEED_HEAD_PLUS      = $35
+    SEED_TWO_BODY       = $36
+    SEED_NEAR_END       = $37
+    SEED_NEW_APPEND     = $38
+    SEED_EXACT          = $39
+
+DAT ' ---- Files and Buffers ----
 
     testfile1       BYTE    "ap1010bytes.bin", 0
     testfile2       BYTE    "ap99words.bin", 0
@@ -36,13 +93,19 @@ DAT
     testfile5       BYTE    "apLongsHeadBody.bin", 0
     testfile6       BYTE    "apLongsHead2xBody.bin", 0
     testfile7       BYTE    "apLongsHead3xBody.bin", 0
+    testfile8       BYTE    "apNewAppendBytes.bin", 0
+    testfile9       BYTE    "apExactFillLongs.bin", 0
 
-    handle          LONG    0
-    testValue       LONG    0
-    status          LONG    0
-    expectedValue   LONG    0
+    writeString     BYTE    0[STRING_AREA_BYTES]                        ' the string being written, with its terminator
+    readString      BYTE    0[STRING_AREA_BYTES]                        ' the string being read
 
-PUB go() | pFailedCall
+PUB go() | status, pFailedCall
+'' Run every append test, then show the result.
+''
+
+' Local Variables:
+' @local status - status of the calls that start the run
+' @local pFailedCall - address of the name of the call that failed
 
     pFailedCall := @"format()"
     status := flash.format()                            ' Comment out this line to NOT erase all files
@@ -51,6 +114,8 @@ PUB go() | pFailedCall
         status := flash.mount()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' format() changed every block outside any audit
+        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
         runTests()
     else
@@ -61,12 +126,17 @@ PUB go() | pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_write_append_tests")
 
-PRI runTests() | snHi, snLo, nbrLongs
+PRI runTests() | handle, snHi, snLo, startCount
+' Run the groups in order.
 
-    utils.ShowStats()                                   ' should have empty filesystem
-    utils.showFiles()
+' Local Variables:
+' @local handle - handle open() returned for the file that does not exist
+' @local snHi - upper long serial_number() returned
+' @local snLo - lower long serial_number() returned
+' @local startCount - LONGs the file of the flush group holds before it
 
     utils.showChipAndDriverVersion()
+    utils.setCheckCountPerTest(1)                       ' each check of a case is shown on its own
 
     utils.startTest(@"Ensure we have no files at start")
     utils.ensureEmptyDirectory()
@@ -76,7 +146,7 @@ PRI runTests() | snHi, snLo, nbrLongs
     '  open file for read
     '  ensure returns error (doesn't exist)
     utils.startTest(@"BAD: Read when file doesn't exist")
-    handle := flash.open(@testfile1,"r")
+    handle := flash.open(@testfile1, flash.FILEMODE_READ)
     utils.evaluateResultNegError(handle, flash.E_FILE_NOT_FOUND)
 
     DEBUG(" ")
@@ -84,397 +154,559 @@ PRI runTests() | snHi, snLo, nbrLongs
     snHi, snLo := flash.serial_number()
     DEBUG("CHIP Serial Number: ", uhex_long_(snHi), "-", uhex_long_(snLo))
 
-    ' FIXME: add free block checks after each file write/append
-
-    ' utils.startTestGroup(@"Head block only - partially filled with 5 BYTEs - open append but no previous file")
-    ' testNewAppendBytes(@testfile1, 5, 0, 0)
-
     ' Real tests start here:
-    utils.startTestGroup(@"Head block only - partially filled with 10 BYTEs then apppend 10 more")
-    utils.testWriteBytes(@testfile1, 10, 0, 0)          ' this replaces file so we start at 0,0
-    testAppendBytes(@testfile1, 10, 10, 1, 1)
+    utils.startTestGroup(@"Head block only - partially filled with 5 BYTEs - open append but no previous file")
+    writeTypedFile(@testfile8, utils.VALUE_BYTE, NEW_APPEND_BYTES, SEED_NEW_APPEND, flash.FILEMODE_APPEND)
+    verifyTypedFile(@testfile8, utils.VALUE_BYTE, NEW_APPEND_BYTES, SEED_NEW_APPEND)
+    groupEnd()
 
-    utils.showFiles()
+    utils.startTestGroup(@"Head block only - partially filled with 10 BYTEs then apppend 10 more")
+    writeTypedFile(@testfile1, utils.VALUE_BYTE, FIRST_BYTES, SEED_BYTES, flash.FILEMODE_WRITE)
+    appendTypedFile(@testfile1, utils.VALUE_BYTE, FIRST_BYTES, FIRST_BYTES, SEED_BYTES)
+    verifyTypedFile(@testfile1, utils.VALUE_BYTE, FIRST_BYTES + FIRST_BYTES, SEED_BYTES)
+    groupEnd()
 
     utils.startTestGroup(@"Head block only - partially filled with 9 WORDs then apppend 9 more")
-    utils.testWriteWords(@testfile2, 9, 1, 1)
-    testAppendWords(@testfile2, 9, 9, 2, 2)
-
-    utils.showFiles()
+    writeTypedFile(@testfile2, utils.VALUE_WORD, WORD_COUNT, SEED_WORDS, flash.FILEMODE_WRITE)
+    appendTypedFile(@testfile2, utils.VALUE_WORD, WORD_COUNT, WORD_COUNT, SEED_WORDS)
+    verifyTypedFile(@testfile2, utils.VALUE_WORD, WORD_COUNT + WORD_COUNT, SEED_WORDS)
+    groupEnd()
 
     utils.startTestGroup(@"Head block only - partially filled with 12 LONGs then apppend 12 more")
-    nbrLongs := 12
-    utils.testWriteLongs(@testfile3, nbrLongs, 2, 2)
-    testAppendLongs(@testfile3, nbrLongs, 12, 3, 3)
-
-    utils.showFiles()
+    writeTypedFile(@testfile3, utils.VALUE_LONG, LONG_COUNT, SEED_LONGS, flash.FILEMODE_WRITE)
+    appendTypedFile(@testfile3, utils.VALUE_LONG, LONG_COUNT, LONG_COUNT, SEED_LONGS)
+    verifyTypedFile(@testfile3, utils.VALUE_LONG, LONG_COUNT + LONG_COUNT, SEED_LONGS)
+    groupEnd()
 
     utils.startTestGroup(@"Head block only - partially filled with 10 STRINGs then apppend 10 more")
-    expectedStrFileSize := utils.testWriteStrings(@testfile4, 10, 3, 3)
-    expectedStrFileSize := testAppendStrings(@testfile4, 10, expectedStrFileSize, 4, 4)
+    writeStringFile(@testfile4, STRING_COUNT)
+    appendStringFile(@testfile4, STRING_COUNT, STRING_COUNT)
+    groupEnd()
 
     utils.startTestGroup(@"Read and verify the content of all 20 string")
-    utils.testVerifyStrings(@testfile4, 20)
-    utils.showFiles()
+    verifyStringFile(@testfile4, STRING_COUNT + STRING_COUNT)
+    groupEnd()
 
     utils.startTestGroup(@"Head block + body block - filled with LONGs full HEAD, 2 in BODY, append 8 more")
-    nbrLongs := flash.LONGS_IN_HEAD_BLOCK +2
-    utils.testWriteLongs(@testfile5, nbrLongs, 4, 4)
-    testAppendLongs(@testfile5, nbrLongs, 8, 5, 6)
+    writeTypedFile(@testfile5, utils.VALUE_LONG, HEAD_PLUS_LONGS, SEED_HEAD_PLUS, flash.FILEMODE_WRITE)
+    appendTypedFile(@testfile5, utils.VALUE_LONG, HEAD_PLUS_LONGS, APPEND_LONGS, SEED_HEAD_PLUS)
+    verifyTypedFile(@testfile5, utils.VALUE_LONG, HEAD_PLUS_LONGS + APPEND_LONGS, SEED_HEAD_PLUS)
+    groupEnd()
 
     utils.startTestGroup(@"Head block + 2 x body block - filled with LONGs full HEAD & BODY, 2 in 2nd BODY, append 8 more")
-    nbrLongs := flash.LONGS_IN_HEAD_BLOCK + flash.LONGS_IN_BODY_BLOCK +2
-    utils.testWriteLongs(@testfile6, nbrLongs, 5, 6)
-    testAppendLongs(@testfile6, nbrLongs, 8, 6, 9)
+    writeTypedFile(@testfile6, utils.VALUE_LONG, TWO_BODY_LONGS, SEED_TWO_BODY, flash.FILEMODE_WRITE)
+    appendTypedFile(@testfile6, utils.VALUE_LONG, TWO_BODY_LONGS, APPEND_LONGS, SEED_TWO_BODY)
+    verifyTypedFile(@testfile6, utils.VALUE_LONG, TWO_BODY_LONGS + APPEND_LONGS, SEED_TWO_BODY)
+    groupEnd()
 
     utils.startTestGroup(@"Head block + 2 x body block - filled with LONGsfull HEAD & 2 BODY (-3), append 9 more append causes add of new body")
-    nbrLongs := flash.LONGS_IN_HEAD_BLOCK + flash.LONGS_IN_BODY_BLOCK + (flash.LONGS_IN_BODY_BLOCK - 3)
-    utils.testWriteLongs(@testfile7, nbrLongs, 6, 9)
-    testAppendLongs(@testfile7, nbrLongs, 9, 7, 12)
+    writeTypedFile(@testfile7, utils.VALUE_LONG, NEAR_END_LONGS, SEED_NEAR_END, flash.FILEMODE_WRITE)
+    appendTypedFile(@testfile7, utils.VALUE_LONG, NEAR_END_LONGS, CROSS_LONGS, SEED_NEAR_END)
+    verifyTypedFile(@testfile7, utils.VALUE_LONG, NEAR_END_LONGS + CROSS_LONGS, SEED_NEAR_END)
+    groupEnd()
+
+    ' --- edge cases - an append that exactly fills a block, then one that starts a new block at the end of a full one
+    utils.startTestGroup(@"Head block only - 5 LONGs short of full, append 5 to fill it exactly, then append 8 more into a new block")
+    writeTypedFile(@testfile9, utils.VALUE_LONG, NEAR_FULL_LONGS, SEED_EXACT, flash.FILEMODE_WRITE)
+    appendTypedFile(@testfile9, utils.VALUE_LONG, NEAR_FULL_LONGS, FILL_LONGS, SEED_EXACT)
+    appendTypedFile(@testfile9, utils.VALUE_LONG, HEAD_LONGS, HEAD_APPEND_LONGS, SEED_EXACT)
+    verifyTypedFile(@testfile9, utils.VALUE_LONG, HEAD_LONGS + HEAD_APPEND_LONGS, SEED_EXACT)
+    groupEnd()
 
     ' --- special case - flush() testing
-    nbrLongs += 9
-    testAppendWithIntermedFlush(nbrLongs, 7, 13)
+    startCount := NEAR_END_LONGS + CROSS_LONGS
+    appendWithFlushes(startCount)
 
-    utils.showFiles()
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
 
-PRI testAppendWithIntermedFlush(initialLongsCount, startingFileCount, startingBlockCount) | startLength, bytesUsed, blocksUsed, blocksAdded
-' --- special case - flush() testing
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
 
-    utils.startTestGroup(@"Certifying Flush - appends to existing file with flush() for each")
-    bytesUsed := initialLongsCount * 4
-    blocksUsed := utils.blockCountForFileSize(bytesUsed)
-    utils.startTest(@"Check F/S status before append of BYTEs")
-    utils.evaluateFileStats(@testfile7, blocksUsed, bytesUsed)
+PRI valueTitle(valueBytes, pBytes, pWords, pLongs) : pTitle
+' Choose the title of a size.
 
-    utils.startTest(@"Get starting length before append of BYTEs")
-    utils.setCheckCountPerTest(2)
-    startLength := flash.file_size(@testfile7)
-    status := flash.error()
-    utils.evaluateSubValue(startLength, @"file_size()", initialLongsCount * 4)
-    utils.evaluateSubStatus(status, @"file_size()", flash.SUCCESS)
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param pBytes - address of the title for BYTEs
+' @param pWords - address of the title for WORDs
+' @param pLongs - address of the title for LONGs
+' @returns pTitle - the one of the three that names the size
 
-    bytesUsed := startLength
+    case valueBytes
+        utils.VALUE_BYTE:
+            pTitle := pBytes
+        utils.VALUE_WORD:
+            pTitle := pWords
+        other:
+            pTitle := pLongs
 
-    ' open file
-    utils.startTest(@"Open File for append")
-    handle := flash.open(@testfile7,"a")
-    utils.evaluateHandle(handle, @"open(,'a')")
+PRI callName(valueBytes, bWrite) : pName
+' Name the call of a size.
 
-    testFlushAppendLongs(handle, @testfile7, initialLongsCount, 6)              ' leaves file open after flush
-    bytesUsed += (6 * 4)
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param bWrite - TRUE for the write call, FALSE for the read call
+' @returns pName - address of zstring naming it
 
-    testFlushAppendLongs(handle, @testfile7, initialLongsCount + 6, 22)         ' leaves file open after flush
-    bytesUsed += (22 * 4)
+    if bWrite
+        pName := valueTitle(valueBytes, @"wr_byte()", @"wr_word()", @"wr_long()")
+    else
+        pName := valueTitle(valueBytes, @"rd_byte()", @"rd_word()", @"rd_long()")
 
-    '  close file
-    utils.startTest(@"Close append file")
-    status := utils.closeHandle(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+PRI writeValue(handle, valueBytes, value) : status
+' Write one value with the call of its size.
 
-    utils.showFileDetails(@testfile7)
+' @param handle - handle of the file open for writing
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param value - the value
+' @returns status - what the call returned
 
-    blocksUsed := utils.blockCountForFileSize(bytesUsed)
+    case valueBytes
+        utils.VALUE_BYTE:
+            status := flash.wr_byte(handle, value)
+        utils.VALUE_WORD:
+            status := flash.wr_word(handle, value)
+        other:
+            status := flash.wr_long(handle, value)
 
-    '  get single file stats and verify against expectation
+PRI readValueOf(handle, valueBytes) : readValue, readStatus
+' Read one value with the call of its size and report whether the read failed: a BYTE or WORD read returns a negative error code on failure; a LONG can hold any value, so only error() reports a failed read.
+
+' @param handle - handle of the open file
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @returns readValue - the value read, or a negative error code for a BYTE or WORD
+' @returns readStatus - SUCCESS, or the error the read reported
+
+    case valueBytes
+        utils.VALUE_BYTE:
+            readValue := flash.rd_byte(handle)
+            readStatus := readValue < 0 ? readValue : flash.SUCCESS
+        utils.VALUE_WORD:
+            readValue := flash.rd_word(handle)
+            readStatus := readValue < 0 ? readValue : flash.SUCCESS
+        other:
+            readValue := flash.rd_long(handle)
+            readStatus := flash.error()
+
+PRI writeTypedFile(pFilename, valueBytes, count, seed, mode) | handle, openStatus, valueIdx, writeStatus, closeStatus
+' Write the values of a seed's pattern to a file with a mode that creates it, inside an audit that expects the file new, steering each allocation to a free block.
+
+' @param pFilename - address of zstring with the file name
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param count - values to write
+' @param seed - the pattern's seed
+' @param mode - flash.FILEMODE_WRITE, or flash.FILEMODE_APPEND of a name no file has
+
+' Local Variables:
+' @local handle - handle of the file being written
+' @local openStatus - what open() reported
+' @local valueIdx - number of the value being written
+' @local writeStatus - what the last write returned
+' @local closeStatus - what close() returned
+
+    audit.auditBegin()
+    utils.startTest(mode == flash.FILEMODE_WRITE ? @"Open File for write" : @"Open File for append")
+    handle, openStatus := utils.openWaitOnHandle(pFilename, mode)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
+
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, mode == flash.FILEMODE_WRITE ? @"open(,'w')" : @"open(,'a')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(valueTitle(valueBytes, @"Write N BYTEs", @"Write N WORDs", @"Write N LONGs"))
+        writeStatus := flash.SUCCESS
+        repeat valueIdx from 0 to count - 1
+            audit.steer()                               ' the block this write may allocate is named, so that no block moves
+            writeStatus := writeValue(handle, valueBytes, audit.patternValue(valueIdx * valueBytes, valueBytes, seed))
+            utils.evaluateSubStatus(writeStatus, callName(valueBytes, TRUE), flash.SUCCESS)
+            if writeStatus <> flash.SUCCESS
+                quit
+
+        utils.startTest(valueTitle(valueBytes, @"ensure all bytes written", @"ensure all words written", @"ensure all longs written"))
+        utils.evaluateSingleValue(valueIdx, callName(valueBytes, TRUE), count)
+
+        utils.startTest(@"ensure no errors on writes")
+        utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
+
+        utils.startTest(@"Close written file")
+        closeStatus := audit.closeFile(handle, TRUE)
+        utils.releaseHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+
+    audit.unsteer()
+    audit.expectNewFile(pFilename, seed, count * valueBytes)
+    utils.startTest(@"Ensure expected file system changes")
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the new file", TRUE)
+
     utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(@testfile7, blocksUsed, bytesUsed)
+    utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", count * valueBytes)
 
-    blocksAdded := blocksUsed - utils.blockCountForFileSize(startLength)
+PRI checkStartLength(pTitle, pFilename, expectedBytes) | startLength, startStatus
+' Start a test of the length a file holds before an append: file_size() must report the expected bytes, and error() must be SUCCESS after it.
 
-    DEBUG("- test ", udec(blocksUsed, blocksAdded, startingBlockCount))
+' @param pTitle - address of zstring with the test's title
+' @param pFilename - address of zstring with the file name
+' @param expectedBytes - the length the file holds before the append
 
-    '  get filesystem stats and verify against expectation
-    utils.startTest(@"Ensure expected file system changes post dual append write")
-    utils.evaluateFSStats(@"post file write", startingFileCount, startingBlockCount + blocksAdded)
+' Local Variables:
+' @local startLength - what file_size() reports before the append
+' @local startStatus - error() after it
 
-PRI testNewAppendBytes(pFilename, count, startingFileCount, startingBlockCount) | bExists
+    utils.startTest(pTitle)
+    startLength := flash.file_size(pFilename)
+    startStatus := flash.error()
+    utils.evaluateSubValue(startLength, @"file_size()", expectedBytes)
+    utils.evaluateSubStatus(startStatus, @"file_size()", flash.SUCCESS)
 
-    utils.startTest(@"Ensure file doesn't exist")
-    utils.setCheckCountPerTest(2)
-    bExists := flash.exists(@testfile1)
-    status := flash.error()
-    utils.evaluateSubValue(bExists, @"exists()", false)
-    utils.evaluateSubStatus(status, @"exists()", flash.SUCCESS)
+PRI appendTypedFile(pFilename, valueBytes, oldCount, addCount, seed) | handle, valueIdx, writeStatus, closeStatus
+' Append the values of a seed's pattern to a file, from where it ends, with "a" inside an audit that expects them appended, steering each allocation to a free block.
 
-    utils.startTest(@"ensure no errors for exists() call ")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+' @param pFilename - address of zstring with the file name
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param oldCount - values the file holds
+' @param addCount - values to append
+' @param seed - the pattern's seed, the same as the file's
 
+' Local Variables:
+' @local handle - handle of the file being appended to
+' @local valueIdx - number of the value being written, counted from the first value of the file
+' @local writeStatus - what the last write returned
+' @local closeStatus - what close() returned
+
+    checkStartLength(valueTitle(valueBytes, @"Get starting length before append of BYTEs", @"Get starting length before append of WORDs", @"Get starting length before append of LONGs"), pFilename, oldCount * valueBytes)
+
+    audit.auditBegin()
     utils.startTest(@"Open File for append")
-    handle := flash.open(pFilename,"a")
+    handle := flash.open(pFilename, flash.FILEMODE_APPEND)
     utils.evaluateHandle(handle, @"open(,'a')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(valueTitle(valueBytes, @"Append count BYTEs", @"Append count WORDs", @"Append count LONGs"))
+        writeStatus := flash.SUCCESS
+        repeat valueIdx from oldCount to oldCount + addCount - 1
+            audit.steer()                               ' the block this write may allocate is named, so that no block moves
+            writeStatus := writeValue(handle, valueBytes, audit.patternValue(valueIdx * valueBytes, valueBytes, seed))
+            utils.evaluateSubStatus(writeStatus, callName(valueBytes, TRUE), flash.SUCCESS)
+            if writeStatus <> flash.SUCCESS
+                quit
 
-    utils.startTest(@"Write N BYTEs")
-    utils.setCheckCountPerTest(1)
-    testValue := 0
-    repeat count
-        testValue++
-        status := flash.wr_byte(handle, testValue)
-        utils.evaluateSubStatus(status, @"wr_byte()", flash.SUCCESS)
+        utils.startTest(@"ensure no errors on writes")
+        utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
 
-    utils.startTest(@"ensure no errors on writes")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+        utils.startTest(@"Close append file")
+        closeStatus := audit.closeFile(handle, TRUE)
+        utils.releaseHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
 
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
+    audit.unsteer()
+    audit.expectAppended(pFilename, seed, oldCount * valueBytes, addCount * valueBytes)
+    utils.startTest(valueTitle(valueBytes, @"Ensure expected file system changes post BYTEs append write", @"Ensure expected file system changes post WORDs append write", @"Ensure expected file system changes post LONGs append write"))
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the append rewrote the last block and added the blocks after it, exactly and only", TRUE)
 
-    '  close file
-    utils.startTest(@"Close written file")
-    status := utils.closeHandle(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    utils.startTest(valueTitle(valueBytes, @"Ensure expected file stats post BYTEs append", @"Ensure expected file stats post WORDs append", @"Ensure expected file stats post LONGs append"))
+    utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", (oldCount + addCount) * valueBytes)
 
-    utils.showFileDetails(pFilename)
+PRI verifyTypedFile(pFilename, valueBytes, count, seed) | handle, openStatus, valueIdx, readValue, readStatus, closeStatus
+' Read a file back with the calls of its value size, each value compared with the pattern, and the end of the file.
 
-    '  get single file stats and verify against expectation
+' @param pFilename - address of zstring with the file name
+' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
+' @param count - values the file holds
+' @param seed - the pattern's seed
+
+' Local Variables:
+' @local handle - handle of the file being read
+' @local openStatus - what open() reported
+' @local valueIdx - number of the value being read
+' @local readValue - the value read
+' @local readStatus - SUCCESS, or the error the read reported
+' @local closeStatus - what close() returned
+
+    utils.startTest(@"Open File for read")
+    handle, openStatus := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
+
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, @"open(,'r')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(valueTitle(valueBytes, @"read expected N BYTEs", @"read expected N WORDs", @"read expected N LONGs"))
+        readStatus := flash.SUCCESS
+        repeat valueIdx from 0 to count - 1
+            readValue, readStatus := readValueOf(handle, valueBytes)
+            if readStatus <> flash.SUCCESS
+                quit
+            utils.evaluateSubValue(readValue, callName(valueBytes, FALSE), audit.patternValue(valueIdx * valueBytes, valueBytes, seed))
+
+        utils.startTest(valueTitle(valueBytes, @"ensure no errors on read BYTEs", @"ensure no errors on read WORDs", @"ensure no errors on read LONGs"))
+        utils.evaluateResultNegError(readStatus, flash.SUCCESS)
+
+        ' one value more than the file holds: a read at the end of the file reports it
+        utils.startTest(valueTitle(valueBytes, @"BAD: read one more BYTE than written", @"BAD: read one more WORD than written", @"BAD: read one more LONG than written"))
+        readValue, readStatus := readValueOf(handle, valueBytes)
+        if valueBytes <> utils.VALUE_LONG
+            readStatus := readValue                     ' a BYTE or WORD read reports the end of the file as its return value
+        utils.evaluateResultNegError(readStatus, flash.E_END_OF_FILE)
+
+        utils.startTest(@"Close read file")
+        closeStatus := utils.closeHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+
+PRI stringLength(stringIdx) : charCount
+' Return the characters of a string of the string file: the first has STRING_FIRST_LENGTH and each has STRING_LENGTH_STEP more than the one before.
+
+' @param stringIdx - number of the string, from 0
+' @returns charCount - its characters, without the zero that ends it
+
+    charCount := STRING_FIRST_LENGTH + stringIdx * STRING_LENGTH_STEP
+
+PRI stringOffset(stringIdx) : fileOffset | idx
+' Return the file offset of a string of the string file: the bytes of every string before it, each with its terminator.
+
+' @param stringIdx - number of the string, from 0
+' @returns fileOffset - the offset of its first character
+
+' Local Variables:
+' @local idx - number of the string added
+
+    fileOffset := FILE_START
+    idx := -1
+    repeat while ++idx < stringIdx
+        fileOffset += stringLength(idx) + 1
+
+PRI buildString(stringIdx) : charCount
+' Build a string of the string file in writeString, its letter repeated and the zero that ends it.
+
+' @param stringIdx - number of the string, from 0
+' @returns charCount - its characters, without the zero
+
+    charCount := stringLength(stringIdx)
+    bytefill(@writeString, STRING_LETTER + stringIdx, charCount)
+    BYTE[@writeString][charCount] := 0
+
+PRI declareStrings(firstString, lastString) | stringIdx, fileOffset
+' Declare the bytes of the strings from one to another at the file offsets they are written at: a fill run of the letter, and a fill run of the zero that ends it.
+
+' @param firstString - number of the first string
+' @param lastString - number of the last string
+
+' Local Variables:
+' @local stringIdx - number of the string declared
+' @local fileOffset - the file offset of its first character
+
+    fileOffset := stringOffset(firstString)
+    repeat stringIdx from firstString to lastString
+        audit.expectRunFill(fileOffset, stringLength(stringIdx), STRING_LETTER + stringIdx)
+        audit.expectRunFill(fileOffset + stringLength(stringIdx), ONE_BYTE, STRING_TERMINATOR)
+        fileOffset += stringLength(stringIdx) + 1
+
+PRI writeStringFile(pFilename, count) | handle, openStatus, stringIdx, writeStatus, closeStatus
+' Write the strings of the string file with wr_str() and "w" inside an audit that expects the file new, steering each allocation to a free block.
+
+' @param pFilename - address of zstring with the file name
+' @param count - strings to write
+
+' Local Variables:
+' @local handle - handle of the file being written
+' @local openStatus - what open() reported
+' @local stringIdx - number of the string being written
+' @local writeStatus - what the last wr_str() returned
+' @local closeStatus - what close() returned
+
+    audit.auditBegin()
+    utils.startTest(@"Open File for write")
+    handle, openStatus := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
+
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, @"open(,'w')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(@"Write N STRINGs")
+        writeStatus := flash.SUCCESS
+        repeat stringIdx from 0 to count - 1
+            buildString(stringIdx)
+            audit.steer()
+            writeStatus := flash.wr_str(handle, @writeString)
+            utils.evaluateSubStatus(writeStatus, @"wr_str()", flash.SUCCESS)
+            if writeStatus <> flash.SUCCESS
+                quit
+
+        utils.startTest(@"ensure no errors on writes")
+        utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
+
+        utils.startTest(@"Close written file")
+        closeStatus := audit.closeFile(handle, TRUE)
+        utils.releaseHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+
+    audit.unsteer()
+    declareStrings(0, count - 1)
+    audit.expectNewFile(pFilename, NO_SEED, stringOffset(count))
+    utils.startTest(@"Ensure expected file system changes")
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the new file", TRUE)
+
     utils.startTest(@"Ensure expected file stats")
-    utils.evaluateFileStats(pFilename, 1, count)
+    utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", stringOffset(count))
 
-    '  get filesystem stats and verify against expectation
-    utils.startTest(@"Ensure expected file system changes post append write")
-    utils.evaluateFSStats(@"post file write", startingFileCount + 1, startingBlockCount + 1)
+PRI appendStringFile(pFilename, oldCount, addCount) | handle, stringIdx, writeStatus, closeStatus
+' Append the strings of the string file that follow the ones it holds, with wr_str() and "a" inside an audit that expects them appended, steering each allocation to a free block.
 
-PRI testAppendBytes(pFilename, initialCount, count, startingFileCount, startingBlockCount) | startLength, bytesUsed, blocksUsed, blocksAdded
+' @param pFilename - address of zstring with the file name
+' @param oldCount - strings the file holds
+' @param addCount - strings to append
 
-    utils.startTest(@"Get starting length before append of BYTEs")
-    utils.setCheckCountPerTest(2)
-    startLength := flash.file_size(pFilename)
-    status := flash.error()
-    utils.evaluateSubValue(startLength, @"file_size()", initialCount)
-    utils.evaluateSubStatus(status, @"file_size()",flash.SUCCESS)
+' Local Variables:
+' @local handle - handle of the file being appended to
+' @local stringIdx - number of the string being written
+' @local writeStatus - what the last wr_str() returned
+' @local closeStatus - what close() returned
 
-    '  open file for append
+    checkStartLength(@"Get starting length before append of STRINGs", pFilename, stringOffset(oldCount))
+
+    audit.auditBegin()
     utils.startTest(@"Open File for append")
-    handle := flash.open(pFilename,"a")
+    handle := flash.open(pFilename, flash.FILEMODE_APPEND)
     utils.evaluateHandle(handle, @"open(,'a')")
-    '    seek to various locations and read longs validating for correct value
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(@"Append N STRINGs")
+        writeStatus := flash.SUCCESS
+        repeat stringIdx from oldCount to oldCount + addCount - 1
+            buildString(stringIdx)
+            audit.steer()
+            writeStatus := flash.wr_str(handle, @writeString)
+            utils.evaluateSubStatus(writeStatus, @"wr_str()", flash.SUCCESS)
+            if writeStatus <> flash.SUCCESS
+                quit
 
-    utils.startTest(@"Append count BYTEs")
-    utils.setCheckCountPerTest(1)
-    testValue := $40
-    repeat count
-        testValue++
-        status := flash.wr_byte(handle, testValue)
-        utils.evaluateSubStatus(status, @"wr_byte()", flash.SUCCESS)
+        utils.startTest(@"ensure no errors on append writes")
+        utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
 
-    utils.startTest(@"ensure no errors on writes")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+        utils.startTest(@"Close append file")
+        closeStatus := audit.closeFile(handle, TRUE)
+        utils.releaseHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
 
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
+    audit.unsteer()
+    declareStrings(oldCount, oldCount + addCount - 1)
+    audit.expectAppended(pFilename, NO_SEED, stringOffset(oldCount), stringOffset(oldCount + addCount) - stringOffset(oldCount))
+    utils.startTest(@"Ensure expected file system changes post STRINGs append write")
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the append rewrote the last block, exactly and only", TRUE)
 
-    '  close file
-    utils.startTest(@"Close append file")
-    status := utils.closeHandle(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    utils.startTest(@"Ensure expected file stats post STRINGs append")
+    utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", stringOffset(oldCount + addCount))
 
-    utils.showFileDetails(pFilename)
+PRI verifyStringFile(pFilename, count) | handle, openStatus, stringIdx, charCount, readLength, readStatus, closeStatus
+' Read the string file back with rd_str(), each string compared with the one built again, and the end of the file.
 
-    bytesUsed := startLength + count
-    blocksUsed := utils.blockCountForFileSize(bytesUsed)
+' @param pFilename - address of zstring with the file name
+' @param count - strings the file holds
 
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats post BYTEs append")
-    utils.evaluateFileStats(pFilename, blocksUsed, bytesUsed)
+' Local Variables:
+' @local handle - handle of the file being read
+' @local openStatus - what open() reported
+' @local stringIdx - number of the string being read
+' @local charCount - its characters
+' @local readLength - what rd_str() returned
+' @local readStatus - SUCCESS, or the error the reads ended with
+' @local closeStatus - what close() returned
 
-    blocksAdded :=  blocksUsed - utils.blockCountForFileSize(startLength)
+    utils.startTest(@"Open File for read")
+    handle, openStatus := utils.openWaitOnHandle(pFilename, flash.FILEMODE_READ)
+    utils.evaluateResultNegError(openStatus, flash.SUCCESS)
 
-    '  get filesystem stats and verify against expectation
-    utils.startTest(@"Ensure expected file system changes post BYTEs append write")
-    utils.evaluateFSStats(@"post file append", startingFileCount, startingBlockCount + blocksAdded)
+    utils.startTest(@"validate handle")
+    utils.evaluateHandle(handle, @"open(,'r')")
+    if handle >= utils.FIRST_HANDLE
+        utils.startTest(@"read expected N STRINGs")
+        readStatus := flash.SUCCESS
+        repeat stringIdx from 0 to count - 1
+            charCount := buildString(stringIdx)
+            readLength := flash.rd_str(handle, @readString, STRING_AREA_BYTES)
+            if readLength < 0
+                readStatus := readLength
+                quit
+            utils.evaluateSubValue(readLength, @"rd_str()", charCount)      ' rd_str() does not count the terminator
+            utils.evaluateSubValue(strcomp(@readString, @writeString), @"rd_str()", TRUE)
 
-PRI testAppendWords(pFilename, initialCount, count, startingFileCount, startingBlockCount) | startLength, bytesUsed, blocksAdded, blocksUsed
+        utils.startTest(@"ensure no errors on read STRINGs")
+        utils.evaluateResultNegError(readStatus, flash.SUCCESS)
 
-    utils.startTest(@"Get starting length before append of WORDs")
-    utils.setCheckCountPerTest(2)
-    startLength := flash.file_size(pFilename)
-    status := flash.error()
-    utils.evaluateSubValue(startLength, @"file_size()", initialCount * 2)
-    utils.evaluateSubStatus(status, @"file_size()", flash.SUCCESS)
+        utils.startTest(@"BAD: read one more STRING than written")
+        flash.rd_str(handle, @readString, STRING_AREA_BYTES)
+        utils.evaluateResultNegError(flash.error(), flash.E_END_OF_FILE)
 
-    '  open file for append
-    utils.startTest(@"Open File for append")
-    handle := flash.open(pFilename,"a")
-    utils.evaluateHandle(handle, @"open(,'a')")
-    '    seek to various locations and read longs validating for correct value
+        utils.startTest(@"Close read file")
+        closeStatus := utils.closeHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
 
-    utils.startTest(@"Append count WORDs")
-    utils.setCheckCountPerTest(1)
-    testValue := $40
-    repeat count
-        testValue++
-        status := flash.wr_word(handle, testValue)
-        utils.evaluateSubStatus(status, @"wr_word()", flash.SUCCESS)
+PRI flushAppend(handle, pFilename, firstValue, addCount, seed) | valueIdx, writeStatus, flushStatus
+' Append LONGs of a seed's pattern through an open append handle and flush() them, with the block the flush allocates named, inside an audit that expects them appended, as the tests of a flush.
 
-    utils.startTest(@"ensure no errors on writes")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+' @param handle - handle of the file open for append
+' @param pFilename - address of zstring with the file name
+' @param firstValue - the LONGs the file holds
+' @param addCount - LONGs to append
+' @param seed - the pattern's seed
 
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
+' Local Variables:
+' @local valueIdx - number of the LONG being written, counted from the first LONG of the file
+' @local writeStatus - what the last write returned
+' @local flushStatus - what flush() returned
 
-    '  close file
-    utils.startTest(@"Close append file")
-    status := utils.closeHandle(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    checkStartLength(@"Get starting length before append of LONGs", pFilename, firstValue * utils.VALUE_LONG)
 
-    utils.showFileDetails(pFilename)
-
-    bytesUsed := startLength + (count * 2)
-    blocksUsed := utils.blockCountForFileSize(bytesUsed)
-
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats post WORDs append")
-    utils.evaluateFileStats(pFilename, blocksUsed, bytesUsed)
-
-    blocksAdded := blocksUsed - utils.blockCountForFileSize(startLength)
-
-    '  get filesystem stats and verify against expectation
-    utils.startTest(@"Ensure expected file system changes post WORDs append write")
-    utils.evaluateFSStats(@"post file append", startingFileCount, startingBlockCount + blocksAdded)
-
-PRI testAppendLongs(pFilename, initialCount, count, startingFileCount, startingBlockCount) | startLength, bytesUsed, blocksUsed, blocksAdded
-
-    utils.startTest(@"Get starting length before append of LONGs")
-    utils.setCheckCountPerTest(2)
-    startLength := flash.file_size(pFilename)
-    status := flash.error()
-    utils.evaluateSubValue(startLength, @"file_size()", initialCount * 4)
-    utils.evaluateSubStatus(status, @"file_size()", flash.SUCCESS)
-
-    '  open file for append
-    utils.startTest(@"Open File for append")
-    handle := flash.open(pFilename,"a")
-    utils.evaluateHandle(handle, @"open(,'a')")
-    '    seek to various locations and read longs validating for correct value
-
+    audit.auditBegin()
     utils.startTest(@"Append count LONGs")
-    utils.setCheckCountPerTest(1)
-    testValue := $40
-    repeat count
-        testValue++
-        status := flash.wr_long(handle, testValue)
-        utils.evaluateSubStatus(status, @"wr_long()", flash.SUCCESS)
-
-    utils.startTest(@"ensure no errors on writes")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
-
-    '  close file
-    utils.startTest(@"Close append file")
-    status := utils.closeHandle(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    utils.showFileDetails(pFilename)
-
-    bytesUsed := startLength + (count * 4)
-    blocksUsed := utils.blockCountForFileSize(bytesUsed)
-
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats post LONGs append")
-    utils.evaluateFileStats(pFilename, blocksUsed, bytesUsed)
-
-    blocksAdded := blocksUsed - utils.blockCountForFileSize(startLength)
-
-    DEBUG("- test ", udec(blocksUsed, blocksAdded, startingBlockCount))
-
-    '  get filesystem stats and verify against expectation
-    utils.startTest(@"Ensure expected file system changes post LONGs append write")
-    utils.evaluateFSStats(@"post file append", startingFileCount, startingBlockCount + blocksAdded)
-
-PRI testFlushAppendLongs(appendHandle, pFilename, initialLongCount, count) | startLength, bytesUsed, blocksUsed
-
-    utils.showFileDetails(pFilename)
-
-    utils.startTest(@"Get starting length before append of LONGs")
-    utils.setCheckCountPerTest(2)
-    startLength := flash.file_size(pFilename)
-    status := flash.error()
-    utils.evaluateSubValue(startLength, @"file_size()", initialLongCount * 4)
-    utils.evaluateSubStatus(status, @"file_size()", flash.SUCCESS)
-
-    utils.startTest(@"Append count LONGs")
-    utils.setCheckCountPerTest(1)
-    testValue := $40
-    repeat count
-        testValue++
-        status := flash.wr_long(appendHandle, testValue)
-        utils.evaluateSubStatus(status, @"wr_long()", flash.SUCCESS)
-        if(status <> flash.SUCCESS)
+    writeStatus := flash.SUCCESS
+    repeat valueIdx from firstValue to firstValue + addCount - 1
+        audit.steer()
+        writeStatus := flash.wr_long(handle, audit.patternValue(valueIdx * utils.VALUE_LONG, utils.VALUE_LONG, seed))
+        utils.evaluateSubStatus(writeStatus, @"wr_long()", flash.SUCCESS)
+        if writeStatus <> flash.SUCCESS
             quit
 
     utils.startTest(@"ensure no errors on writes")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    '  dump commit chain
-    utils.showPendingCommitChain(appendHandle)
+    utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
 
     '  flush changes to file
     utils.startTest(@"Flush append file")
-    status := flash.flush(appendHandle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    audit.steer()
+    flushStatus := flash.flush(handle)
+    audit.unsteer()
+    utils.evaluateResultNegError(flushStatus, flash.SUCCESS)
 
-    utils.showFileDetails(pFilename)
+    audit.expectAppended(pFilename, seed, firstValue * utils.VALUE_LONG, addCount * utils.VALUE_LONG)
+    utils.startTest(@"Ensure expected file system changes post append flush")
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the flush committed the bytes written, exactly and only", TRUE)
 
-    bytesUsed := startLength + (count * 4)
-    blocksUsed := utils.blockCountForFileSize(bytesUsed)
+PRI appendWithFlushes(initialLongsCount) | handle, closeStatus
+' Append to the file of the last group with flush() after each of two runs of LONGs, the handle staying open between, then close it, each change audited.
 
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats post append flush")
-    utils.evaluateFileStats(pFilename, blocksUsed, bytesUsed)
+' @param initialLongsCount - LONGs the file holds before the group
 
-DAT
+' Local Variables:
+' @local handle - handle of the file being appended to
+' @local closeStatus - what close() returned
 
-    expectedStrFileSize     LONG                0
-
-PRI testAppendStrings(pFilename, count, initialFileSize, startingFileCount, startingBlockCount) : strFileSize | startLength, readWriteIdx, pString, blocksAdded, blocksUsed
-
-    utils.startTest(@"Get starting length before append of STRINGs")
-    utils.setCheckCountPerTest(2)
-    startLength := flash.file_size(pFilename)
-    status := flash.error()
-    utils.evaluateSubValue(startLength, @"file_size()", initialFileSize)
-    utils.evaluateSubStatus(status, @"file_size()", flash.SUCCESS)
-
-    '  open file for append
+    utils.startTestGroup(@"Certifying Flush - appends to existing file with flush() for each")
     utils.startTest(@"Open File for append")
-    handle := flash.open(pFilename,"a")
+    handle := flash.open(@testfile7, flash.FILEMODE_APPEND)
     utils.evaluateHandle(handle, @"open(,'a')")
-    '    seek to various locations and read longs validating for correct value
+    if handle >= utils.FIRST_HANDLE
+        flushAppend(handle, @testfile7, initialLongsCount, FIRST_FLUSH_LONGS, SEED_NEAR_END)               ' leaves file open after flush
+        flushAppend(handle, @testfile7, initialLongsCount + FIRST_FLUSH_LONGS, SECOND_FLUSH_LONGS, SEED_NEAR_END)       ' leaves file open after flush
 
-    strFileSize := initialFileSize
-    utils.startTest(@"Append N STRINGs")
-    utils.setCheckCountPerTest(1)
-    repeat readWriteIdx from 10 TO 10 + count - 1
-        pString := utils.pickTestString(readWriteIdx)   ' continues the strings the first write recorded
-        strFileSize += strsize(pString) + 1
-        status := flash.wr_str(handle, pString)
-        utils.evaluateSubStatus(status, @"wr_str()", flash.SUCCESS)
+        '  close file: the flushes committed every byte, so the close changes nothing
+        audit.auditBegin()
+        utils.startTest(@"Close append file")
+        closeStatus := audit.closeFile(handle, TRUE)
+        utils.releaseHandle(handle)
+        utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+        audit.expectNoChange()
+        utils.startTest(@"Ensure expected file system changes post dual append write")
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the close after two flushes changed no block", TRUE)
 
-    utils.startTest(@"ensure no errors on append writes")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+        utils.startTest(@"Ensure expected file stats")
+        utils.evaluateSingleValue(flash.file_size(@testfile7), @"file_size()", (initialLongsCount + FIRST_FLUSH_LONGS + SECOND_FLUSH_LONGS) * utils.VALUE_LONG)
 
-    '  dump commit chain
-    utils.showPendingCommitChain(handle)
-
-    '  close file
-    utils.startTest(@"Close append file")
-    status := utils.closeHandle(handle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
-
-    utils.showFileDetails(pFilename)
-
-    blocksUsed := utils.blockCountForFileSize(strFileSize)
-
-    '  get single file stats and verify against expectation
-    utils.startTest(@"Ensure expected file stats post STRINGs append")
-    utils.evaluateFileStats(pFilename, blocksUsed, strFileSize)
-
-    blocksAdded := blocksUsed - utils.blockCountForFileSize(initialFileSize)
-
-    '  get filesystem stats and verify against expectation
-    utils.startTest(@"Ensure expected file system changes post STRINGs append write")
-    utils.evaluateFSStats(@"post file append", startingFileCount, startingBlockCount + blocksAdded)
+        verifyTypedFile(@testfile7, utils.VALUE_LONG, initialLongsCount + FIRST_FLUSH_LONGS + SECOND_FLUSH_LONGS, SEED_NEAR_END)
+    groupEnd()
 
 CON { license }
 

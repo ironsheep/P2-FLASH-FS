@@ -352,6 +352,14 @@ CON ' ---- The Audit Harness ----
     HARNESS_DAMAGE_RECORDS = HARNESS_DAMAGED_BLOCKS + 1             ' its blocks and the head copy an "r+" close writes
     HARNESS_DAMAGE_OFFSET = audit.FORMAT_BODY_DATA + 100            ' the body block's byte at or after which the damage clears a bit..
     HARNESS_REDAMAGE_OFFSET = audit.FORMAT_BODY_DATA + 200          ' ..and the byte at or after which a bit is cleared inside an audit
+    HARNESS_TRIM_SEED    = $60                                      ' the bytes of the circular files the trim steps write
+    HARNESS_TRIM_LIMIT   = 5000                                     ' their limit: the trim keeps the data from deep inside the second block
+    HARNESS_TRIM_NEW_BYTES = audit.FORMAT_HEAD_BYTES + 2 * audit.FORMAT_BODY_BYTES + 500        ' a new circular file's bytes: a head, two body blocks and 500 bytes of a last block
+    HARNESS_TRIM_ADD_BYTES = 4200                                   ' an append that drops the block the first trim keeps at the head
+    HARNESS_TRIM_SMALL_BYTES = 50                                   ' an append that drops no block
+    HARNESS_TRIM_FIRST_START = HARNESS_TRIM_NEW_BYTES - HARNESS_TRIM_LIMIT     ' the pattern offset of the first byte the first trim keeps
+    HARNESS_TRIM_SECOND_START = HARNESS_TRIM_NEW_BYTES + HARNESS_TRIM_ADD_BYTES - HARNESS_TRIM_LIMIT    ' ..and the second
+    HARNESS_TRIM_NO_START = 0                                       ' a pattern offset of a new file's first byte, and the wrong one declared
 
 CON ' ---- Audited Writers ----
 
@@ -424,6 +432,8 @@ DAT ' ---- Names ----
     harnessDamagedName BYTE "fh_damaged.bin", 0                     ' the three-block file whose body block is damaged
     harnessBesideName BYTE  "fh_beside.bin", 0                      ' the file written beside the damage, every violation declared
     harnessBesideTwinName BYTE "fh_beside_twin.bin", 0              ' the file written beside it, one violation left undeclared
+    harnessTrimName BYTE    "fh_trim.bin", 0                        ' the circular file the trim steps close past its limit
+    harnessTrimTwinName BYTE "fh_trim_twin.bin", 0                  ' the circular file declared with a limit one byte too many
     repairBgName    BYTE    "fr_background.bin", 0                 ' the file beside the repairs
     repairV3Name    BYTE    "fr_v3_copies.bin", 0                   ' the head planted at two lifecycles
     fullRefusedName BYTE    "ff_refused.bin", 0                     ' the file the full flash refuses
@@ -697,6 +707,10 @@ PRI testAuditHarness()
         harnessChainCatchStep()
         harnessChainOutsideStep()
         harnessChainForgetStep()
+        harnessTrimStep(@"auditEnd() passes a new circular file written past its limit and trimmed by close(), declared with expectTrimmed()", @harnessTrimName, NO_BYTES, HARNESS_TRIM_NO_START, HARNESS_TRIM_NEW_BYTES, HARNESS_TRIM_LIMIT, HARNESS_TRIM_NO_START, TRUE)
+        harnessTrimStep(@"auditEnd() passes an append that trims a circular file and drops a block, declared with expectTrimmed()", @harnessTrimName, HARNESS_TRIM_LIMIT, HARNESS_TRIM_FIRST_START, HARNESS_TRIM_ADD_BYTES, HARNESS_TRIM_LIMIT, HARNESS_TRIM_FIRST_START, TRUE)
+        harnessTrimStep(@"auditEnd() fails expectTrimmed() declared with the wrong pattern offset for the file's first byte", @harnessTrimName, HARNESS_TRIM_LIMIT, HARNESS_TRIM_SECOND_START, HARNESS_TRIM_SMALL_BYTES, HARNESS_TRIM_LIMIT, HARNESS_TRIM_NO_START, FALSE)
+        harnessTrimStep(@"auditEnd() fails expectTrimmed() declared with a limit one byte too many: the data offset and the bytes differ", @harnessTrimTwinName, NO_BYTES, HARNESS_TRIM_NO_START, HARNESS_TRIM_NEW_BYTES, HARNESS_TRIM_LIMIT + ONE_BYTE, HARNESS_TRIM_NO_START, FALSE)
         harnessGroupEndStep()
         harnessDamageBesideStep(@harnessBesideName, TRUE)
         harnessDamageBesideStep(@harnessBesideTwinName, FALSE)
@@ -958,6 +972,39 @@ PRI harnessMoveStep(pName, seed, bExact) | status, fileIdx, targetAddr, nameStat
     if bExact
         audit.expectMoved(HARNESS_ONE_MOVE)
     harnessVerdict(bExact, @"auditEnd(): the new file and the move, exactly and only", @"auditEnd() fails the move no expectation declares: one move found against none declared")
+
+PRI harnessTrimStep(pTitle, pName, oldLength, firstOffset, addBytes, declaredLimit, declaredStart, bExact) | status, handle, bWritten, closeStatus
+' Write bytes through an "a" circular handle with a limit of HARNESS_TRIM_LIMIT and close it, its close trimming the file, inside an audit that declares the close with expectTrimmed() and the one move of its two allocations: declared as it is, auditEnd() passes; declared with a wrong limit or a wrong pattern offset it fails, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param pName - address of zstring with the file name
+' @param oldLength - the file's length before the close, 0 for a new file
+' @param firstOffset - the pattern offset of the file's first byte before the close
+' @param addBytes - bytes written
+' @param declaredLimit - the limit the expectation declares
+' @param declaredStart - the pattern offset of the file's first byte the expectation declares
+' @param bExact - TRUE when the expectation is as the close is, FALSE when it is wrong
+
+' Local Variables:
+' @local status - what auditBegin() returned
+' @local handle - handle of the circular file
+' @local bWritten - TRUE when the bytes were written
+' @local closeStatus - what close() returned
+
+    utils.startTest(pTitle)
+    status := audit.auditBegin()
+    utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+    handle := flash.open_circular(pName, flash.FILEMODE_APPEND, HARNESS_TRIM_LIMIT)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open_circular() 'a' returns a handle", TRUE)
+    if isUsableHandle(handle)
+        bWritten := audit.writePattern(handle, firstOffset + oldLength, addBytes, HARNESS_TRIM_SEED, TRUE)
+        utils.evaluateSubValue(bWritten, @"the bytes are written", TRUE)
+        closeStatus := audit.closeFile(handle, TRUE)                            ' one block named: the close's second allocation moves the block its first took
+        utils.evaluateSubStatus(closeStatus, @"close() commits the bytes and trims the file", flash.SUCCESS)
+    audit.expectTrimmed(pName, HARNESS_TRIM_SEED, oldLength, addBytes, declaredLimit, declaredStart)
+    audit.expectMoved(HARNESS_ONE_MOVE)
+    ' a wrong expectation must fail: the findings it shows above the verdict, the data offset, the length or the bytes that differ, are expected
+    harnessVerdict(bExact, @"auditEnd(): the append and the trim, exactly and only", @"auditEnd() fails the trim declared wrongly")
 
 PRI harnessVerdict(bExact, pPassText, pFailText)
 ' Record auditEnd()'s verdict on a step's audit: TRUE where the step declares its operation exactly, FALSE where it declares it wrongly, whose findings shown above the verdict are then expected.

@@ -2,13 +2,33 @@
 ''
 ''   File....... RT_read_circular_compat_tests.spin2
 ''   Purpose.... This object exercises the open_circular() and read/write to circular files of the Flash file system
+''               on files that the v1.4.0 driver wrote: the files are audited against the old block format
+''               before any is read, then read, copied, renamed and grown past their limit, each change audited
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... DEC 2023
-''   Updated.... 24 DEC 2023
+''   Updated.... 03 DEC 2026
 ''
 '' =================================================================================================
+
+{ The flash this program mounts is the one the v1.4.0 driver left: tools/run_tests.sh writes the files with
+  fixtures/populate_v14.spin2 compiled against that driver, and runs nothing else before this program.  They
+  are records, each its marker, its number, a fill byte of its number and the CRC of the rest.
+
+  Before any file is read the checker audits the flash, read raw: it finds no violation, and each file is
+  as THEOPSv2.md "The v1.4 head block" gives it: the long at $004 of its head is the 32-bit CRC of its name
+  and terminator, the name follows at $008 and then $FF to $087, its length is at least the bytes its limit
+  keeps and its data CRC is that of the last bytes of the records written.
+
+  Every operation after that which changes the flash is audited with RT_audit_utilities: the copy of a file
+  into a new circular file, the rename of a v1.4 head and of a trimmed head, and the close that grows a v1.4
+  file past its limit, whose head must leave holding the CRC19 of the name in bits 31..12 of $004 and the
+  data offset of the trim.  The bytes of a record are known to the program, which declares them with
+  expectRunFill() for each stretch of equal bytes; the one block named for the trimming close is taken by
+  the commit and moved by the trim's allocation, so it also declares the one move.  Each group ends with
+  auditGroupEnd().
+}
 
 CON
 
@@ -25,33 +45,48 @@ CON
 
 OBJ
     flash       : "flash_fs"
+    fsck        : "flash_fs_fsck_utility"
+    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON
     RECORD_LEN               = 1024                                 ' just for fun, tiny but even number of longs
-    RECORD_DATA_LEN          = RECORD_LEN - 12
+    RECORD_MARK              = $beadfeed                            ' visual start of record marker
+    RECORD_FILL_BASE         = $40                                  ' the fill byte of a record is this plus its number
+    RECORD_HEADER_BYTES      = 8                                    ' the marker and the number
+    RECORD_CRC_BYTES         = 4                                    ' the CRC the record ends with
 
     CIRCULAR_LEN_IN_BYTES    = RECORD_LEN * 8                       ' 8_192 bytes
     OLD_FORMAT_READ_RECORDS  = 2                                    ' records read before the relative seek checks
 
-    ' the on-flash head block, as the format specification gives it, independent of the driver's own names
-    HEAD_CRC_WORD_INDEX      = 1                                    ' the long at $004 of a head block: the filename CRC word
-    HEAD_NAME_OFFSET         = $008                                 ' the filename starts at $008 of a head block
-    CRC19_POLYNOMIAL         = $B5827                               ' filename CRC of a head block: the CRC19 in bits 31..12 of the word
-    CRC19_REVERSE_BITS       = 19
-    CRC19_MASK               = $FFFFF                               ' the 20 bits a CRC19 fills
-    CRC32_POLYNOMIAL         = $AD0424F3                            ' filename CRC of an old head block: the whole word, terminator included
-    CRC32_REVERSE_BITS       = 31
+    HEAD_PLACE               = 0                                    ' the place of a file's head on its chain
+    MAX_CHAIN                = 8                                    ' blocks of a chain recorded
+    NO_SEED                  = 0                                    ' the seed of an expectation whose bytes are all declared with runs
+    ONE_MOVE                 = 1                                    ' the moves of a close that trims: the block named for it is taken by the commit and moved by the trim
+    NO_BYTES                 = 0                                    ' the length of a file that does not exist yet, and a count of bytes that differ
+    NO_BITS                  = 0                                    ' the value of bits that are all clear
+    NOT_RECORDED             = -1                                   ' the length of the file the copy takes, before it is audited
+
+    V14_FILES                = 10                                   ' files the populator wrote
+    A1_RECORDS               = 6                                    ' records the populator wrote to each file in all
+    A2_RECORDS               = 8
+    A3_RECORDS               = 12
+    B1_RECORDS               = 8                                    ' 3, then 5 more
+    B2_RECORDS               = 11                                   ' 3, then 8 more
+    B3_RECORDS               = 14                                   ' 3, then 11 more
+    B4_RECORDS               = 17                                   ' 3, then 14 more
+    C1_RECORDS               = 12                                   ' 8, then 4 more
+    C2_RECORDS               = 14                                   ' 8, then 6 more
+    D2_RECORDS               = 20                                   ' 11, then 9 more
+
     FIRST_APPENDED_RECORD    = 9                                    ' the 8 records the populator wrote to the file the grow cases take fill the limit
     GROWN_RECORD_COUNT       = 2                                    ' records appended past the limit
     TOTAL_RECORDS_AFTER_GROW = FIRST_APPENDED_RECORD + GROWN_RECORD_COUNT - 1
-    A1_RECORDS               = 6                                    ' records the populator wrote to the file the rename case takes
 
 DAT
 
     renamedA1           BYTE                    "rw0KB-A1-renamed.bin", 0
     renamedA2           BYTE                    "rw0KB-A2-renamed.bin", 0
-    sigList             LONG                    0[flash.MAX_FILE_LEN_IN_BLOCKS * 2]
 
     testfileA1          BYTE                    "rw0KB-A1-blocks.bin", 0
     testfileA2          BYTE                    "rw0KB-A2-blocks.bin", 0
@@ -61,31 +96,22 @@ DAT
     testfileB3          BYTE                    "rw3KB-B3-blocks.bin", 0
     testfileB3a         BYTE                    "rw3KB-B3a-blocks.bin", 0
     testfileB4          BYTE                    "rw3KB-B4-blocks.bin", 0
-    testfileB5          BYTE                    "rw3KB-B5-blocks.bin", 0
     testfileC1          BYTE                    "rw8KB-C1-blocks.bin", 0
     testfileC2          BYTE                    "rw8KB-C2-blocks.bin", 0
-'testfileC3      BYTE    "rw8KB-C3-blocks.bin", 0
-'testfileD1      BYTE    "rw9KB-D1-blocks.bin", 0
     testfileD2          BYTE                    "rw9KB-D2-blocks.bin", 0
 
-record
-    recordMARK          LONG                    $beadfeed           ' visual start of record marker
-    recordID            LONG                    0
-    recordData          LONG                    0[RECORD_DATA_LEN/4]
-    recordCRC           LONG                    0
-recordEnd
+                        ALIGNL
+    recordBuf           LONG                    0[RECORD_LEN / 4]   ' the record being written, read or declared
+    chainAddrs          LONG                    0[MAX_CHAIN]        ' the blocks of the file being audited
 
     status              LONG                    0
     bValue              LONG                    0
-    handle              LONG                    0
-    testValue           LONG                    0
     rdLength            LONG                    0
-
-    expectedFileSize    LONG                    0
-    expectedFileBlocks  LONG                    0
-    allocatedFileSize   LONG                    0
+    b3Length            LONG                    NOT_RECORDED        ' the length of the v1.4 file B3, decoded raw by the checker
 
 PUB go()
+'' Run every compatibility test, then show the result.
+''
 
     utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
@@ -96,8 +122,6 @@ PUB go()
     utils.evaluateSubValue(bValue, @"can_mount()", TRUE)
     utils.evaluateSubStatus(status, @"can_mount()", flash.SUCCESS)
 
-    utils.showMountSignatures()
-
     ' utils.startTest(@"Format Flash")
     ' status := flash.format()      ' Comment out this line to not erase all files
     ' utils.evaluateResultNegError(status, flash.SUCCESS)
@@ -106,10 +130,13 @@ PUB go()
     status := flash.mount()
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
-    utils.ShowStats()                                                                          ' should have empty filesystem
-    utils.showFiles()
-
     utils.showChipAndDriverVersion()
+    utils.setCheckCountPerTest(1)                                                              ' each check of a case is shown on its own
+
+    ' the flash the populator left, audited against the old format before any file is read
+    utils.startTestGroup(@"the files the v1.4 driver wrote, audited against the old block format before they are read")
+    auditV14Flash()
+    groupEnd()
 
     ' Test Cases:
     '  Limit 8kb
@@ -136,118 +163,79 @@ PUB go()
     '   A - Cases with NO starting file (0kb)
     '     A1 - write less than 8kb                      - close as file -> end with file less than limit
     utils.startTestGroup(@"A1 Append 6KB circular to empty file")
-    ' testAppendRecords(@testfileA1, 6, 0, 0)             ' this creates file (6,144 = 2 blocks)
-    utils.testVerifyRecords(@testfileA1, 6, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)        ' this verifies all of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileA1, A1_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies all of file
+    groupEnd()
 
     '     A2 - write 8kb                                - close as file -> end with file at limit
     utils.startTestGroup(@"A2 Append 8KB circular to empty file")
-    ' testAppendRecords(@testfileA2, 8, 1, 2)             ' this creates file (8,192 = 3 blocks)
-    utils.testVerifyRecords(@testfileA2, 8, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)        ' this verifies all of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileA2, A2_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies all of file
+    groupEnd()
 
     '     A3 - write more than 8kb (12kb)               - (move head, canceling prior head and block(s)) moves head into chain, lops off head part of chain -> end with file at limit
     utils.startTestGroup(@"A3 Append 12KB circular to empty file")
-    ' testAppendRecords(@testfileA3, 12, 2, 5)            ' this creates file (12,132 = 4 blocks, froncated to 3 blocks)
-    utils.testVerifyRecords(@testfileA3, 12, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileA3, A3_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     '   B - Cases with SHORTer starting file (3kb)
     '     B1 - write amount that will still fit in 8kb  - close as file -> end with file at limit (tail gets replaced) -> end with file less than limit
     utils.startTestGroup(@"B1 Append 5KB circular to 3kb file")
-    ' testAppendRecords(@testfileB1, 3, 3, 8) ' this creates file (3,072 = 1 block)
-    ' testAppendRecords(@testfileB1, 5, 4, 9) ' this appends to file (8,192 = 3 blocks)
-    utils.testVerifyRecords(@testfileB1, 8, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)        ' this verifies last 8k of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileB1, B1_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     '     B2 - write amount that will fill 8kb          - close as file -> end with file at limit (tail gets replaced) -> end with file at limit
     utils.startTestGroup(@"B2 Append 8KB circular to 3kb file")
-    ' testAppendRecords(@testfileB2, 3, 4, 11) ' this creates file (3,072 = 1 block)
-    ' testAppendRecords(@testfileB2, 8, 5, 12) ' this appends to file (11,264 = 3 blocks)
-    utils.testVerifyRecords(@testfileB2, 11, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileB2, B2_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     '     B3 - write 8kb                                - moved head of file to head of chain, remove orig file -> end with file at limit
     utils.startTestGroup(@"B3 Append 11KB circular to 3kb file")
-    ' testAppendRecords(@testfileB3, 3, 5, 14) ' this creates file (3,072 = 1 block)
-    ' testAppendRecords(@testfileB3, 11, 6, 15) ' this appends to file (truncates to 12,132 last 8,192 valid = 3 blocks)
-    utils.testVerifyRecords(@testfileB3, 14, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    utils.testVerifyRecords(@testfileB3, B3_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     utils.startTestGroup(@"B3a Seek within file that was append 11KB circular to 3kb file")
     testCopyFile(@testfileB3, @testfileB3a)
     utils.startTestGroup(@"Exercise seeks in new format circular file")
-    utils.showFileChain(@testfileB3a)
-    utils.testVerifySeekRecords(@testfileB3a, 14, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' this verifies seeks within last 8k of file
-
-    utils.showFiles()
+    utils.testVerifySeekRecords(@testfileB3a, B3_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' this verifies seeks within last 8k of file
+    groupEnd()
 
     '     B4 - write more than 8kb (9kb)                - move head into middle of chain, (remove orig file, remove from of chain prior to head) -> end with file at limit
     utils.startTestGroup(@"B4 Append 14KB circular to 3kb file")
-    ' testAppendRecords(@testfileB4, 3, 6, 17) ' this creates file (3,072 = 1 block)
-    ' testAppendRecords(@testfileB4, 14, 7, 18) ' this appends to file (truncates to 12,132 last 8,192 valid = 3 blocks)
-    utils.testVerifyRecords(@testfileB4, 17, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileB4, B4_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     '   C - Cases with 8kb starting file (multi-block file)
     '     C1 - write more than 8kb (3kb)                - move head into file, (remove orig file, remove from of chain prior to head) -> end with file at limit
     utils.startTestGroup(@"C1 Append 4KB circular to 8kb file")
-    ' testAppendRecords(@testfileC1, 8, 7, 20) ' this creates file (8,192 = 3 blocks)
-    ' testAppendRecords(@testfileC1, 4, 8, 23) ' this appends to file (truncates to 12,132 last 8,192 valid = 3 blocks)
-    utils.testVerifyRecords(@testfileC1, 12, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileC1, C1_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     '     C2 - write more than 8kb (6kb)                - move head into file, append tail to file (removed front block(s) of orig file) -> end with file at limit
     utils.startTestGroup(@"C2 Append 6KB circular to 8kb file")
-    ' testAppendRecords(@testfileC2, 8, 8, 23) ' this creates file (8,192 = 3 blocks)
-    ' testAppendRecords(@testfileC2, 6, 9, 26) ' this appends to file (truncates to 12,132 last 8,192 valid = 3 blocks)
-    utils.testVerifyRecords(@testfileC2, 14, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
-
-    utils.showFiles()
-
-    '     C3 - write more than 8kb (9kb)                - move head into middle of chain (remove orig file, remove from of chain prior to head) -> end with file at limit
-    ' utils.startTestGroup(@"C3 Append 9KB circular to 8kb file")
-    ' testAppendRecords(@testfileC3, 8, 9, 26) ' this creates file (8,192 = 3 blocks)
-    ' testAppendRecords(@testfileC3, 9, 10, 29) ' this appends to file (truncates to 12,132 last 8,192 valid = 3 blocks)
-    ' testVerifyRecords(@testfileC3, 17) ' this verifies last 8k of file
-
-    ' utils.showFiles()
+    utils.testVerifyRecords(@testfileC2, C2_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     '   D - Cases with LONGer starting file (11kb)
-    '     D1 - write 6k                                 - move head into file, append tail to file (removed front block(s) of orig file) -> end with file at limit
-    ' utils.startTestGroup(@"D1 Append 6KB circular to 11kb file")
-    ' testAppendRecords(@testfileD1, 11, 10, 29) ' this creates file (11,264 = 3 blocks)
-    ' testAppendRecords(@testfileD1, 6, 11, 32) ' this appends to file (truncates to 12,132 last 8,192 valid = 3 blocks)
-    ' testVerifyRecords(@testfileD1, 17) ' this verifies last 8k of file
-
-    ' utils.showFiles()
-
     '     D2 - write more than 8kb (9kb)                - move head into middle of chain, (remove orig file, remove from of chain prior to head) -> end with file at limit
     utils.startTestGroup(@"D2 Append 9KB circular to 11kb file")
-    ' testAppendRecords(@testfileD2, 11, 11, 32) ' this creates file (11,264 = 3 blocks)
-    ' testAppendRecords(@testfileD2, 9, 12, 35) ' this appends to file (truncates to 12,132 last 8,192 valid = 3 blocks)
-    utils.testVerifyRecords(@testfileD2, 20, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
-
-    utils.showFiles()
+    utils.testVerifyRecords(@testfileD2, D2_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)       ' this verifies last 8k of file
+    groupEnd()
 
     utils.startTestGroup(@"Relative seek in an old format circular file")
-    testOldFormatRelativeSeek(@testfileD2, 20)
+    testOldFormatRelativeSeek(@testfileD2, D2_RECORDS)
+    groupEnd()
 
     ' the cases below change files the cases above read, so they run after every one of those
     utils.startTestGroup(@"rename() of a file whose head block holds the CRC32 of its name")
     testRenameOldFormatHead()
+    groupEnd()
 
     utils.startTestGroup(@"A circular file whose head block holds the CRC32 of its name, grown past its limit")
     testTrimOldFormatHead()
+    groupEnd()
 
     utils.startTestGroup(@"rename() of a trimmed circular file")
     testRenameTrimmedHead()
+    groupEnd()
 
     utils.startTest(@"Unmount Flash")
     status := flash.unmount()                                                                  ' Comment out this line to not erase all files
@@ -256,8 +244,137 @@ PUB go()
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_read_circular_compat_tests")
 
-PRI testCopyFile(pOldFilename, pNewFilename) | rdHandle, wrHandle, rdStatus, wrStatus, wrLength, totalWritten, totalRead
-' Copy an existing file to a new name.
+PRI groupEnd()
+' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
+
+    utils.startTest(@"the group's flash is whole and mount-stable")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI auditV14Flash()
+' Check the whole flash the populator left with the checker, then each file against the old format table: one test for the flash and one for each of the ten files.
+
+    utils.startTest(@"check_full() reads every block and finds no violation: the populator left ten files")
+    audit.beginExpect(TRUE, flash.SUCCESS)
+    utils.evaluateSubValue(audit.runCheck(TRUE), @"check_full() reads every block", TRUE)
+    utils.evaluateSubValue(audit.expectViolations(), @"check_full() finds no violation of the format", TRUE)
+    utils.evaluateSubValue(fsck.file_count(), @"file_count()", V14_FILES)
+
+    auditV14File(@"the v1.4 file A1 is as the old-format table says, its length and data CRC those of its records", @testfileA1, A1_RECORDS)
+    auditV14File(@"the v1.4 file A2 is as the old-format table says, its length and data CRC those of its records", @testfileA2, A2_RECORDS)
+    auditV14File(@"the v1.4 file A3 is as the old-format table says, its length and data CRC those of its records", @testfileA3, A3_RECORDS)
+    auditV14File(@"the v1.4 file B1 is as the old-format table says, its length and data CRC those of its records", @testfileB1, B1_RECORDS)
+    auditV14File(@"the v1.4 file B2 is as the old-format table says, its length and data CRC those of its records", @testfileB2, B2_RECORDS)
+    auditV14File(@"the v1.4 file B3 is as the old-format table says, its length and data CRC those of its records", @testfileB3, B3_RECORDS)
+    auditV14File(@"the v1.4 file B4 is as the old-format table says, its length and data CRC those of its records", @testfileB4, B4_RECORDS)
+    auditV14File(@"the v1.4 file C1 is as the old-format table says, its length and data CRC those of its records", @testfileC1, C1_RECORDS)
+    auditV14File(@"the v1.4 file C2 is as the old-format table says, its length and data CRC those of its records", @testfileC2, C2_RECORDS)
+    auditV14File(@"the v1.4 file D2 is as the old-format table says, its length and data CRC those of its records", @testfileD2, D2_RECORDS)
+
+PRI auditV14File(pTitle, pFilename, totalRecords) | fileIdx, headAddr, pBlock, firstLong, fillerCnt, byteIdx, fileLen, minLen, maxLen
+' Check one file the v1.4 driver wrote against THEOPSv2.md "The v1.4 head block": its head block and its length and data CRC, as one test.
+' A file the limit cut holds the whole blocks the v1.4 trim kept, so its length is at least the limit and at most what was written.
+
+' @param pTitle - address of zstring naming the test
+' @param pFilename - address of zstring with the file name
+' @param totalRecords - records the populator wrote to the file in all
+
+' Local Variables:
+' @local fileIdx - the file's entry in the checker's file table
+' @local headAddr - its head block
+' @local pBlock - the driver's raw buffer holding the head, or its code
+' @local firstLong - the head's first long
+' @local fillerCnt - bytes between the name's terminator and $088 that are not $FF
+' @local byteIdx - the byte of the head looked at
+' @local fileLen - the file's length, decoded raw by the checker
+' @local minLen - the fewest bytes the file may hold
+' @local maxLen - the most bytes it may hold: every byte written
+
+    utils.startTest(pTitle)
+    fileIdx := fsck.find_file(pFilename)
+    utils.evaluateSubValue(fileIdx >= 0, @"find_file(): the file is on the flash", TRUE)
+    if fileIdx >= 0
+        headAddr := fsck.file_block(fileIdx, HEAD_PLACE)
+        pBlock := flash.raw_read_block(headAddr)
+        utils.evaluateSubValue(pBlock > 0, @"raw_read_block() reads the head block", TRUE)
+        if pBlock > 0
+            firstLong := LONG[pBlock][0]
+            utils.evaluateSubValue(audit.formatIsActive(audit.formatLife(firstLong)), @"the head's lifecycle is active", TRUE)
+            utils.evaluateSubValue(firstLong & audit.FORMAT_TYPE_BODY, @"bit 1 of the first long is clear: a head block", NO_BITS)
+            utils.evaluateSubValue(firstLong & audit.FORMAT_RESERVED_BITS, @"bits 4..2 of the first long are 111", audit.FORMAT_RESERVED_BITS)
+            utils.evaluateSubValue(LONG[pBlock][audit.FORMAT_NAME_CRC_LONG], @"long at $004 is the 32-bit CRC of the name and its terminator", audit.formatV14NameCrc(pFilename))
+            utils.evaluateSubValue(strcomp(pBlock + audit.FORMAT_NAME_OFFSET, pFilename), @"name at $008, then its terminator", TRUE)
+            fillerCnt := NO_BYTES
+            repeat byteIdx from audit.FORMAT_NAME_OFFSET + strsize(pFilename) + audit.FORMAT_TERMINATOR_BYTES to audit.FORMAT_HEAD_DATA - 1
+                if BYTE[pBlock][byteIdx] <> audit.FORMAT_ERASED_BYTE
+                    fillerCnt++
+            utils.evaluateSubValue(fillerCnt, @"bytes after the name's terminator up to $087 that are not the $FF of a v1.4 head", NO_BYTES)
+
+        fileLen := fsck.file_length(fileIdx)
+        minLen := (totalRecords * RECORD_LEN) <# CIRCULAR_LEN_IN_BYTES
+        maxLen := totalRecords * RECORD_LEN
+        if fileLen >= minLen and fileLen <= maxLen
+            utils.evaluateSubValue(fsck.file_data_crc(fileIdx), @"data CRC of the file is the CRC of the last bytes of the records written", recordStreamCrc(totalRecords, fileLen))
+            utils.evaluateSubValue(audit.recordChain(pFilename, @chainAddrs, MAX_CHAIN), @"blocks of the chain, against the blocks its length needs", audit.formatBlockCount(fileLen))
+        else
+            utils.evaluateSubValue(fileLen, @"file length is at least the limit and at most the bytes written: the length decoded raw", minLen)
+        if pFilename == @testfileB3
+            b3Length := fileLen
+
+PRI buildRecord(recordNbr)
+' Build a record in recordBuf: its marker, its number, the fill byte of its number and the CRC of those bytes.
+
+' @param recordNbr - number of the record, from 1
+
+    LONG[@recordBuf][0] := RECORD_MARK
+    LONG[@recordBuf][1] := recordNbr
+    bytefill(@recordBuf + RECORD_HEADER_BYTES, RECORD_FILL_BASE + recordNbr, RECORD_LEN - RECORD_HEADER_BYTES - RECORD_CRC_BYTES)
+    LONG[@recordBuf][(RECORD_LEN / 4) - 1] := utils.record_crc(@recordBuf, RECORD_LEN)
+
+PRI recordStreamCrc(totalRecords, fileLen) : streamCrc | firstPos, firstIdx, recordIdx, fromByte
+' Compute the data CRC of the last bytes of a stream of records, as the checker's data_crc() takes a file's bytes in order from its seed.
+
+' @param totalRecords - records the stream holds
+' @param fileLen - bytes at the end of the stream the file holds
+' @returns streamCrc - the CRC after them
+
+' Local Variables:
+' @local firstPos - the stream offset of the first byte
+' @local firstIdx - the record that byte is in, from 0
+' @local recordIdx - the record taken, from 0
+' @local fromByte - the byte of the record the CRC starts at
+
+    streamCrc := audit.AUDIT_CRC_SEED
+    firstPos := totalRecords * RECORD_LEN - fileLen
+    firstIdx := firstPos / RECORD_LEN
+    recordIdx := firstIdx
+    repeat while recordIdx < totalRecords
+        buildRecord(recordIdx + 1)
+        fromByte := 0
+        if recordIdx == firstIdx
+            fromByte := firstPos - firstIdx * RECORD_LEN
+        streamCrc := fsck.data_crc(streamCrc, @recordBuf + fromByte, RECORD_LEN - fromByte)
+        recordIdx++
+
+PRI declareStream(fromPos, toPos, shift) | recordIdx, lowPos, highPos
+' Declare the bytes of the stream of records from one offset up to another with a fill run for each stretch of equal bytes, at the stream offsets less a shift: the file offsets of a file that holds the stream from the shift.
+
+' @param fromPos - the stream offset of the first byte
+' @param toPos - the stream offset after the last byte
+' @param shift - the stream offset of the file's first byte, or 0 where the runs are at stream offsets
+
+' Local Variables:
+' @local recordIdx - the record taken, from 0
+' @local lowPos - the stream offset of the first byte declared of that record
+' @local highPos - the stream offset after the last
+
+    repeat recordIdx from fromPos / RECORD_LEN to (toPos - 1) / RECORD_LEN
+        buildRecord(recordIdx + 1)
+        lowPos := fromPos #> (recordIdx * RECORD_LEN)
+        highPos := toPos <# ((recordIdx + 1) * RECORD_LEN)
+        audit.expectRunBytes(@recordBuf + lowPos - recordIdx * RECORD_LEN, lowPos - shift, highPos - lowPos)
+
+PRI testCopyFile(pOldFilename, pNewFilename) | rdHandle, wrHandle, rdStatus, wrStatus, wrLength, totalWritten, totalRead, closeStatus, lastRecord
+' Copy an existing file to a new circular file, inside an audit that expects the copy: the bytes of the old file, whose length the checker decoded before, are the newest of its records, and the close trims them to the limit.
 '
 ' @param pOldFilename - address of zstring with existing file name
 ' @param pNewFilename - address of zstring with new file name
@@ -268,39 +385,35 @@ PRI testCopyFile(pOldFilename, pNewFilename) | rdHandle, wrHandle, rdStatus, wrS
 ' @local wrLength - bytes the latest write returned
 ' @local totalWritten - bytes written to the copy
 ' @local totalRead - bytes read from the original
+' @local closeStatus - what close() returned
+' @local lastRecord - number of the last record of the old file
 
     totalRead := 0
     totalWritten := 0
     wrStatus := flash.SUCCESS
     utils.startTestGroup(@"Copy file")
-    utils.showFileChain(pOldFilename)
 
     utils.startTest(@"Ensure old exists")
     status := flash.exists(pOldFilename)
     utils.evaluateSingleValue(status, @"exists()", true)
 
-    ' remove existing file if it exists
-    if flash.exists(pNewFilename)
-        utils.startTest(@"Delete our existing write file")
-        status := flash.delete(pNewFilename)
-        utils.evaluateResultNegError(status, flash.SUCCESS)
-
     utils.startTest(@"Ensure new doesn't exist")
     status := flash.exists(pNewFilename)
     utils.evaluateSingleValue(status, @"exists()", false)
 
+    audit.auditBegin()
     utils.startTest(@"Open File for read")
-    rdHandle := flash.open(pOldFilename, "r")
+    rdHandle := flash.open(pOldFilename, flash.FILEMODE_READ)
     utils.evaluateHandle(rdHandle, @"open(,'r')")
 
     utils.startTest(@"Open File for write")
-    wrHandle := flash.open_circular(pNewFilename, "a", CIRCULAR_LEN_IN_BYTES)
+    wrHandle := flash.open_circular(pNewFilename, flash.FILEMODE_APPEND, CIRCULAR_LEN_IN_BYTES)
     utils.evaluateHandle(wrHandle, @"open_circular(,'a')")
 
     utils.startTest(@"copy contents")
     utils.setCheckCountPerTest(4)
     repeat
-        rdLength := flash.read(rdHandle, @record, RECORD_LEN)
+        rdLength := flash.read(rdHandle, @recordBuf, RECORD_LEN)
         totalRead += rdLength
         rdStatus := flash.error()
         if(rdStatus == flash.E_END_OF_FILE)
@@ -316,7 +429,8 @@ PRI testCopyFile(pOldFilename, pNewFilename) | rdHandle, wrHandle, rdStatus, wrS
         if rdStatus <> flash.SUCCESS AND rdStatus <> flash.E_END_OF_FILE
             quit
 
-        wrLength := flash.write(wrHandle, @record, rdLength)
+        audit.steer()                                                                          ' the block this write may allocate is named, so that no block moves
+        wrLength := flash.write(wrHandle, @recordBuf, rdLength)
         totalWritten += wrLength
         utils.evaluateSubValue(wrLength, @"write()", rdLength)
         wrStatus := flash.error()
@@ -327,6 +441,7 @@ PRI testCopyFile(pOldFilename, pNewFilename) | rdHandle, wrHandle, rdStatus, wrS
         if rdStatus == flash.E_END_OF_FILE
             quit
     while wrStatus == flash.SUCCESS
+    utils.setCheckCountPerTest(1)
 
     DEBUG("* copy result ", udec(totalRead, totalWritten))
 
@@ -341,10 +456,22 @@ PRI testCopyFile(pOldFilename, pNewFilename) | rdHandle, wrHandle, rdStatus, wrS
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
     utils.startTest(@"Close write file")
-    status := utils.closeHandle(wrHandle)
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    closeStatus := audit.closeFile(wrHandle, TRUE)
+    utils.releaseHandle(wrHandle)
+    utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
+    audit.unsteer()
 
-    utils.showFileChain(pNewFilename)
+    ' the copy holds every byte of the old file: its last b3Length bytes of the records written; past the limit the close trims them
+    lastRecord := B3_RECORDS
+    if b3Length > CIRCULAR_LEN_IN_BYTES
+        declareStream(lastRecord * RECORD_LEN - CIRCULAR_LEN_IN_BYTES, lastRecord * RECORD_LEN, 0)
+        audit.expectTrimmed(pNewFilename, NO_SEED, NO_BYTES, b3Length, CIRCULAR_LEN_IN_BYTES, lastRecord * RECORD_LEN - b3Length)
+        audit.expectMoved(ONE_MOVE)
+    else
+        declareStream(lastRecord * RECORD_LEN - b3Length, lastRecord * RECORD_LEN, lastRecord * RECORD_LEN - b3Length)
+        audit.expectNewFile(pNewFilename, NO_SEED, b3Length)
+    utils.startTest(@"Ensure expected file system changes")
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the copy changed exactly and only the new file", TRUE)
 
 PRI testOldFormatRelativeSeek(pFilename, totalRecordsWritten) | oldHandle, bytesRead, firstRecord, nextRecord, recordIdx, readLength
 ' Read records from an old format circular file, then seek relative to the current position and check the position and the record read; the handle's size and the end of the file are the bytes the limit keeps.
@@ -372,15 +499,15 @@ PRI testOldFormatRelativeSeek(pFilename, totalRecordsWritten) | oldHandle, bytes
         ' the handle reads the file from the first byte the limit keeps, so its size is the limit, as its seek positions count
         utils.evaluateSubValue(flash.file_size_for_handle(oldHandle), @"file_size_for_handle() is the bytes the limit keeps", CIRCULAR_LEN_IN_BYTES)
         repeat OLD_FORMAT_READ_RECORDS with recordIdx
-            readLength := flash.read(oldHandle, @record, RECORD_LEN)
-            utils.verifyRecord(@record, RECORD_LEN, nextRecord, readLength)
+            readLength := flash.read(oldHandle, @recordBuf, RECORD_LEN)
+            utils.verifyRecord(@recordBuf, RECORD_LEN, nextRecord, readLength)
             nextRecord++
             bytesRead += readLength
 
         ' a relative seek of zero moves nowhere, so it reports the bytes read and the next record follows
         utils.evaluateSubValue(flash.seek(oldHandle, 0, flash.SK_CURRENT_POSN), @"seek(0, SK_CURRENT_POSN)", bytesRead)
-        readLength := flash.read(oldHandle, @record, RECORD_LEN)
-        utils.verifyRecord(@record, RECORD_LEN, nextRecord, readLength)
+        readLength := flash.read(oldHandle, @recordBuf, RECORD_LEN)
+        utils.verifyRecord(@recordBuf, RECORD_LEN, nextRecord, readLength)
         nextRecord++
         bytesRead += readLength
 
@@ -388,8 +515,8 @@ PRI testOldFormatRelativeSeek(pFilename, totalRecordsWritten) | oldHandle, bytes
         utils.evaluateSubValue(flash.seek(oldHandle, RECORD_LEN, flash.SK_CURRENT_POSN), @"seek(RECORD_LEN, SK_CURRENT_POSN)", bytesRead + RECORD_LEN)
         bytesRead += RECORD_LEN
         nextRecord++
-        readLength := flash.read(oldHandle, @record, RECORD_LEN)
-        utils.verifyRecord(@record, RECORD_LEN, nextRecord, readLength)
+        readLength := flash.read(oldHandle, @recordBuf, RECORD_LEN)
+        utils.verifyRecord(@recordBuf, RECORD_LEN, nextRecord, readLength)
 
         ' the end of the file, counted from the first byte the limit keeps, is the size the handle reports
         utils.evaluateSubValue(flash.seek(oldHandle, posx, flash.SK_FILE_START), @"seek(POSX, SK_FILE_START) is the bytes the limit keeps", CIRCULAR_LEN_IN_BYTES)
@@ -403,44 +530,28 @@ PRI testOldFormatRelativeSeek(pFilename, totalRecordsWritten) | oldHandle, bytes
         status := oldHandle
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
-PRI specCrc19(pFilename) : crc19
-' Return the filename CRC of a head block as the format specification gives it: GETCRC over the name, 20 bits.
-'
-' @param pFilename - address of zstring with the file name
-' @returns crc19 - the 20 bit CRC
+PRI rawHeadWord(pFilename) : headWord, nameMatches | headAddr, pBlock
+' Read the head block of a file straight from the flash, at the block the checker's last check found for it, and return its filename CRC word, and whether the name held at $008 is the file's name.
 
-    crc19 := getcrc(pFilename, CRC19_POLYNOMIAL rev CRC19_REVERSE_BITS, strsize(pFilename)) & CRC19_MASK
-
-PRI specCrc32(pFilename) : crc32
-' Return the filename CRC word of an old head block as the format specification gives it: GETCRC over the name and its terminator.
-'
-' @param pFilename - address of zstring with the file name
-' @returns crc32 - the 32 bit CRC
-
-    crc32 := getcrc(pFilename, CRC32_POLYNOMIAL rev CRC32_REVERSE_BITS, strsize(pFilename) + 1)
-
-PRI rawHeadWord(pFilename) : headWord, nameMatches | sigCount, headAddr, pBlock
-' Read the head block of a file straight from the flash and return its filename CRC word, and whether the name held at $008 is the file's name.
-'
 ' @param pFilename - address of zstring with the file name
 ' @returns headWord - the long at $004 of the head block, 0 when the block could not be read
 ' @returns nameMatches - TRUE when the name at $008 of the head block is pFilename
-' @local sigCount - longs the signature list holds
+
+' Local Variables:
 ' @local headAddr - the block address of the head block
 ' @local pBlock - address of the block read, or a negative error code
 
     headWord := 0
     nameMatches := FALSE
-    sigCount := flash.TEST_getFileBlockSignatures(pFilename, @sigList)
-    if sigCount > 0
-        headAddr := flash.TEST_getBlockAddressForId(LONG[@sigList][0].[19..8], -1)     ' the block ID of the head, then the address its block is at
+    headAddr := audit.fileBlock(pFilename, HEAD_PLACE)
+    if headAddr >= 0
         pBlock := flash.raw_read_block(headAddr)
         if pBlock > 0
-            headWord := LONG[pBlock][HEAD_CRC_WORD_INDEX]
-            nameMatches := strcomp(pFilename, pBlock + HEAD_NAME_OFFSET)
+            headWord := LONG[pBlock][audit.FORMAT_NAME_CRC_LONG]
+            nameMatches := strcomp(pFilename, pBlock + audit.FORMAT_NAME_OFFSET)
 
 PRI appendRecords(pFilename, firstRecordNbr, recordCount) | appendHandle, recordNbr, wrLength
-' Append records to a circular file, with the circular limit every case here uses, and close it.
+' Append records to a circular file, with the circular limit every case here uses, and close it: the block the close allocates is named, and the writes name theirs.
 '
 ' @param pFilename - address of zstring with the file name
 ' @param firstRecordNbr - number of the first record to write
@@ -450,17 +561,16 @@ PRI appendRecords(pFilename, firstRecordNbr, recordCount) | appendHandle, record
 ' @local wrLength - bytes the latest write returned
 
     utils.startTest(@"Open circular file for append")
-    appendHandle := flash.open_circular(pFilename, "a", CIRCULAR_LEN_IN_BYTES)
+    appendHandle := flash.open_circular(pFilename, flash.FILEMODE_APPEND, CIRCULAR_LEN_IN_BYTES)
     utils.evaluateHandle(appendHandle, @"open_circular(,'a')")
 
     utils.startTest(@"Append records")
     utils.setCheckCountPerTest(recordCount)
     if appendHandle >= utils.FIRST_HANDLE
         repeat recordNbr from firstRecordNbr to firstRecordNbr + recordCount - 1
-            recordID := recordNbr
-            bytefill(@recordData, $40 + recordNbr, RECORD_DATA_LEN)
-            recordCRC := utils.record_crc(@record, RECORD_LEN)
-            wrLength := flash.write(appendHandle, @record, RECORD_LEN)
+            buildRecord(recordNbr)
+            audit.steer()
+            wrLength := flash.write(appendHandle, @recordBuf, RECORD_LEN)
             utils.evaluateSubValue(wrLength, @"write() of a record", RECORD_LEN)
     else
         repeat recordCount
@@ -468,10 +578,13 @@ PRI appendRecords(pFilename, firstRecordNbr, recordCount) | appendHandle, record
 
     utils.startTest(@"Close appended file")
     if appendHandle >= utils.FIRST_HANDLE
-        status := utils.closeHandle(appendHandle)
+        status := audit.closeFile(appendHandle, TRUE)
+        utils.releaseHandle(appendHandle)
     else
         status := appendHandle
     utils.evaluateResultNegError(status, flash.SUCCESS)
+    audit.unsteer()
+    utils.setCheckCountPerTest(1)
 
 PRI testRenameOldFormatHead() | headWord, nameMatches
 ' Rename a file whose head block holds the CRC32 of its name in its whole filename CRC word: the head block of the new name holds the CRC19 of the new name in bits 31..12 and no data offset, and every byte of the file is still there.
@@ -479,29 +592,39 @@ PRI testRenameOldFormatHead() | headWord, nameMatches
     utils.startTest(@"head block word is the CRC32 of the name before the rename")
     utils.setCheckCountPerTest(2)
     headWord, nameMatches := rawHeadWord(@testfileA1)
-    utils.evaluateSubValue(headWord, @"long at $004 is the CRC32 of the name and its terminator", specCrc32(@testfileA1))
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC32 of the name and its terminator", audit.formatV14NameCrc(@testfileA1))
     utils.evaluateSubValue(nameMatches, @"name at $008 is the file name", TRUE)
+    utils.setCheckCountPerTest(1)
 
+    audit.auditBegin()
     utils.startTest(@"rename()")
+    audit.steer()
     status := flash.rename(@testfileA1, @renamedA1)
+    audit.unsteer()
     utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    utils.startTest(@"the rename changed exactly and only the head block")
+    audit.expectRenamed(@testfileA1, @renamedA1)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the head rewritten under the new name, every other block as it was", TRUE)
 
     utils.startTest(@"head block of the new name, read raw")
     utils.setCheckCountPerTest(2)
     headWord, nameMatches := rawHeadWord(@renamedA1)
-    utils.evaluateSubValue(headWord, @"long at $004 is the CRC19 of the new name in bits 31..12 and a data offset of 0", specCrc19(@renamedA1) << 12)
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC19 of the new name in bits 31..12 and a data offset of 0", audit.formatNameCrc(@renamedA1) << audit.FORMAT_NAME_CRC_SHIFT)
     utils.evaluateSubValue(nameMatches, @"name at $008 is the new name", TRUE)
+    utils.setCheckCountPerTest(1)
 
     utils.startTest(@"the file is found by its new name only")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(flash.exists(@renamedA1), @"exists(new name)", TRUE)
     utils.evaluateSubValue(flash.exists(@testfileA1), @"exists(old name)", FALSE)
+    utils.setCheckCountPerTest(1)
 
     utils.startTest(@"length of the renamed file")
     bValue := flash.file_size(@renamedA1)
     utils.evaluateSingleValue(bValue, @"file_size()", A1_RECORDS * RECORD_LEN)
 
-    utils.testVerifyRecords(@renamedA1, A1_RECORDS, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' every byte of the file
+    utils.testVerifyRecords(@renamedA1, A1_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' every byte of the file
 
 PRI testTrimOldFormatHead() | headWord, nameMatches
 ' Grow a circular file whose head block holds the CRC32 of its name past its limit: after the trim its head block holds the CRC19 of its name in bits 31..12, so a lookup by name finds it, and it holds the last limit bytes written.
@@ -509,16 +632,26 @@ PRI testTrimOldFormatHead() | headWord, nameMatches
     utils.startTest(@"head block word is the CRC32 of the name before the file grows")
     utils.setCheckCountPerTest(2)
     headWord, nameMatches := rawHeadWord(@testfileA2)
-    utils.evaluateSubValue(headWord, @"long at $004 is the CRC32 of the name and its terminator", specCrc32(@testfileA2))
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC32 of the name and its terminator", audit.formatV14NameCrc(@testfileA2))
     utils.evaluateSubValue(nameMatches, @"name at $008 is the file name", TRUE)
+    utils.setCheckCountPerTest(1)
 
+    audit.auditBegin()
     appendRecords(@testfileA2, FIRST_APPENDED_RECORD, GROWN_RECORD_COUNT)
+
+    ' the close appends the records and trims the file to its limit: the newest records it keeps are declared, and the one move its two allocations make
+    utils.startTest(@"the close that trimmed the file changed exactly and only the blocks the trim dropped and rewrote")
+    declareStream((TOTAL_RECORDS_AFTER_GROW - CIRCULAR_LEN_IN_BYTES / RECORD_LEN) * RECORD_LEN, TOTAL_RECORDS_AFTER_GROW * RECORD_LEN, 0)
+    audit.expectTrimmed(@testfileA2, NO_SEED, A2_RECORDS * RECORD_LEN, GROWN_RECORD_COUNT * RECORD_LEN, CIRCULAR_LEN_IN_BYTES, 0)
+    audit.expectMoved(ONE_MOVE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the head rewritten with the CRC19 of the name and the data offset of the trim", TRUE)
 
     utils.startTest(@"head block after the trim, read raw")
     utils.setCheckCountPerTest(2)
     headWord, nameMatches := rawHeadWord(@testfileA2)
-    utils.evaluateSubValue(headWord.[31..12], @"bits 31..12 of the long at $004 are the CRC19 of the name", specCrc19(@testfileA2))
+    utils.evaluateSubValue(headWord.[31..12], @"bits 31..12 of the long at $004 are the CRC19 of the name", audit.formatNameCrc(@testfileA2))
     utils.evaluateSubValue(nameMatches, @"name at $008 is the file name", TRUE)
+    utils.setCheckCountPerTest(1)
 
     utils.startTest(@"the trimmed file is found by name")
     utils.evaluateSingleValue(flash.exists(@testfileA2), @"exists()", TRUE)
@@ -527,7 +660,7 @@ PRI testTrimOldFormatHead() | headWord, nameMatches
     bValue := flash.file_size(@testfileA2)
     utils.evaluateSingleValue(bValue, @"file_size()", CIRCULAR_LEN_IN_BYTES)
 
-    utils.testVerifyRecords(@testfileA2, TOTAL_RECORDS_AFTER_GROW, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' the last limit bytes written
+    utils.testVerifyRecords(@testfileA2, TOTAL_RECORDS_AFTER_GROW, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' the last limit bytes written
 
 PRI testRenameTrimmedHead() | headWord, nameMatches, dataOffset
 ' Rename the trimmed circular file the case before leaves: its head block keeps its data offset and gets the CRC19 of the new name in bits 31..12.
@@ -542,17 +675,25 @@ PRI testRenameTrimmedHead() | headWord, nameMatches, dataOffset
     dataOffset := headWord.[11..0]
     utils.evaluateSubValue(dataOffset <> 0, @"data offset in bits 11..0 of the long at $004 is not 0", TRUE)
 
+    audit.auditBegin()
     utils.startTest(@"rename()")
+    audit.steer()
     status := flash.rename(@testfileA2, @renamedA2)
+    audit.unsteer()
     utils.evaluateResultNegError(status, flash.SUCCESS)
+
+    utils.startTest(@"the rename changed exactly and only the head block")
+    audit.expectRenamed(@testfileA2, @renamedA2)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the head rewritten under the new name with its data offset, every other block as it was", TRUE)
 
     utils.startTest(@"head block of the new name, read raw")
     utils.setCheckCountPerTest(2)
     headWord, nameMatches := rawHeadWord(@renamedA2)
-    utils.evaluateSubValue(headWord, @"long at $004 is the CRC19 of the new name in bits 31..12 and the data offset", (specCrc19(@renamedA2) << 12) | dataOffset)
+    utils.evaluateSubValue(headWord, @"long at $004 is the CRC19 of the new name in bits 31..12 and the data offset", (audit.formatNameCrc(@renamedA2) << audit.FORMAT_NAME_CRC_SHIFT) | dataOffset)
     utils.evaluateSubValue(nameMatches, @"name at $008 is the new name", TRUE)
+    utils.setCheckCountPerTest(1)
 
-    utils.testVerifyRecords(@renamedA2, TOTAL_RECORDS_AFTER_GROW, @record, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' the file holds the same last limit bytes
+    utils.testVerifyRecords(@renamedA2, TOTAL_RECORDS_AFTER_GROW, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)  ' the file holds the same last limit bytes
 
 CON { license }
 

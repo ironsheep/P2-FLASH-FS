@@ -29,9 +29,10 @@
   with RT_audit_utilities, which proves from the flash, read raw, that it changed exactly the blocks
   the expectation names and that every byte is the pattern's; the model the reads compare with is the
   same pattern regenerated.  An in-place edit writes the bytes of another seed over the file.  The
-  close that trims a circular file is not an operation the audit has an expectation for: the flash
-  after it is read raw and checked by the checker's rules, and the file's length and data CRC are
-  compared with the newest bytes of the pattern.  Each group ends with auditGroupEnd().
+  close that trims a circular file is audited with expectTrimmed(): the blocks the trim drops are
+  cancelled, the head moves on with its data offset, and every byte the file holds is the newest
+  bytes of the pattern.  The one block named for that close is taken by the commit and moved by the
+  trim's allocation, so each trimming close declares one move.  Each group ends with auditGroupEnd().
 }
 
 CON
@@ -61,6 +62,8 @@ CON ' ---- Test Geometry ----
     BODY_BLOCK_BYTES     = audit.FORMAT_BODY_BYTES                                               ' bytes a body block holds
     FILE_START           = 0                                                                     ' the file offset of a file's first byte
     ONE_BLOCK            = 1                                                                     ' blocks an in-place edit rewrites
+    ONE_MOVE             = 1                                                                     ' blocks a trimming close moves: the one named for it is taken by the commit and moved by the trim
+    NO_BYTES             = 0                                                                     ' the length of a file that does not exist yet
     SMALL_BYTES          = 300                                                                   ' a file that fits in the head block
     SMALL_MIDDLE         = 100                                                                   ' an offset inside a small file
     EDIT_BYTES           = 20                                                                    ' bytes of one in-place edit
@@ -532,12 +535,13 @@ PRI trimCase(pTitle, limitBytes) | handle, firstKept, readable, mismatchIdx, fil
     readable := 0
     freshFilesystem()
 
+    audit.auditBegin()
     handle := openCircularChecked(@circFile, flash.FILEMODE_APPEND, limitBytes, pTitle)
     utils.startTest(@"write past the limit, then close")
     if requireHandle(handle)
-        utils.evaluateSubValue(writeChunks(handle, FILE_START, TRIM_WRITE_BYTES), @"bytes written", TRIM_WRITE_BYTES)
-        closeAndCheck(handle)
-    checkTrimmed(limitBytes, firstKept)
+        utils.evaluateSubValue(audit.writePattern(handle, FILE_START, TRIM_WRITE_BYTES, SEED_ORIGINAL, TRUE), @"bytes written", TRUE)
+        closeSteered(handle)
+    checkTrimmed(NO_BYTES, TRIM_WRITE_BYTES, limitBytes, FILE_START)
 
     handle := openChecked(@circFile, flash.FILEMODE_READ, @"open(,r) to read the trimmed file")
     utils.startTest(@"file holds the newest bytes, as many as the limit")
@@ -566,16 +570,17 @@ PRI trimCase(pTitle, limitBytes) | handle, firstKept, readable, mismatchIdx, fil
         utils.evaluateSubStatus(flash.SEEK(handle, readable + 1, flash.SK_FILE_START), @"seek() one byte past the readable bytes", flash.E_FILE_SEEK)
         closeAndCheck(handle)
 
+    audit.auditBegin()
     handle := openCircularChecked(@circFile, flash.FILEMODE_APPEND, limitBytes, @"open_circular(,a) to append to the trimmed file")
     utils.startTest(@"file_size_for_handle() of an append handle counts the readable bytes and the bytes appended")
     if requireHandle(handle)
         utils.evaluateSubValue(flash.file_size_for_handle(handle), @"file_size_for_handle() at open", readable)
-        utils.evaluateSubValue(writeChunks(handle, TRIM_WRITE_BYTES, APPEND_BYTES), @"bytes written", APPEND_BYTES)
+        utils.evaluateSubValue(audit.writePattern(handle, TRIM_WRITE_BYTES, APPEND_BYTES, SEED_ORIGINAL, TRUE), @"bytes written", TRUE)
         utils.evaluateSubValue(flash.file_size_for_handle(handle), @"file_size_for_handle() after the write", readable + APPEND_BYTES)
-        closeAndCheck(handle)
+        closeSteered(handle)
         ' the close trims the file to its limit again
         utils.evaluateSubValue(flash.file_size(@circFile), @"file_size() after the second trim", limitBytes)
-    checkTrimmed(limitBytes, TRIM_WRITE_BYTES + APPEND_BYTES - limitBytes)
+    checkTrimmed(limitBytes, APPEND_BYTES, limitBytes, firstKept)
 
 PRI directorySize(pFilename) : fileBytes | blockId, entryBytes, status
 ' Look a file up in the list directory() gives, and return the size it lists for the file.
@@ -673,18 +678,18 @@ PRI endEditAudit(fileBytes)
     audit.expectBlocksRewritten(@seekFile, ONE_BLOCK)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): one block rewritten, exactly and only", TRUE)
 
-PRI checkTrimmed(keptBytes, firstKept)
-' Check the flash the close of a circular file that trimmed it left: the checker finds no violation of the format, and the file's length and data CRC are those of the newest bytes of the pattern, as one test.
+PRI checkTrimmed(oldBytes, addBytes, limitBytes, firstOffset)
+' Declare the close of the circular file that appended bytes and trimmed the file to its limit, with the one move its two allocations make, and end the audit: the flash is whole, the blocks the trim dropped are cancelled, the head holds the data offset the trim leaves, and the file holds the newest bytes of the pattern, as one test.
 
-' @param keptBytes - bytes the circular limit keeps
-' @param firstKept - the pattern offset of the oldest byte kept
+' @param oldBytes - bytes the file held before the close, 0 for a new file
+' @param addBytes - bytes appended
+' @param limitBytes - bytes the circular limit keeps
+' @param firstOffset - the pattern offset of the file's first byte before the close
 
     utils.startTest(@"the flash after the trimming close is whole and the file holds the newest bytes of the pattern")
-    audit.beginExpect(TRUE, flash.SUCCESS)
-    utils.evaluateSubValue(audit.runCheck(TRUE), @"check_full() reads every block", TRUE)
-    utils.evaluateSubValue(audit.expectViolations(), @"check_full() finds no violation of the format", TRUE)
-    utils.evaluateSubValue(audit.expectFileData(@circFile, keptBytes, SEED_ORIGINAL, firstKept), @"the file's length and data CRC are those of the newest bytes", TRUE)
-    audit.auditForget()                                 ' the flash changed outside any audit
+    audit.expectTrimmed(@circFile, SEED_ORIGINAL, oldBytes, addBytes, limitBytes, firstOffset)
+    audit.expectMoved(ONE_MOVE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the append and the trim, exactly and only", TRUE)
 
 PRI openChecked(pFilename, mode, pMessage) : handle
 ' Open a file as a test that passes when open() returned a usable handle.
@@ -799,28 +804,6 @@ PRI editAndWrite(handle, fileOffset, byteCount) | writeCount
     audit.steer()
     writeCount := flash.write(handle, @modelBuf + fileOffset, byteCount)
     utils.evaluateSubValue(writeCount, @"write()", byteCount)
-
-PRI writeChunks(handle, startOffset, byteCount) : totalWritten | chunkLen, writeCount
-' Write the pattern bytes of file offsets startOffset up to startOffset + byteCount through a handle, one chunk at a time.
-
-' @param handle - handle of the file open for writing
-' @param startOffset - the file offset of the first byte to write
-' @param byteCount - number of bytes to write
-' @returns totalWritten - bytes the driver accepted, less than byteCount when a write fell short
-
-' Local Variables:
-' @local chunkLen - bytes in the chunk being written
-' @local writeCount - bytes the driver took from the chunk
-
-    totalWritten := 0
-    repeat while totalWritten < byteCount
-        chunkLen := (byteCount - totalWritten) <# CHUNK_BYTES
-        audit.patternFill(@chunkBuf, startOffset + totalWritten, chunkLen, SEED_ORIGINAL)
-        writeCount := flash.write(handle, @chunkBuf, chunkLen)
-        if writeCount > 0
-            totalWritten += writeCount
-        if writeCount <> chunkLen
-            quit
 
 PRI countReadable(handle, firstKept) : readable, mismatchIdx | chunkCount, byteIdx
 ' Read a file to its end, counting the bytes and comparing each with the pattern byte of the offset it should hold.

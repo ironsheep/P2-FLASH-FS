@@ -154,6 +154,32 @@
   copy are compared raw with the cancelled old copy's bytes, which stay on the flash; the rest are
   the runs'.
 
+  expectTrimmed(name, seed, oldLength, addLength, limit, startOffset): the close of a circular file
+  that appends addLength bytes to the oldLength bytes it held (0 for no file of the name at
+  auditBegin()) and trims the file to limit bytes, as THEOPSv2.md "Treating a file as a circular buffer"
+  and "The length of a file" state.  The bytes are counted in the pattern's own offsets: the file of
+  auditBegin() holds the bytes from startOffset, the appended bytes follow them, and the file after
+  the trim holds the last limit of them, from startOffset + oldLength + addLength - limit; the runs
+  declared (or the one run of the seed from startOffset) are in those offsets, and every byte the
+  file holds now is compared with them.  The chain of the close holds d + oldLength + addLength
+  data bytes, d the data offset of the old head (0 for none and for a v1.4 head); the trim keeps
+  from the byte at data position q = d + oldLength + addLength - limit.  A q inside the head's
+  data (below 3,956) keeps every block, the head rewritten with data offset q.  Otherwise q is at
+  offset j of a body block, the k-th after the head: from block offset $088 on (j above 132) that
+  block's bytes fit a head's data area, so the head is rewritten from it, data offset j - 132, and
+  the blocks up to it are dropped; at j of 132 or below they do not, so the block before it gives
+  the head's data, data offset 3,956 + j (4,088 at most), and the blocks up to that one are dropped.
+  So the file keeps as many blocks as its first kept byte needs and its data offset is at most
+  4,088.  Now: the head is the old head's ID at a block free before (a new file's head is NEW),
+  REWRITTEN from the old head with R2, holding the name and the CRC19 of the name in bits 31..12
+  of $004 (the CRC32 of a v1.4 head is replaced) and that data offset; every block it drops is
+  cancelled as it was (a block of auditBegin()) or cancelled with an ID no block holds now (a block
+  the close wrote: one cancelled copy, whose lifecycle R3 counts); a block kept from auditBegin() is
+  SAME or MOVED, the old last block REWRITTEN with R2 (the append copies it on, and the trim may
+  then drop it), a block the close wrote NEW with R2; the chain's length is limit.  A close that
+  trims allocates twice, the commit's last block and the trim's head, so with one block named for the
+  close the trim moves the commit's last block: one move (R3), declared with expectMoved().
+
   expectFileUnchanged(name): every block of the file SAME or MOVED, and its block count and length
   the snapshot's.  expectFileRemoved(name): no file of the name now, and every block of the
   chain of auditBegin() cancelled as it was.  expectRenamed(oldName, newName): no file of the old
@@ -272,12 +298,14 @@ CON ' ---- Expectations ----
     '  KIND_OPEN_WRITER      - expectOpenWriter()
     '  KIND_REPAIR           - expectRepair()
     '  KIND_DAMAGED          - expectDamaged()
+    '  KIND_TRIMMED          - expectTrimmed()
     #0, KIND_NONE, KIND_NEW_FILE, KIND_FILE_UNCHANGED, KIND_FILE_REPLACED, KIND_APPENDED, KIND_FILE_REMOVED
     KIND_RENAMED, KIND_BLOCKS_REWRITTEN, KIND_MOVED, KIND_NO_CHANGE, KIND_OPEN_WRITER, KIND_REPAIR, KIND_DAMAGED
-    KIND_LAST = KIND_DAMAGED                                        ' the highest kind
+    KIND_TRIMMED
+    KIND_LAST = KIND_TRIMMED                                        ' the highest kind
 
     AUDIT_MAX_EXPECTATIONS = 16                                     ' expectations one audit holds; more fail the audit
-    AUDIT_MAX_RUNS         = 72                                     ' data runs one audit holds; more fail the audit
+    AUDIT_MAX_RUNS         = 128                                    ' data runs one audit holds; more fail the audit
     AUDIT_MAX_FAULTS       = 32                                     ' violations auditBeginFaulted() records; more fail the audit
     AUDIT_FINDINGS_SHOWN   = 24                                     ' findings one audit shows; the rest are counted
 
@@ -385,7 +413,7 @@ DAT ' ---- Expectation Names ----
 
     ' The name of each kind of expectation, indexed by kind; the last entry names a value that is no kind
     kindTexts           LONG    @textNone, @textNewFile, @textUnchanged, @textReplaced, @textAppended, @textRemoved
-                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textNotKind
+                        LONG    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textTrimmed, @textNotKind
 
     textNone            BYTE    "no expectation", 0
     textNewFile         BYTE    "expectNewFile()", 0
@@ -400,6 +428,7 @@ DAT ' ---- Expectation Names ----
     textOpenWriter      BYTE    "expectOpenWriter()", 0
     textRepair          BYTE    "expectRepair()", 0
     textDamaged         BYTE    "expectDamaged()", 0
+    textTrimmed         BYTE    "expectTrimmed()", 0
     textNotKind         BYTE    "not an expectation", 0
 
 DAT ' ---- The Ring ----
@@ -428,12 +457,19 @@ DAT ' ---- Audit State ----
     runTaken            LONG    0                                   ' runs an expectation has taken: the runs from here on are pending
     faultCount          LONG    0                                   ' violations auditBeginFaulted() found, those held and any beyond
     steerAddr           LONG    flash.BLOCKS - 1                    ' the block steer() named last; the next is at or below it
+    runShift            LONG    0                                   ' pattern offsets of the runs from the file offsets of the bytes they give: 0 but while an expectTrimmed() is checked
+    trimShift           LONG    0                                   ' expectTrimmed(): the blocks of the close's chain the trim drops after the head
+    trimOldBlocks       LONG    0                                   ' expectTrimmed(): the blocks of the file at auditBegin(), 0 for none
+    trimOldHead         LONG    0                                   ' expectTrimmed(): its head at auditBegin()
+    trimOffset          LONG    0                                   ' expectTrimmed(): the data offset the trim leaves in the head
 
     expectKinds         LONG    0[AUDIT_MAX_EXPECTATIONS]           ' each expectation's KIND_ value
     expectModes         LONG    0[AUDIT_MAX_EXPECTATIONS]           ' its open() mode, for expectOpenWriter()
     expectSeeds         LONG    0[AUDIT_MAX_EXPECTATIONS]           ' its seed
     expectFirstCounts   LONG    0[AUDIT_MAX_EXPECTATIONS]           ' its first count: a length, an old length, a committed length, a block count or a rule
     expectSecondCounts  LONG    0[AUDIT_MAX_EXPECTATIONS]           ' its second count: an added or a pending length, or a block address
+    expectLimits        LONG    0[AUDIT_MAX_EXPECTATIONS]           ' expectTrimmed(): the limit the file is trimmed to
+    expectStarts        LONG    0[AUDIT_MAX_EXPECTATIONS]           ' expectTrimmed(): the pattern offset of the file's first byte at the begin
     expectRunFirsts     LONG    0[AUDIT_MAX_EXPECTATIONS]           ' its first run
     expectRunCounts     LONG    0[AUDIT_MAX_EXPECTATIONS]           ' its runs
     expectNameValid     LONG    0[AUDIT_MAX_EXPECTATIONS]           ' TRUE when its names were each null or 1 to 127 characters
@@ -517,6 +553,25 @@ PUB expectRunFill(offset, length, fillValue)
 
     addRun(offset, length, fillValue & AUDIT_BYTE_MASK, TRUE)
 
+PUB expectRunBytes(pBytes, fileOffset, byteCount) | runStart, byteIdx
+'' Declare the bytes at an address as a file's bytes, with a fill run for each stretch of equal bytes.
+''
+'' @param pBytes - address of the bytes
+'' @param fileOffset - the file offset of the first byte
+'' @param byteCount - number of bytes
+
+' Local Variables:
+' @local runStart - the index of the first byte of the stretch being declared
+' @local byteIdx - the index of the byte compared with it
+
+    runStart := 0
+    repeat byteIdx from 1 to byteCount
+        if byteIdx == byteCount
+            expectRunFill(fileOffset + runStart, byteIdx - runStart, BYTE[pBytes][runStart])
+        elseif BYTE[pBytes][byteIdx] <> BYTE[pBytes][runStart]
+            expectRunFill(fileOffset + runStart, byteIdx - runStart, BYTE[pBytes][runStart])
+            runStart := byteIdx
+
 PUB expectNewFile(pName, seed, byteCount)
 '' Expect a file of a name that no file had at the begin, written with the bytes a seed generates
 '' from offset 0, or with the runs declared before this call
@@ -555,6 +610,30 @@ PUB expectAppended(pName, seed, oldLength, addLength)
 '' @param addLength - bytes appended
 
     recordExpectation(KIND_APPENDED, pName, AUDIT_NO_NAME, AUDIT_NO_MODE, seed, oldLength, addLength)
+
+PUB expectTrimmed(pName, seed, oldLength, addLength, limit, startOffset) | entryIdx
+'' Expect the close of a circular file to append bytes to it and trim it to its limit: the bytes a
+'' seed generates, in the pattern's own offsets, or the runs declared before this call in those
+'' offsets (see the header: the trim)
+''
+'' @param pName - address of zstring with the file name
+'' @param seed - the seed of the bytes, when no run is declared before this call
+'' @param oldLength - the file's readable length at the begin, 0 when the name had no file
+'' @param addLength - bytes appended
+'' @param limit - the limit the file is opened with, and the length it has after the close
+'' @param startOffset - the pattern offset of the file's first readable byte at the begin
+
+' Local Variables:
+' @local entryIdx - this expectation's entry in the table
+
+    if runTotal == runTaken                                                     ' no run declared: the one run of the seed over every byte the close holds
+        addRun(startOffset, oldLength + addLength, seed, FALSE)
+    recordExpectation(KIND_TRIMMED, pName, AUDIT_NO_NAME, AUDIT_NO_MODE, seed, oldLength, addLength)
+    DEBUG("  audit expects the file trimmed to ", udec_(limit), " bytes, its first byte at pattern offset ", sdec_(startOffset))
+    entryIdx := expectCount - AUDIT_ONE_EXPECTATION
+    if entryIdx < AUDIT_MAX_EXPECTATIONS
+        expectLimits[entryIdx] := limit
+        expectStarts[entryIdx] := startOffset
 
 PUB expectFileRemoved(pName)
 '' Expect a file deleted: every block of it cancelled
@@ -1629,7 +1708,7 @@ PRI recordExpectation(kind, pName, pOtherName, mode, seed, firstCount, secondCou
         expectRunCounts[entryIdx] := AUDIT_NO_COUNT
         if kind == KIND_DAMAGED
             bDamageDeclared := TRUE                                             ' for auditEnd(): a held expectDamaged(), as the table records it
-        if kind == KIND_BLOCKS_REWRITTEN or kind == KIND_DAMAGED or defaultLength > AUDIT_NO_COUNT
+        if kind == KIND_BLOCKS_REWRITTEN or kind == KIND_DAMAGED or kind == KIND_TRIMMED or defaultLength > AUDIT_NO_COUNT
             if (runTotal <# AUDIT_MAX_RUNS) == runTaken and defaultLength > AUDIT_NO_COUNT
                 addRun(defaultStart, defaultLength, seed, FALSE)
             expectRunCounts[entryIdx] := (runTotal <# AUDIT_MAX_RUNS) - runTaken
@@ -1729,6 +1808,8 @@ PRI checkExpectations() | entryIdx, pName, pOtherName, declaredMoves
                     auditRepair(expectFirstCounts[entryIdx], expectSecondCounts[entryIdx])
                 KIND_DAMAGED:
                     auditDamaged(entryIdx)
+                KIND_TRIMMED:
+                    auditTrimmed(entryIdx, pName)
     contextText := kindText(KIND_MOVED)
     checkMoves(declaredMoves)
     accountCopies()
@@ -1852,6 +1933,204 @@ PRI auditAppended(entryIdx, pName) | oldLength, addLength, headAddr, blockCnt, b
         else
             blockCnt, byteCnt, _, _ := walkFile(entryIdx, KIND_APPENDED, pName, headAddr, formatBlockCount(oldLength) - AUDIT_ONE_BLOCK, oldLength)
             checkLength(pName, blockCnt, byteCnt, oldLength + addLength)
+
+PRI auditTrimmed(entryIdx, pName) | oldLength, addLength, limit, startOffset, totalBytes, snapHead, snapBlocks, snapLength, oldOffset, pBlock, keptPos, bodyIdx, bodyOffset, droppedCnt, commitBlocks, finalBlocks, headAddr, blockCnt, byteCnt
+' Prove the close of a circular file that appends and trims: the chain the commit makes and the blocks the trim keeps and drops, from the geometry of the format, and the bytes the file holds now against the runs.
+
+' @param entryIdx - the expectation
+' @param pName - address of zstring with its name
+
+' Local Variables:
+' @local oldLength - the file's length at the begin, 0 for none
+' @local addLength - bytes appended
+' @local limit - the limit the file is trimmed to
+' @local startOffset - the pattern offset of the file's first byte at the begin
+' @local totalBytes - the bytes the close's commit leaves in the file
+' @local snapHead - the head at the begin, or AUDIT_NO_BLOCK
+' @local snapBlocks - its blocks at the begin
+' @local snapLength - its length at the begin
+' @local oldOffset - the data offset of the head at the begin
+' @local pBlock - the driver's raw buffer holding the old head, or its code
+' @local keptPos - the data position of the chain at which the first byte the trim keeps lies
+' @local bodyIdx - the body block that position is in, counted from 1
+' @local bodyOffset - its offset in that block's data
+' @local droppedCnt - the blocks after the head that the trim drops
+' @local commitBlocks - the blocks of the chain the commit makes
+' @local finalBlocks - the blocks the trim leaves
+' @local headAddr - the head now, or AUDIT_NO_BLOCK
+' @local blockCnt - blocks of the chain now
+' @local byteCnt - its length now, decoded raw
+
+    oldLength := expectFirstCounts[entryIdx]
+    addLength := expectSecondCounts[entryIdx]
+    limit := expectLimits[entryIdx]
+    startOffset := expectStarts[entryIdx]
+    totalBytes := oldLength + addLength
+    snapHead, snapBlocks, snapLength := snapshotFindFile(pName)
+    trimOldHead := snapHead
+    trimOldBlocks := snapBlocks
+    oldOffset := FORMAT_NO_DATA_OFFSET
+    if oldLength == AUDIT_NO_COUNT
+        if snapHead <> AUDIT_NO_BLOCK
+            noteFinding(@"the name had a file at the begin: declare its length as the old length", snapHead, pName)
+    elseif snapHead == AUDIT_NO_BLOCK
+        noteFinding(@"no file of the name at the begin: a file new in the audit declares an old length of 0", AUDIT_NO_BLOCK, pName)
+    else
+        if snapLength <> oldLength
+            noteValue(@"the length at the begin, against the old length declared", snapHead, pName, snapLength, oldLength)
+        pBlock := flash.raw_read_block(snapHead)
+        if pBlock < 0                                                           ' a hub address is never negative: a negative value is the driver's code
+            noteFinding(@"raw_read_block() could not read the old head", snapHead, pName)
+        else
+            oldOffset := dataOffsetOf(pBlock, pBlock + FORMAT_NAME_OFFSET)
+    if limit < AUDIT_MIN_FILE_BYTES or addLength < AUDIT_MIN_FILE_BYTES
+        noteValue(@"a trim needs a limit and bytes appended: the limit declared", AUDIT_NO_BLOCK, pName, limit, AUDIT_MIN_FILE_BYTES)
+    elseif totalBytes <= limit
+        noteValue(@"the file holds no more than the limit: no trim, so the append is expectAppended(); the bytes held", AUDIT_NO_BLOCK, pName, totalBytes, limit)
+    else
+        keptPos := oldOffset + totalBytes - limit
+        commitBlocks := formatBlockCount(oldOffset + totalBytes)
+        if keptPos < FORMAT_HEAD_BYTES                                          ' inside the head's own data: every block stays, the head's data offset moves on
+            droppedCnt := 0
+            trimOffset := keptPos
+        else
+            bodyIdx := (keptPos - FORMAT_HEAD_BYTES) / FORMAT_BODY_BYTES + AUDIT_ONE_BLOCK
+            bodyOffset := (keptPos - FORMAT_HEAD_BYTES) // FORMAT_BODY_BYTES
+            if FORMAT_BODY_DATA + bodyOffset > FORMAT_HEAD_DATA                 ' the byte is at or past block offset $088: the block's bytes from there fit a head's data area
+                droppedCnt := bodyIdx
+                trimOffset := FORMAT_BODY_DATA + bodyOffset - FORMAT_HEAD_DATA
+            else                                                                ' the block before it gives the head's data, and the offset reaches into this block
+                droppedCnt := bodyIdx - AUDIT_ONE_BLOCK
+                trimOffset := FORMAT_HEAD_BYTES + bodyOffset
+        finalBlocks := commitBlocks - droppedCnt
+        trimShift := droppedCnt
+        runShift := startOffset + totalBytes - limit                            ' file offset 0 now is this offset of the pattern
+        headAddr := headOf(pName)
+        if headAddr <> AUDIT_NO_BLOCK
+            blockCnt, byteCnt, _, _ := walkFile(entryIdx, KIND_TRIMMED, pName, headAddr, AUDIT_NO_COUNT, AUDIT_NO_COUNT)
+            if blockCnt <> finalBlocks
+                noteValue(@"the blocks of the chain, against the blocks the trim leaves", AUDIT_NO_BLOCK, pName, blockCnt, finalBlocks)
+            if byteCnt <> limit
+                noteValue(@"the length decoded raw, against the limit", AUDIT_NO_BLOCK, pName, byteCnt, limit)
+        runShift := 0
+        accountTrimDrops(pName, droppedCnt, commitBlocks, finalBlocks)
+
+PRI trimmedHead(pName, blockAddr, story) | firstLong, nameLong
+' Check the head of a trimmed file in blockImage: the old head's ID in a block free before, or a new file's head, that it is not a v1.4 head, and its data offset as the trim leaves it. The filename CRC is checked by checkHeadName().
+
+' @param pName - address of zstring with the file's name
+' @param blockAddr - the head, in blockImage
+' @param story - its story
+
+' Local Variables:
+' @local firstLong - its first long
+' @local nameLong - its long at $004
+
+    firstLong := blockImage[0]
+    nameLong := blockImage[FORMAT_NAME_CRC_LONG]
+    if trimOldBlocks == AUDIT_NO_COUNT
+        if story <> STORY_NEW
+            noteFinding(@"the head of a file new in the audit holds an ID a block held at the begin", blockAddr, pName)
+        else
+            accountWritten(pName, blockAddr, AUDIT_NO_BLOCK, AUDIT_NO_COUNT)
+    elseif story <> STORY_REWRITTEN or idMapBefore[formatId(firstLong)] <> trimOldHead
+        noteFinding(@"the head is not a rewritten copy of the old head, whose copy is now cancelled as it was", blockAddr, pName)
+    else
+        accountWritten(pName, blockAddr, trimOldHead, AUDIT_ONE_COPY)
+    if nameLong == formatV14NameCrc(pName)                                     ' a v1.4 head's long at $004 is the CRC32 of its name, which a v2 head's long is not
+        noteFinding(@"the trimmed head is a v1.4 head: its long at $004 is the CRC32 of the name, not a v2 head's", blockAddr, pName)
+    if (nameLong & FORMAT_FIELD_MASK) <> trimOffset
+        noteValue(@"the head's data offset, against the offset the trim leaves", blockAddr, pName, nameLong & FORMAT_FIELD_MASK, trimOffset)
+
+PRI accountTrimDrops(pName, droppedCnt, commitBlocks, finalBlocks) | oldDropped, placeIdx, blockAddr, nextAddr, blockId, firstNew, survivorsNew, expectedReleased, releasedCnt, idIdx
+' Account for the blocks a trim drops: each block of the begin cancelled as it was, and each block the close wrote cancelled with an ID no block holds now, in the number the geometry gives; count the moves inside the audit their copies show.
+
+' @param pName - address of zstring with the file's name
+' @param droppedCnt - the blocks after the head the trim drops
+' @param commitBlocks - the blocks of the chain the commit makes
+' @param finalBlocks - the blocks the trim leaves
+
+' Local Variables:
+' @local oldDropped - the dropped blocks that were on the chain at the begin
+' @local placeIdx - the place on that chain of the block taken
+' @local blockAddr - the block taken, at the begin
+' @local nextAddr - the block its NextID named at the begin
+' @local blockId - its ThisID
+' @local firstNew - the first place of the commit's chain whose ID no block held at the begin
+' @local survivorsNew - the blocks of such IDs the trim keeps
+' @local expectedReleased - the IDs of blocks the close wrote that the trim drops
+' @local releasedCnt - such IDs found: a cancelled copy changed inside the audit, an ID neither held at the begin nor now
+' @local idIdx - the ID taken
+
+    oldDropped := droppedCnt <# (trimOldBlocks - AUDIT_ONE_BLOCK)
+    placeIdx := 0
+    blockAddr := trimOldHead
+    repeat while placeIdx < oldDropped                                          ' the dropped blocks of the begin: places 1 up to the last dropped
+        nextAddr := idMapBefore[nextOf(beforeFirst(blockAddr))]
+        if nextAddr == AUDIT_NO_ADDR
+            noteFinding(@"the chain at the begin names an ID no block held", blockAddr, pName)
+            quit
+        blockAddr := nextAddr
+        placeIdx++
+        blockId := formatId(beforeFirst(blockAddr))
+        if isCancelledOld(blockAddr)
+            accountedMarks[blockAddr] := AUDIT_MARK_ACCOUNTED
+        else
+            noteChange(@"a block of the chain at the begin that the trim drops is not cancelled as it was", blockAddr)
+        if idMapNow[blockId] <> AUDIT_NO_ADDR
+            noteFinding(@"a block the trim drops has a block of its ID now", blockAddr, pName)
+        copyCounts[blockId] |= AUDIT_COPIES_PROVEN                              ' its cancelled copies, the append's copy of the last block
+        if placeIdx == trimOldBlocks - AUDIT_ONE_BLOCK                          ' the old last block: the append copied it on, and the trim dropped that copy
+            selfMoves += droppedMoves(blockId, formatLife(beforeFirst(blockAddr)), TRUE)
+    firstNew := trimOldBlocks #> AUDIT_ONE_BLOCK
+    survivorsNew := (finalBlocks - (AUDIT_ONE_BLOCK #> (firstNew - droppedCnt))) #> AUDIT_NO_COUNT
+    expectedReleased := commitBlocks - firstNew - survivorsNew
+    releasedCnt := 0
+    repeat idIdx from 0 to fsck.ID_COUNT - 1
+        if (copyCounts[idIdx] & AUDIT_COPIES_MASK) > AUDIT_NO_COUNT and idMapNow[idIdx] == AUDIT_NO_ADDR and idMapBefore[idIdx] == AUDIT_NO_ADDR
+            releasedCnt++
+            copyCounts[idIdx] |= AUDIT_COPIES_PROVEN
+            selfMoves += droppedMoves(idIdx, FORMAT_LIFE_FIRST, FALSE)
+    if releasedCnt <> expectedReleased
+        noteValue(@"IDs of blocks the close wrote and the trim dropped, against the blocks the geometry says it drops", AUDIT_NO_BLOCK, pName, releasedCnt, expectedReleased)
+
+PRI droppedMoves(blockId, baseLife, bOldCopy) : moveCnt | foundAddr, blockAddr, pBlock, matchLife, lifeIdx, stepCnt
+' Count the moves inside the audit that the one cancelled copy of a dropped block's ID shows: the lifecycle the copy was programmed with is the one its CRC matches, and the steps from the base lifecycle that the copy made are the moves, less the copy of an append.
+
+' @param blockId - the dropped block's ID
+' @param baseLife - the lifecycle it was written from: 011 for a block the close wrote, the old copy's for the old last block
+' @param bOldCopy - TRUE for the old last block, whose one cancelled copy is the append's own, one step on
+' @returns moveCnt - the moves inside the audit its copy shows
+
+' Local Variables:
+' @local foundAddr - the cancelled copy, or AUDIT_NO_BLOCK
+' @local blockAddr - the block taken
+' @local pBlock - the driver's raw buffer holding the copy, or its code
+' @local matchLife - the lifecycle its CRC matches, or AUDIT_NOT_IN_RING
+' @local lifeIdx - the active lifecycle tried
+' @local stepCnt - the steps round the ring from baseLife to that lifecycle
+
+    moveCnt := AUDIT_NO_COUNT
+    foundAddr := AUDIT_NO_BLOCK
+    if (copyCounts[blockId] & AUDIT_COPIES_MASK) <> AUDIT_ONE_COPY
+        noteValue(@"cancelled copies of a dropped block's ID, free before and changed", AUDIT_NO_BLOCK, AUDIT_NO_NAME, copyCounts[blockId] & AUDIT_COPIES_MASK, AUDIT_ONE_COPY)
+    else
+        repeat flash.BLOCKS with blockAddr
+            if fsck.block_class(blockAddr) == fsck.CLASS_CANCELLED and beforeClass(blockAddr) <> fsck.CLASS_ACTIVE
+                if formatId(fsck.block_first_long(blockAddr)) == blockId and fsck.block_differs(@snapshotImage, blockAddr)
+                    foundAddr := blockAddr
+    if foundAddr <> AUDIT_NO_BLOCK
+        matchLife := AUDIT_NOT_IN_RING
+        pBlock := flash.raw_read_block(foundAddr)
+        if pBlock >= 0                                                          ' a hub address is never negative: a negative value is the driver's code
+            repeat AUDIT_RING_SIZE with lifeIdx
+                if formatCrcMatches(pBlock, ringLives[lifeIdx])
+                    matchLife := ringLives[lifeIdx]
+        if matchLife == AUDIT_NOT_IN_RING
+            noteFinding(@"the cancelled copy of a dropped block matches its CRC with no active lifecycle", foundAddr, AUDIT_NO_NAME)
+        else
+            stepCnt := (ringIndex(matchLife) - ringIndex(baseLife) + AUDIT_RING_SIZE) // AUDIT_RING_SIZE
+            moveCnt := (stepCnt - (bOldCopy ? AUDIT_ONE_COPY : AUDIT_NO_COUNT) + AUDIT_RING_SIZE) // AUDIT_RING_SIZE
 
 PRI auditRemoved(pName) | snapHead, snapBlocks, walkedCnt
 ' Prove a file removed: no file of the name now, and every block of its chain of the begin cancelled as it was.
@@ -2383,6 +2662,15 @@ PRI walkFile(entryIdx, kind, pName, headAddr, auxValue, refLimit) : blockCnt, by
                 else
                     unchangedBlock(pName, blockAddr, story)
                 bCompare := FALSE
+            KIND_TRIMMED:                                                       ' the chain's place p is the close's chain place trimShift + p
+                if blockCnt == AUDIT_HEAD_PLACE
+                    trimmedHead(pName, blockAddr, story)
+                elseif trimShift + blockCnt < trimOldBlocks - AUDIT_ONE_BLOCK
+                    unchangedBlock(pName, blockAddr, story)
+                elseif trimShift + blockCnt == trimOldBlocks - AUDIT_ONE_BLOCK
+                    rewrittenBlock(pName, blockAddr, story, TRUE)
+                else
+                    newBlock(pName, blockAddr, blockCnt, story)
             other:
                 unchangedBlock(pName, blockAddr, story)
                 bCompare := FALSE
@@ -2577,9 +2865,7 @@ PRI compareRenamedHead(pName, blockAddr, oldHead) | pBlock, oldOffset, charIdx, 
         bytemove(@compareImage, pBlock, FORMAT_BLOCK_BYTES)
         if (blockImage[0] & !FORMAT_LIFE_BYTE_MASK) <> (beforeFirst(oldHead) & !FORMAT_LIFE_BYTE_MASK)
             noteValue(@"the head's first long, lifecycle aside, against the old head's", blockAddr, pName, blockImage[0], beforeFirst(oldHead))
-        oldOffset := compareImage[FORMAT_NAME_CRC_LONG] & FORMAT_FIELD_MASK
-        if compareImage[FORMAT_NAME_CRC_LONG] == formatV14NameCrc(@compareImage + FORMAT_NAME_OFFSET)
-            oldOffset := FORMAT_NO_DATA_OFFSET                                  ' a v1.4 head's long at $004 is a CRC32: its rename gets data offset 0
+        oldOffset := dataOffsetOf(@compareImage, @compareImage + FORMAT_NAME_OFFSET)
         if (blockImage[FORMAT_NAME_CRC_LONG] & FORMAT_FIELD_MASK) <> oldOffset
             noteValue(@"the head's data offset, against the old head's", blockAddr, pName, blockImage[FORMAT_NAME_CRC_LONG] & FORMAT_FIELD_MASK, oldOffset)
         fillerCnt := AUDIT_NO_COUNT
@@ -2826,8 +3112,17 @@ PRI headDataOffset(pName) : dataOffset
 ' @param pName - address of zstring with the head's name
 ' @returns dataOffset - the bytes of its data its file skips
 
-    dataOffset := blockImage[FORMAT_NAME_CRC_LONG] & FORMAT_FIELD_MASK
-    if blockImage[FORMAT_NAME_CRC_LONG] == formatV14NameCrc(pName)
+    dataOffset := dataOffsetOf(@blockImage, pName)
+
+PRI dataOffsetOf(pBlock, pName) : dataOffset
+' Return the data offset of the head at pBlock: bits 11..0 of its long at $004, or FORMAT_NO_DATA_OFFSET for a v1.4 head, whose long there is the CRC32 of its name.
+
+' @param pBlock - address of the head's bytes
+' @param pName - address of the name the head's CRC32 is taken from
+' @returns dataOffset - the bytes of its data its file skips
+
+    dataOffset := LONG[pBlock][FORMAT_NAME_CRC_LONG] & FORMAT_FIELD_MASK
+    if LONG[pBlock][FORMAT_NAME_CRC_LONG] == formatV14NameCrc(pName)
         dataOffset := FORMAT_NO_DATA_OFFSET
 
 PRI checkLength(pName, blockCnt, byteCnt, byteCount)
@@ -2918,16 +3213,16 @@ PRI overlayRun(runIdx, fromOffset, toOffset, dataStart, fileOffset) | startOffse
 ' @param fileOffset - the file offset of that byte
 
 ' Local Variables:
-' @local startOffset - the first file offset written
-' @local stopOffset - the file offset after the last written
+' @local startOffset - the first offset written, in the offsets of the runs (the file offsets, shifted by runShift)
+' @local stopOffset - the offset after the last written, in the same offsets
 ' @local byteIdx - the byte written
 ' @local seed - the run's seed
 ' @local pDest - the address of the first byte written
 
-    startOffset := runOffsets[runIdx] #> fromOffset
-    stopOffset := (runOffsets[runIdx] + runLengths[runIdx]) <# toOffset
+    startOffset := runOffsets[runIdx] #> (fromOffset + runShift)                ' in the offsets of the runs: the file offsets and runShift
+    stopOffset := (runOffsets[runIdx] + runLengths[runIdx]) <# (toOffset + runShift)
     if stopOffset > startOffset
-        pDest := @compareImage + dataStart + startOffset - fileOffset
+        pDest := @compareImage + dataStart + startOffset - runShift - fileOffset
         if runFills[runIdx]
             bytefill(pDest, runValues[runIdx], stopOffset - startOffset)
         else
@@ -2937,7 +3232,7 @@ PRI overlayRun(runIdx, fromOffset, toOffset, dataStart, fileOffset) | startOffse
                 BYTE[pDest][byteIdx] := (startOffset + byteIdx + seed + ((startOffset + byteIdx) >> AUDIT_PATTERN_SHIFT) * AUDIT_PATTERN_MIX) & AUDIT_BYTE_MASK
 
 PRI missingBytes(entryIdx, fromOffset, toOffset) : missingCnt | posOffset, reachOffset, nextStart, runIdx, runNum
-' Count the file offsets of a span that no run of an expectation gives.
+' Count the file offsets of a span that no run of an expectation gives, the runs being at the file offsets shifted by runShift.
 
 ' @param entryIdx - the expectation
 ' @param fromOffset - the first file offset of the span
@@ -2952,6 +3247,8 @@ PRI missingBytes(entryIdx, fromOffset, toOffset) : missingCnt | posOffset, reach
 ' @local runNum - its index in the run table
 
     missingCnt := AUDIT_NO_COUNT
+    fromOffset += runShift                                                      ' in the offsets of the runs
+    toOffset += runShift
     posOffset := fromOffset
     repeat while posOffset < toOffset                                           ' each pass moves posOffset on past covered or missing bytes
         reachOffset := posOffset
