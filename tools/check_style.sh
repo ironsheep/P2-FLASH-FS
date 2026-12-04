@@ -23,6 +23,9 @@
 # (p2kb p2kbSpin2KwWITH) and a count of 0 ran the body once on the chip. Use
 # `var := -1` then `repeat while ++var < count`, which skips the body at 0.
 #
+# A second project rule, L2, fails a preprocessor directive, or the name after #pragma, that is
+# not lower case: one casing for every directive, and FlexSpin refuses #PRAGMA EXPORTDEF.
+#
 # Usage: tools/check_style.sh [--root DIR]
 #   --root DIR   audit the git repository at DIR instead of this script's parent
 #   STYLE_MAX=N  show at most N findings per rule (default 40, 0 = all)
@@ -58,12 +61,13 @@ DASH=$'\xe2\x80\x94'
 fails=0
 
 # Rules this script checks, with the scope each check covers.
-IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3 L1)
+IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3 L1 L2)
 
 # Project rules: not headings of the central guide, so they are not parsed from it.
-# L1 is documented here and in the header above.
-LOCAL_RULES=(L1)
+# L1 and L2 are documented here and in the header above.
+LOCAL_RULES=(L1 L2)
 declare -A SCOPE=(
+    [L2]="a preprocessor directive (#define, #ifdef, #ifndef, #else, #endif, #pragma and the rest) or a #pragma's name that is not lower case; FlexSpin refuses #PRAGMA EXPORTDEF"
     [L1]="a REPEAT count WITH var whose count is not a constant (numeric literals, UPPERCASE names, object.UPPERCASE names, + - * / ( ) and shifts only); p2kb p2kbSpin2KwWITH: the count must be above zero, and a count of 0 ran the body once on the chip"
     [1.1]="every codepoint above 127 outside U+2500-U+259F, anywhere in a .spin2 file, comments included; in md fences, string literals"
     [1.4]="duplicate PUB/PRI method names within one file, compared case-insensitively"
@@ -150,8 +154,9 @@ echo ""
 
 for id in "${LOCAL_RULES[@]}"; do
     TIER[$id]="local"
-    TITLE[$id]="REPEAT WITH needs a constant count above zero"
 done
+TITLE[L1]="REPEAT WITH needs a constant count above zero"
+TITLE[L2]="preprocessor directives are lower case"
 
 for id in "${IMPLEMENTED[@]}"; do
     case "${TIER[$id]:-none}" in
@@ -372,6 +377,16 @@ sub check_spin2 {
         $rest =~ s/(?<![\w.])[A-Z_][A-Z0-9_]*(?![\w(])//g;                       # CONSTANT
         next if $rest =~ /^[\s+\-*\/()<>]*$/;
         emit('L1', $f, $i + 1,"REPEAT count '$count' WITH is not a constant (0 runs the body once)");
+    }
+
+    # L2: a preprocessor directive is written in lower case. FlexSpin refuses #PRAGMA EXPORTDEF
+    for my $i (0 .. $last) {
+        next unless $raw[$i] =~ /^\s*#\s*(define|undef|ifdef|ifndef|elseifdef|elseifndef|else|elif|elseif|if|endif|pragma|include|error|warn)\b(.*)$/i;
+        my ($word, $rest) = ($1, $2);
+        my $bad = $word ne lc $word;
+        $bad ||= lc($word) eq 'pragma' && $rest =~ /^\s*([A-Za-z]\w*)/ && $1 ne lc $1;
+        (my $shown = $raw[$i]) =~ s/^\s+|\s+$//g;
+        emit('L2', $f, $i + 1, "preprocessor directive '$shown' is not lower case") if $bad;
     }
 
     # methods
