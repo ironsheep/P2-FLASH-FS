@@ -12,6 +12,7 @@ On this Page:
 - [Contributing](#contributing) - why your help is welcome
 - [How to make a clean pull request](#how-to-make-a-clean-pull-request) - the steps, from fork to merge
 - [Running the regression tests](#running-the-regression-tests) - the runner, its options and the debug routing
+  - [Adding a test](#adding-a-test) - audit each call on the raw flash, then read it back through the API
 - [How to Contribute](#how-to-contribute) - file an issue, or send a pull request
 
 Additional pages:
@@ -19,6 +20,7 @@ Additional pages:
 - [README](README.md) - the top page, with every page by topic
 - [Regression Tests](RegresssionTests/README.md) - the test programs and their results
 - [Test Coverage](RegresssionTests/COVERAGE.md) - which program checks which method and behavior
+- [Utilities](UTILITIES.md) - the audit and the FSCK, which the tests use as their checker
 - [CHANGELOG](CHANGELOG.md) - the release history
 
 ## Contributing
@@ -36,7 +38,7 @@ If you want to contribute to our project and make it better, your help is very w
 - Follow the code style of the project, including indentation.
 - Build the driver, the folder object, the demos and the example with **pnut-ts**: `pnut-ts flash_fs.spin2 && pnut-ts flash_fs_folders.spin2 && pnut-ts -d flash_fs_demo.spin2 && pnut-ts flash_fs_folders_demo.spin2 && pnut-ts -d -I . examples/flash_fs_folders_example.spin2`. Each should compile with no warnings. The folder demo is compiled without `-d`: it uses the programming port for its terminal.
 - If you changed a doc comment of the driver or the folder object, regenerate its interface document, **flash_fs.txt** or **flash_fs_folders.txt**, with the Spin2 extension for VS Code: open the `.spin2` file and have the extension generate its documentation, which it writes beside the source. **tools/check_docs.sh** reports a document that no longer matches its source.
-- Run the regression tests (see [Running the regression tests](#running-the-regression-tests)): `tools/run_tests.sh` compiles every program in **RegresssionTests/**, and on a Mac with a Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) attached it also downloads and runs each one, capturing its log. `tools/run_tests.sh --help` shows the options.
+- Run the regression tests (see [Running the regression tests](#running-the-regression-tests)): `tools/run_tests.sh` compiles every program in **RegresssionTests/** and the audit and the FSCK, and on a Mac with a Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) attached it also downloads and runs each one, capturing its log. `tools/run_tests.sh --help` shows the options.
 - Write or adapt tests as needed.
 - Add or change the documentation as needed.
 - Squash your commits into a single commit with git's [interactive rebase](https://help.github.com/articles/interactive-rebase). Create a new branch if necessary.
@@ -49,10 +51,10 @@ And last but not least: Always write your commit messages in the present tense. 
 
 ### Running the regression tests
 
-The programs call the driver's `TEST_` methods, which sit below the `REMOVE BEFORE FLIGHT` line at the end of **flash_fs.spin2**. The shipped driver has that block commented out, and the runner never edits it: **tools/run_tests.sh** writes a hook-enabled copy of the driver to **RegresssionTests/build/flash_fs.spin2** (the one line containing `REMOVE BEFORE FLIGHT` gets its leading `{` changed to `'{`), compiles each program against that copy with **pnut-ts**, and on the macOS host downloads and runs each one with **pnut-term-ts**, then judges its log. The repository's own **flash_fs.spin2** is only ever read.
+The programs compile the shipped **flash_fs.spin2** itself, with its test region built in: the raw block methods and the controls that sit between `#ifdef FLASH_FS_INCLUDE_TEST` and the end of the file. **tools/run_tests.sh** compiles each program with **pnut-ts** and `-D FLASH_FS_INCLUDE_TEST` (FlexSpin takes `-DFLASH_FS_INCLUDE_TEST`), and on the macOS host downloads and runs each one with **pnut-term-ts**, then judges its log. A plain run makes no copy of the driver, and the repository's own **flash_fs.spin2** is only ever read. A driver built without the symbol has none of the test region, and is the image that ships.
 
 ```bash
-# compile every program, do not run anything (the default off the macOS host)
+# compile every program and the audit and the FSCK, do not run anything (the default off the macOS host)
 tools/run_tests.sh --compile-only
 
 # compile, download, run and judge every program (the default on the macOS host)
@@ -65,6 +67,9 @@ tools/run_tests.sh --run RT_rmw_extended_tests
 tools/run_tests.sh --run --set HANDLE_BASE=1
 tools/run_tests.sh --run --set MAX_FILES_OPEN=1 RT_single_handle_smoke_tests
 
+# run the images a --compile-only run built, compiling nothing
+tools/run_tests.sh --prebuilt
+
 # judge a log you already have, compiling and running nothing
 tools/run_tests.sh --judge RegresssionTests/RT_rmw_extended_tests.log
 ```
@@ -72,15 +77,44 @@ tools/run_tests.sh --judge RegresssionTests/RT_rmw_extended_tests.log
 | Option | What it does |
 | --- | --- |
 | `--compile-only` / `--run` | compile only, or compile, download, run and capture |
-| `--set NAME=VALUE` | replace the default value of the CON constant NAME in the generated driver copy |
+| `--prebuilt` | compile nothing: check the md5 of every image listed in `RegresssionTests/build/bin/MANIFEST.md5`, then download and run those images. It refuses on a missing or changed image |
+| `--set NAME=VALUE` | replace the default value of the CON constant NAME in a copy of the driver, written to `RegresssionTests/build/set/` |
 | `--define SYMBOL` | define a preprocessor symbol for every program (for example `FULL_FLASH_GUARD_ONLY`) |
 | `--timeout SECONDS` | per-program run timeout (default 600) |
-| `--driver FILE` | test this driver file instead of the repository's `flash_fs.spin2` |
+| `--driver FILE` | test this driver file instead of the repository's `flash_fs.spin2`, from a copy written to `RegresssionTests/build/driver/` |
 | `--judge LOGFILE` | judge an existing log and compile nothing |
 
-The runner prints one line per program: `PASS`, `FAIL`, `UNKNOWN` (no usable summary in the log) or, in compile-only mode, `COMPILED`; and a `TOTAL` line. It exits 0 when every program passed or compiled. A program passes when its log carries a `RESULT: PASS` line with equal counts. A plain run writes the log to `RegresssionTests/<program>.log`, replacing the tracked log; a run with `--set` or `--define` writes under `RegresssionTests/build/` so a tracked log is only replaced by a plain run. `tools/run_tests.sh --help` lists everything.
+The runner prints one line per program: `PASS`, `FAIL`, `UNKNOWN` (no usable summary in the log) or, in compile-only mode, `COMPILED`; and a `TOTAL` line. It exits 0 when every program passed or compiled. A program passes when its log carries a `RESULT: PASS` line with equal counts. A plain run writes the log to `RegresssionTests/<program>.log`, replacing the tracked log; a run with `--set`, `--driver` or `--define` writes under `RegresssionTests/build/` so a tracked log is only replaced by a plain run. A generated copy of the driver exists only for the build that asked for it, and the runner deletes every old copy first, so a stale one can never stand in for the shipped file. `tools/run_tests.sh --help` lists everything.
 
-Running a program needs a P2 Edge on a serial port of the computer. `--compile-only` needs none and checks only that every program compiles against the driver. The [Regression Tests](RegresssionTests/README.md) page lists every program and its result, and [Test Coverage](RegresssionTests/COVERAGE.md) says which program checks which method.
+**RT_read_circular_compat_tests** reads files that the v1.4 driver wrote. Before it, the runner takes **flash_fs.spin2** from the `v1.4.0` tag, compiles **RegresssionTests/fixtures/populate_v14.spin2** against it and runs it, so the files on the flash are the ones that driver really writes. The tag must be in your clone.
+
+Running a program needs a P2 Edge on a serial port of the computer. `--compile-only` needs none and checks only that every program compiles against the driver. The [Regression Tests](RegresssionTests/README.md) page lists every program and its result, and [Test Coverage](RegresssionTests/COVERAGE.md) says which program checks what on the flash.
+
+#### Adding a test
+
+The suite does not take the driver's word that a call worked. For each call that changes the flash, a test reads the flash raw, proves the call changed exactly what it should and nothing else, and only then reads the result back through the API. The harness for that is **RegresssionTests/RT_audit_utilities.spin2**, which sits on the checker, **flash_fs_fsck_utility.spin2**, and is shared by the driver programs and the folder programs. A new test follows this pattern:
+
+1. Format the flash when the program starts, and write the files a test reads through the harness's write helpers, with a seed. Every byte a test writes is regenerated from its seed, never stored, so the harness can compare each byte of the flash with what it should hold.
+2. Around each call that changes the flash, call `auditBegin()`, make the call, declare what it should have changed, and call `auditEnd()`. It fails on any rule the flash breaks, any expectation not met, and any block that changed which no expectation accounts for.
+3. Read the result back through the API, against the audited flash.
+4. End each group of tests with `auditGroupEnd()`, which checks every block, proves the flash mounts, and proves `unmount()` and `mount()` change nothing.
+5. A call that must be refused is audited too: declare `expectNoChange()`.
+6. A state the API cannot make (a damaged block, a power cut's leftovers, a v1.4 file) is planted with `raw_write_block()` and `raw_clear_bits()`, with the CRCs computed from [Checking a flash](THEOPSv2.md#checking-a-flash-v). Plant only what the API cannot write.
+
+```spin2
+OBJ
+    flash   : "flash_fs"
+    fsck    : "flash_fs_fsck_utility"
+    audit   : "RT_audit_utilities"
+    utils   : "RT_utilities"
+
+    audit.auditBegin()
+    flash.rename(@"old.txt", @"new.txt")
+    audit.expectRenamed(@"old.txt", @"new.txt")
+    utils.evaluateSubValue(audit.auditEnd(), @"rename() changed the head block and nothing else", TRUE)
+```
+
+A test records its verdicts with **RT_utilities.spin2**, which keeps the pass and fail counts and prints the `RESULT:` line that the runner judges. Name the file `RT_<what>_tests.spin2`, and the runner finds it. The top of **RT_audit_utilities.spin2** lists every expectation and helper and says what each checks. When you add a program, add its row to [Regression Tests](RegresssionTests/README.md) and its behaviors to [Test Coverage](RegresssionTests/COVERAGE.md); the run's log gives its counts.
 
 #### Determine debug output routing (RT_*.spin2 files)
 
@@ -111,7 +145,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-04*
 
 ---
 

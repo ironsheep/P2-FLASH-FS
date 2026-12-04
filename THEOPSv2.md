@@ -35,6 +35,7 @@ On this Page:
 - [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
 - [Damaged blocks [C]](#damaged-blocks-c) - the CRC checked each time a block is loaded
 - [Checking a flash [V]](#checking-a-flash-v) - the on-flash format as rules V1 to V12 that a program can check
+  - [Raw access](#raw-access) - the four methods that read and write a block straight on the flash
   - [The two CRCs](#the-two-crcs) - polynomial, start value, the bytes covered and where each is stored
   - [The lifecycle inside a block's CRC](#the-lifecycle-inside-a-blocks-crc) - active, inactive and cancelled blocks
   - [The v1.4 head block](#the-v14-head-block) - the old head format beside the v2 one
@@ -49,6 +50,7 @@ On this Page:
 Additional pages:
 
 - [README](README.md) - the top page, with every page by topic
+- [Utilities](UTILITIES.md) - the audit and the FSCK, which check a flash against the rules below
 - [v1.x Theory of Operations](THEOPSv1.md) - the v1 archive, kept for earlier versions
 - [SPI FLASH Datasheet](DOCs/W25Q128JV-210823.pdf) - the W25Q128JV flash chip
 
@@ -523,6 +525,19 @@ This section states the on-flash format as rules that a program can check on a f
 
 `BLOCKS` below is the number of blocks in the filesystem, `LAST_BLOCK - FIRST_BLOCK + 1` (3,968 by default). A block address runs from 0 to `BLOCKS - 1`, and the block starts at byte `(FIRST_BLOCK + address) x 4096` of the flash chip. Every long is stored low byte first, as the P2 holds it in hub RAM, so bits 7..5 of a block's first long are bits 7..5 of its first byte.
 
+### Raw access
+
+A checker needs the blocks as the chip holds them, so the driver can compile in four methods that read and write a block straight on the flash. They are built only when the symbol `FLASH_FS_INCLUDE_TEST` is defined (`pnut-ts -D FLASH_FS_INCLUDE_TEST`, or `-DFLASH_FS_INCLUDE_TEST` for FlexSpin). A driver built without the symbol has none of them, and is the same image it always was. The driver never calls them.
+
+| Method | What it does |
+| --- | --- |
+| `raw_read_block(block_address)` | returns the address of a 4 KB buffer holding the block as the chip holds it |
+| `raw_read_longs(block_address, offset, p_dest, count)` | reads `count` longs of one block, from a byte offset, into your own RAM |
+| `raw_write_block(block_address, p_image)` | erases the block and programs the 4,096 bytes at `p_image`, exactly: no lifecycle and no CRC is added, so the caller builds both from the rules below |
+| `raw_clear_bits(block_address, offset, mask)` | clears the bits of `mask` in one byte of a block (a flash program can only clear bits) |
+
+Each takes a block address in the filesystem, 0 to `BLOCKS - 1`, and refuses any other before a command reaches the chip, so no raw call can touch the boot image. They work whether or not the filesystem is mounted, and they update none of the driver's tables: the two that write are for use while the filesystem is not mounted, and the next `can_mount()` or `mount()` reads what they left. The audit and the FSCK in [UTILITIES](UTILITIES.md) are built on them.
+
 ### The two CRCs
 
 Both CRCs are computed with the Spin2 `GETCRC(address, polynomial, count)`. Its CRC register starts at all ones across the polynomial's width and shifts right at each step: the reflected form. The driver passes each polynomial bit-reversed with `REV`, so the value `GETCRC` receives is the reflected polynomial. What `GETCRC` returns is stored as it is: there is no final inversion, and `GETCRC` of zero bytes returns the start value.
@@ -661,7 +676,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-04*
 
 ---
 

@@ -2,10 +2,14 @@
 
 ## v2.2.0 (2026-12-02)
 
-Folders over the flash, `sync()`, the rule that a name is a file or a folder, never both, and a CRC check on every block a call loads.
+Folders over the flash, `sync()`, the rule that a name is a file or a folder, never both, a CRC check on every block a call loads, and an audit and an FSCK for a flash that may be damaged.
 
 ### New Features
 
+- `flash_fs_audit.spin2` reads every block raw and reports the files on the flash and each format rule V1 to V12 it breaks. It never writes, and it does not mount the filesystem
+- `flash_fs_fsck.spin2` audits the flash, repairs it and audits it again, and never deletes a file's data. A second file of a name, or a file whose name is also a folder, is renamed by adding `~1`, `~2` and so on to its last part
+- Both utilities, and the `flash_fs_fsck_utility.spin2` checker they share, are in both release zips. Build them with pnut-ts or FlexSpin; the Propeller Tool and PNut cannot. See [UTILITIES.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/UTILITIES.md)
+- `raw_read_block()`, `raw_read_longs()`, `raw_write_block()` and `raw_clear_bits()` read and write a block straight on the flash. They exist only when `FLASH_FS_INCLUDE_TEST` is defined: a driver built without it has none
 - `flash_fs_folders.spin2`: `/`-separated paths, a current folder for each cog, `stat()`, `getcwd()` and folder listings, described in [FOLDERS.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/FOLDERS.md)
 - The folder object's `open()` and `open_circular()` return driver handles. Declare both objects from one shared open-file constant, and the compiler builds one driver
 - `MAX_OPEN_DIRS` (default 3) sets how many folder listings can be open at once. A listing takes no driver handle
@@ -21,6 +25,8 @@ Folders over the flash, `sync()`, the rule that a name is a file or a folder, ne
 
 ### Bug Fixes
 
+- `rename()` of a file written by v1.4 keeps every byte of the file. It could drop up to 4,095 leading bytes, or leave a file the next `mount()` removed. Files written by v2.0.0 or later were unaffected
+- Growing a v1.4 circular file past its limit with `open_circular()` in append mode keeps the file findable by name. Files written by v2.0.0 or later were unaffected
 - A block damaged after `mount()` is never copied or rewritten with a fresh CRC. The call returns `E_BAD_BLOCK`, and the next `mount()` removes the file
 - A handle reused after a file was left open across a flash failure, `mount()` or `format()` starts clean. Before, it kept the old file's position, so a "w" or "a" file written through it could have its bytes shifted and its length recorded wrong, with no error reported, and it kept the old file's size limit, so `seek()` could refuse a position inside the file. Affects v2.1.0 and earlier
 

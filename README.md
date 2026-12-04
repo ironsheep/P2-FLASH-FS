@@ -11,6 +11,8 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 v2.2.0 (2026-12-02)
 - New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
 - New: sync() and abandon() in the driver
+- New: flash_fs_audit.spin2, which reports what a flash holds and every format rule it breaks without writing, and flash_fs_fsck.spin2, which repairs a flash without deleting a file's data
+- New: raw_read_block(), raw_read_longs(), raw_write_block() and raw_clear_bits(), built into the driver only when FLASH_FS_INCLUDE_TEST is defined
 - Changed: a name is a file or a folder, never both
 - Fixed: a damaged block is never copied or rewritten; the call returns E_BAD_BLOCK
 - Upgrading from v2.1? See MIGRATING.md
@@ -45,6 +47,10 @@ Additional pages:
 - [Folder demo](flash_fs_folders_demo.spin2) - an interactive terminal demo: the flash file demo's commands, with folders, `cd`, `pwd` and `tree`
 - [Folder example](examples/README.md) - a short program that builds a folder tree, lists it, and moves, copies and renames files between folders
 
+**A flash that may be damaged**
+
+- [Utilities](UTILITIES.md) - the audit and the FSCK: what each checks and repairs, how to build and run them, and what they print
+
 **Sizing and speed**
 
 - [Memory Sizing Guide](./DOCs/MEMORY-SIZING-GUIDE.md) - what the driver costs in hub RAM
@@ -78,6 +84,10 @@ The following files can be found at the top level of this repository:
 | [`flash_fs.txt`](./flash_fs.txt) | Object Interface Document for the FLASH driver
 | [`flash_fs_folders.txt`](./flash_fs_folders.txt) | Object Interface Document for the folder object
 | [`FOLDERS.md`](./FOLDERS.md) | The folder object's page: its methods, its errors and the move from flash_fs alone or from the dual SD/flash driver
+| [`flash_fs_audit.spin2`](./flash_fs_audit.spin2) | The audit: a program that reads every block and reports the files and each format rule the flash breaks, and never writes
+| [`flash_fs_fsck.spin2`](./flash_fs_fsck.spin2) | The FSCK: a program that audits, repairs what it can without deleting a file's data, and audits again
+| [`flash_fs_fsck_utility.spin2`](./flash_fs_fsck_utility.spin2) | The checker the audit and the FSCK share
+| [`UTILITIES.md`](./UTILITIES.md) | The audit's and the FSCK's page: what they check and repair, building and running them
 | [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
 | [`packages/cgsm_flash_file_demo/`](./packages/cgsm_flash_file_demo/) | Jon McPhalen's Interactive Filesystem Demo
 | [`flash_fs_demo.spin2`](./flash_fs_demo.spin2) | Chip's original light-weight non-interactive demo
@@ -88,8 +98,8 @@ Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zip
 
 | Release zip | What it holds |
 | --- | --- |
-| `cgsm_flash_file_demo.zip` | The driver, `flash_fs.spin2`, its interface document, and Jon McPhalen's interactive demo with its objects |
-| `flash_fs_folders.zip` | The driver and the folder object, `flash_fs_folders.spin2`, with both interface documents and the folder demo |
+| `cgsm_flash_file_demo.zip` | The driver, `flash_fs.spin2`, its interface document, Jon McPhalen's interactive demo with its objects, and the audit and the FSCK |
+| `flash_fs_folders.zip` | The driver and the folder object, `flash_fs_folders.spin2`, with both interface documents, the folder demo, and the audit and the FSCK |
 
 Will it fit your project?
 
@@ -98,7 +108,7 @@ Will it fit your project?
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
 | How much hub RAM? | 33,604 bytes at the default of 2 open files, compiled with pnut-ts v1.55.12 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The P2 Edge Module; the driver uses pins P58 to P61 |
-| Which compilers? | pnut-ts v1.55.12: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos and the example compile with no warning. FlexSpin 7.6.1: the driver compiles with no warning or error; the folder object was not compiled with it. Propeller Tool: not tested. |
+| Which compilers? | pnut-ts v1.55.12: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos and the example compile with no warning. The suite checks the flash itself: each call that changes it is audited block by block against the format rules, then read back through the API ([Regression Tests](./RegresssionTests/README.md)). FlexSpin 7.6.1: the driver compiles with no warning or error; the folder object was not compiled with it. Propeller Tool: not tested, and it cannot build the audit or the FSCK, which need pnut-ts or FlexSpin ([Utilities](UTILITIES.md#building-them)). |
 
 ## Flash Filesystem Features
 
@@ -178,7 +188,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-04*
 
 ---
 

@@ -84,8 +84,9 @@ This produces:
 # Demo program that includes flash_fs as a child object
 pnut-ts -m flash_fs_demo.spin2
 
-# Regression test (needs include path to find flash_fs.spin2)
-pnut-ts -m -I .. RegresssionTests/RT_read_write_tests.spin2
+# Regression test (built with the driver's test region, and an include path to find flash_fs.spin2)
+cd RegresssionTests
+pnut-ts -m -D FLASH_FS_INCLUDE_TEST -I . -I .. RT_read_write_tests.spin2
 ```
 
 ---
@@ -539,7 +540,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-04*
 
 ---
 

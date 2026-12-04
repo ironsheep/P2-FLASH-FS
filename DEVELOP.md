@@ -25,6 +25,7 @@ Additional pages:
 - [Migrating](MIGRATING.md) - what a program written for v2.1, v2.0 or v1.4 may notice
 - [Using the API](USING.md) - next: the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
+- [Utilities](UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
 
 ## Step 1: Download the latest flash_fs.spin2 file
 
@@ -35,7 +36,7 @@ Every time you wish to start a project using the flash filesystem you will want 
 | `cgsm_flash_file_demo.zip` | The driver alone, with Jon McPhalen's interactive demo |
 | `flash_fs_folders.zip` | Folders: the driver and the folder object, **flash_fs_folders.spin2**, with its interface document and the interactive folder demo |
 
-The folder object needs **flash_fs.spin2** beside it, and [Adding the object](FOLDERS.md#adding-the-object) takes you from there.
+Both zips also hold the audit and the FSCK, two programs for a flash that may be damaged: see [Utilities](UTILITIES.md). The folder object needs **flash_fs.spin2** beside it, and [Adding the object](FOLDERS.md#adding-the-object) takes you from there.
 
 ## Step 2: Include the Flash FS object in your top file
 
@@ -99,7 +100,7 @@ PRI main() | status
       '... you know that some blocks were corrupted and freed ...
 ```
 
-`mount()` returns E_BAD_BLOCKS_REMOVED when it cancelled blocks that were damaged or that no file reached; the filesystem is mounted and usable either way. Other codes (E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT) mean it is not mounted.
+`mount()` returns E_BAD_BLOCKS_REMOVED when it cancelled blocks that were damaged or that no file reached; the filesystem is mounted and usable either way. Other codes (E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT) mean it is not mounted. To see what a flash holds and whether it breaks any format rule, without writing to it, run the audit, and to repair what `mount()` does not, the FSCK: see [Utilities](UTILITIES.md).
 
 If you know that the flash chip in your Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) has never been formatted then you can call format instead of mount. (The format will then do the mount for you.)
 
@@ -197,7 +198,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-04*
 
 ---
 
