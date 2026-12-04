@@ -26,8 +26,10 @@
 #                      or a program the manifest does not list. The driver, --set and --define
 #                      options of the build that wrote the manifest apply; do not give them again.
 #   --set NAME=VALUE   replace the default value of CON constant NAME in a copy of the driver
-#                      written to build/set/ (repeatable; e.g. --set MAX_FILES_OPEN=1)
-#   --define SYMBOL    define preprocessor SYMBOL for every program compiled (pnut-ts -D;
+#                      written to build/set/ (repeatable; e.g. --set MAX_FILES_OPEN=1). A --set
+#                      of MAX_FILES_OPEN, FIRST_BLOCK, LAST_BLOCK or HANDLE_BASE also rewrites the
+#                      matching default of each object that mirrors it (see "Mirror objects")
+#   --define SYMBOL   define preprocessor SYMBOL for every program compiled (pnut-ts -D;
 #                      repeatable; e.g. --define FULL_FLASH_GUARD_ONLY)
 #   --timeout SECONDS  per-program run timeout passed to pnut-term-ts (default 600)
 #   --driver FILE      driver to compile against instead of the repository's flash_fs.spin2; a copy
@@ -54,10 +56,19 @@
 # for that build). "." finds RT_utilities from a program below build/, and ".." finds the shipped
 # flash_fs.spin2 and the objects at the repository root, such as flash_fs_folders.spin2. The
 # compiler takes the first match, and a program's own folder before every -I folder.
-# Stale copies: before every build the runner deletes build/flash_fs.spin2 and the copies in
-# build/set/, build/driver/ and build/v14/, and writes only the one it needs. It refuses a build
-# (exit 4) when a copy cannot be deleted or when a flash_fs.spin2 it did not place sits in the
-# program's folder, in RegresssionTests/ or in a generated folder ahead of the shipped driver.
+# Mirror objects: the audit harness, the folder harness, the checker and the folder object each
+# declare the driver with overrides taken from constants of their own (MIRRORS below), and an OBJ
+# override cannot take another object's constant. A --set of a mirrored driver constant would
+# leave such an object declaring a second driver, with state of its own, beside the program's. So
+# that build also writes a copy of each mirror object into the generated folder with the matching
+# default rewritten to the same value, and compiles a copy of each RT_*.spin2 program placed
+# there too: the program's own folder is searched first, so its objects resolve to the copies
+# ahead of RegresssionTests/ and the repository root.
+# Stale copies: before every build the runner deletes build/flash_fs.spin2, the copies in
+# build/set/, build/driver/ and build/v14/, and the mirror and program copies in build/set/ and
+# build/driver/, and writes only what it needs. It refuses a build (exit 4) when a copy cannot be
+# deleted or when a flash_fs.spin2 it did not place sits in the program's folder, in
+# RegresssionTests/ or in a generated folder ahead of the shipped driver.
 #
 # The v1.4 fixture: RT_read_circular_compat_tests reads files that the v1.4.0 driver wrote. Before
 # it the runner writes build/v14/flash_fs.spin2 from `git show v1.4.0:flash_fs.spin2`, compiles
@@ -107,6 +118,14 @@ DRIVER="$ROOT/flash_fs.spin2"
 MARKER="REMOVE BEFORE FLIGHT"
 # the generated driver copies: each build deletes all of them and writes at most one
 GENPATHS=("$BUILDDIR/flash_fs.spin2" "$BUILDDIR/set/flash_fs.spin2" "$BUILDDIR/driver/flash_fs.spin2" "$BUILDDIR/v14/flash_fs.spin2")
+# Mirror objects, one entry each: the file (from the repository root), then DRIVER=MIRROR for each
+# driver constant whose value the object's own default MIRROR passes to the driver it declares.
+MIRRORS=(
+    "RegresssionTests/RT_audit_utilities.spin2 MAX_FILES_OPEN=AUDIT_FILES_OPEN FIRST_BLOCK=AUDIT_FIRST_BLOCK LAST_BLOCK=AUDIT_LAST_BLOCK HANDLE_BASE=AUDIT_HANDLE_BASE"
+    "RegresssionTests/RT_folders_utilities.spin2 MAX_FILES_OPEN=HARNESS_FILES_OPEN"
+    "flash_fs_fsck_utility.spin2 MAX_FILES_OPEN=MAX_FLASH_BUFFERS FIRST_BLOCK=FS_FIRST_BLOCK LAST_BLOCK=FS_LAST_BLOCK HANDLE_BASE=FS_HANDLE_BASE"
+    "flash_fs_folders.spin2 MAX_FILES_OPEN=MAX_FLASH_BUFFERS FIRST_BLOCK=FS_FIRST_BLOCK LAST_BLOCK=FS_LAST_BLOCK HANDLE_BASE=FS_HANDLE_BASE"
+)
 V14DIR="$BUILDDIR/v14"
 V14TAG="v1.4.0"
 FIXTURE_SRC="fixtures/populate_v14.spin2"
@@ -304,16 +323,26 @@ DEFARGS+=(-D FLASH_FS_INCLUDE_TEST)
 DEFLIST="${DEFLIST:+$DEFLIST,}FLASH_FS_INCLUDE_TEST"
 
 # ---- delete every generated driver copy, then place the one this build needs ----------
-GENDIR=""; GENREL=""; PLACED=""
+GENDIR=""; GENREL=""; PLACED=""; MIRRORED=0; MIRROR_NAMES=()
 if [[ "$MODE" != prebuilt ]]; then
     mkdir -p "$BUILDDIR" "$BINDIR"
     for g in "${GENPATHS[@]}"; do
         [[ "$DRIVER" -ef "$g" ]] && die 2 "--driver names a copy the runner generates and deletes: $g"
     done
-    for g in "${GENPATHS[@]}"; do
+    STALE=("${GENPATHS[@]}")
+    for gd in set driver; do
+        for m in "${MIRRORS[@]}"; do
+            mf="${m%% *}"
+            STALE+=("$BUILDDIR/$gd/$(basename "$mf")")
+        done
+        for g in "$BUILDDIR/$gd"/RT_*.spin2; do
+            [[ -e "$g" || -L "$g" ]] && STALE+=("$g")
+        done
+    done
+    for g in "${STALE[@]}"; do
         rm -f "$g" 2>/dev/null
         if [[ -e "$g" || -L "$g" ]]; then
-            echo "run_tests: cannot delete the stale driver copy $g; refusing to build" >&2
+            echo "run_tests: cannot delete the stale generated copy $g; refusing to build" >&2
             exit 4
         fi
     done
@@ -369,6 +398,35 @@ if [[ "$MODE" != prebuilt ]]; then
         TMPGEN=""
         PLACED="$GENDIR/flash_fs.spin2"
         echo "generated $PLACED from $DRIVER${SETTAG:+ with $SETTAG}"
+
+        # Each mirror object gets a copy with the matching defaults rewritten when a --set names a
+        # driver constant it mirrors; the programs are then compiled from copies beside them.
+        for m in "${MIRRORS[@]}"; do
+            read -r -a mparts <<< "$m"
+            msrc="$ROOT/${mparts[0]}"
+            MSEDARGS=()
+            for pair in "${mparts[@]:1}"; do
+                dname="${pair%%=*}"; mname="${pair#*=}"
+                for i in ${SETNAMES[@]+"${!SETNAMES[@]}"}; do
+                    [[ "${SETNAMES[$i]}" == "$dname" ]] || continue
+                    n=$(grep -c -E "^[[:space:]]*$mname[[:space:]]*=[[:space:]]*[^[:space:]']+[[:space:]]*('.*)?\$" "$msrc")
+                    if [[ "$n" -ne 1 ]]; then
+                        echo "run_tests: expected exactly 1 single-token CON line declaring '$mname' in $msrc, found $n" >&2
+                        exit 3
+                    fi
+                    MSEDARGS+=(-e "s/^([[:space:]]*${mname}[[:space:]]*=[[:space:]]*)[^[:space:]']+/\\1${SETVALS[$i]}/")
+                done
+            done
+            [[ ${#MSEDARGS[@]} -gt 0 ]] || continue
+            mout="$GENDIR/$(basename "$msrc")"
+            TMPGEN="$(mktemp "$GENDIR/.mirror.XXXXXX")" || die 2 "cannot create a temp file in $GENDIR"
+            sed -E "${MSEDARGS[@]}" "$msrc" > "$TMPGEN" || die 2 "generation of $mout failed"
+            mv "$TMPGEN" "$mout" || die 2 "cannot place $mout"
+            TMPGEN=""
+            MIRRORED=1
+            MIRROR_NAMES+=("$(basename "$msrc")")
+            echo "generated $mout from ${mparts[0]} with its mirror of $SETTAG"
+        done
     else
         echo "no generated driver: compiling against $DRIVER with -D FLASH_FS_INCLUDE_TEST"
     fi
@@ -551,9 +609,21 @@ for p in "${RESOLVED[@]}"; do
         # the generated copy, when this build has one, comes first; "." lets a program below
         # build/ find RT_utilities; ".." finds the shipped driver and the other repository-root
         # objects, such as flash_fs_folders.spin2.
-        check_shadow "$(dirname "$TESTDIR/$p")" "$PLACED" ${GENDIR:+"$GENDIR"}
+        # With mirror copies in the generated folder, a program in RegresssionTests/ is compiled
+        # from a copy placed beside them, so its own folder holds the copies. A harness that is
+        # itself a mirror object is compiled from its rewritten copy, never copied over it.
+        src="$p"
+        if [[ $MIRRORED -eq 1 && "$p" != build/* ]]; then
+            src="$GENREL/$(basename "$p")"
+            is_mirror=0
+            for mn in "${MIRROR_NAMES[@]}"; do [[ "$mn" == "$(basename "$p")" ]] && is_mirror=1; done
+            if [[ $is_mirror -eq 0 ]]; then
+                cp "$TESTDIR/$p" "$TESTDIR/$src" || die 2 "cannot place $TESTDIR/$src"
+            fi
+        fi
+        check_shadow "$(dirname "$TESTDIR/$src")" "$PLACED" ${GENDIR:+"$GENDIR"}
         CARGS=(-d ${DEFARGS[@]+"${DEFARGS[@]}"} ${GENREL:+-I "$GENREL"} -I . -I ..)
-        if ! compile_one "$p" "$bin" "$p"; then
+        if ! compile_one "$p" "$bin" "$src"; then
             NFAIL=$((NFAIL + 1)); continue
         fi
     fi
