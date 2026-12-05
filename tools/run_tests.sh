@@ -14,17 +14,29 @@
 #                      or a path below RegresssionTests/build/ (e.g. build/mutants/M1.spin2).
 #                      Default: every RegresssionTests/RT_*.spin2 (run mode skips the test
 #                      harnesses RT_utilities.spin2 and RT_*_utilities.spin2, which have no tests;
-#                      --prebuilt takes every program of the manifest).
+#                      --prebuilt takes every program the manifest lists with the options given).
 #   --compile-only     compile, do not run (the default off the macOS host); writes
 #                      RegresssionTests/build/bin/MANIFEST.md5, one line per image. A run that names
 #                      no program and builds against the shipped driver (no --set, no --driver) also
 #                      compiles the root utilities (see "Root utilities")
+#   --add-variant      with --compile-only and at least one PROGRAM: keep the manifest and add to it.
+#                      Checks the md5 and size of every image it lists, compiles the named programs
+#                      with the --driver, --set and --define options given, checks the listed images
+#                      again, and appends one line per program compiled; the lines already there stay
+#                      byte for byte. It refuses, before any compile, on a missing manifest, a missing
+#                      or changed image, or a program the manifest already lists with those options;
+#                      a failed compile leaves the manifest as it was.
+#   --new-manifest     let --compile-only or --run delete a manifest that holds variant lines (see
+#                      "Manifest"); without it such a run refuses before it deletes or compiles
 #   --run              compile, download, run and capture (the default on the macOS host)
 #   --prebuilt         compile nothing: check the md5 and size of every image the manifest lists,
-#                      then download and run the programs asked for from those images. It refuses,
-#                      before any download, on a missing manifest, a missing image, a changed image,
-#                      or a program the manifest does not list. The driver, --set and --define
-#                      options of the build that wrote the manifest apply; do not give them again.
+#                      then download and run the programs asked for from those images. Each run takes
+#                      the manifest line whose program, drivertag and settag are the ones this command
+#                      line gives: with no --driver, --set or --define the plain lines, with them
+#                      (the same options, in the same order, as the build) that variant's lines. It
+#                      refuses, before any download, on a missing manifest, a missing image, a changed
+#                      image, or a program the manifest does not list with those options. --driver
+#                      here only names the variant: the file is not read.
 #   --set NAME=VALUE   replace the default value of CON constant NAME in a copy of the driver
 #                      written to build/set/ (repeatable; e.g. --set MAX_FILES_OPEN=1). A --set
 #                      of MAX_FILES_OPEN, FIRST_BLOCK, LAST_BLOCK or HANDLE_BASE also rewrites the
@@ -88,10 +100,16 @@
 #
 # Manifest: build/bin/MANIFEST.md5 holds one tab-separated line per image: md5, size in bytes,
 # program, options (drivertag=, settag=, defines=, and fixture= where it applies). --compile-only
-# and --run delete it first; a compile-only run with no failure writes it.
+# and --run delete it first; a compile-only run with no failure writes it. A variant line is one a
+# default --compile-only run does not write: its drivertag or settag is not `-`, or its program is
+# below build/. A manifest holding one is deleted only with --new-manifest, and --add-variant is
+# the run that adds one: it writes the longer manifest beside the old one and moves it into place.
 #
 # Files: compiled images go to RegresssionTests/build/bin/ (nothing is written beside the
-# sources). Run mode writes the log to RegresssionTests/<prog>.log, overwriting it; a build/
+# sources): <prog>.bin for a plain build, and <prog>.DRIVER-<driver dir>.<NAME>-<VALUE>.<SYMBOL>.bin
+# for a build with --driver, --set or --define (each part present only when its option is given),
+# so a variant image never replaces the plain image of its program or another variant's.
+# Run mode writes the log to RegresssionTests/<prog>.log, overwriting it; a build/
 # program writes beside itself as build/<path>.log, and a run of an RT_* program with --driver,
 # --set or --define writes RegresssionTests/build/<prog>.DRIVER-<driver dir>.<NAME>-<VALUE>.<SYMBOL>.log
 # (each part present only when its option is given), so tracked logs are replaced only
@@ -100,7 +118,7 @@
 # output is used when it wrote none (the run says which).
 #
 # Exit: 0 every program passed or compiled, 1 any FAIL or UNKNOWN,
-#       2 usage error, tool missing, or a --prebuilt refusal,
+#       2 usage error, tool missing, or a --prebuilt, --add-variant or manifest refusal,
 #       3 driver marker or --set match count is not 1,
 #       4 a stale driver copy could not be deleted, or a flash_fs.spin2 the runner did not place
 #         is ahead of the shipped driver.
@@ -143,9 +161,12 @@ DRIVERTAG=""
 SETS=()
 DEFINES=()
 PROGS=()
+ADDVAR=0
+NEWMAN=0
 TMPGEN=""
 TMPOUT=""
-trap 'rm -f "$TMPGEN" "$TMPOUT"' EXIT
+TMPMAN=""
+trap 'rm -f "$TMPGEN" "$TMPOUT" "$TMPMAN"' EXIT
 
 die() { echo "run_tests: $2" >&2; exit "$1"; }
 
@@ -198,6 +219,8 @@ while [[ $# -gt 0 ]]; do
         --compile-only) MODE=compile; shift ;;
         --run)          MODE=run; shift ;;
         --prebuilt)     MODE=prebuilt; shift ;;
+        --add-variant)  ADDVAR=1; shift ;;
+        --new-manifest) NEWMAN=1; shift ;;
         --set)
             [[ $# -ge 2 ]] || die 2 "--set needs NAME=VALUE"
             SETS+=("$2"); shift 2 ;;
@@ -236,17 +259,21 @@ if [[ -n "$JUDGE" ]]; then
     exit $?
 fi
 
+if [[ -z "$MODE" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then MODE=run; else MODE=compile; fi
+fi
+if [[ $ADDVAR -eq 1 ]]; then
+    [[ "$MODE" == compile ]] || die 2 "--add-variant goes with --compile-only"
+    [[ $NEWMAN -eq 0 ]] || die 2 "--add-variant keeps the manifest and --new-manifest replaces it: give one"
+    [[ ${#PROGS[@]} -gt 0 ]] || die 2 "--add-variant needs the programs to add named"
+fi
 if [[ "$MODE" == prebuilt ]]; then
-    [[ ${#SETS[@]} -eq 0 && ${#DEFINES[@]} -eq 0 && -z "$DRIVERTAG" ]] \
-        || die 2 "--prebuilt compiles nothing: --set, --define and --driver belong to the build that wrote the manifest"
+    [[ $NEWMAN -eq 0 ]] || die 2 "--prebuilt compiles nothing and writes no manifest: --new-manifest does not apply"
 else
     [[ -f "$DRIVER" ]] || die 2 "driver not found: $DRIVER"
     command -v pnut-ts >/dev/null 2>&1 || die 2 "pnut-ts not found on PATH"
 fi
 
-if [[ -z "$MODE" ]]; then
-    if [[ "$(uname -s)" == "Darwin" ]]; then MODE=run; else MODE=compile; fi
-fi
 if [[ "$MODE" == compile ]]; then
     echo "compile-only mode: nothing is downloaded or run"
 else
@@ -254,49 +281,91 @@ else
     [[ "$MODE" == prebuilt ]] && echo "prebuilt mode: nothing is compiled"
 fi
 
-# ---- prebuilt: read the manifest and check every image before anything else ---------
-MP_MD5=(); MP_SIZE=(); MP_PROG=(); MP_OPT=()
+# ---- the manifest: read it, and check every image it lists, before anything else ----
+# One entry per line: MP_DT and MP_ST hold the line's drivertag and settag, empty for `-`.
+MP_MD5=(); MP_SIZE=(); MP_PROG=(); MP_OPT=(); MP_DT=(); MP_ST=()
 SETTAG=""
-if [[ "$MODE" == prebuilt ]]; then
-    [[ -f "$MANIFEST" ]] || die 2 "no manifest: $MANIFEST (a --compile-only run writes it)"
+
+# image_of PROGRAM DRIVERTAG SETTAG - the image of a program built with those options: the tags
+# that name the log of a variant run name its image too, and a plain build has none.
+image_of() {
+    local tag="$2${2:+${3:+.}}$3"
+    echo "$BINDIR/${1%.spin2}${tag:+.$tag}.bin"
+}
+
+# read_manifest [HINT] - fill the MP_ arrays from the manifest; refuse a line that is not one of
+# its lines, adding HINT to the message.
+read_manifest() {
+    local a b c d tok dt st
     while IFS=$'\t' read -r a b c d || [[ -n "$a" ]]; do
         [[ "$a" =~ ^[0-9a-f]{32}$ && "$b" =~ ^[0-9]+$ && -n "$c" && -n "$d" ]] \
-            || die 2 "malformed manifest line: $a $b $c $d"
-        MP_MD5+=("$a"); MP_SIZE+=("$b"); MP_PROG+=("$c"); MP_OPT+=("$d")
+            || die 2 "malformed manifest line${1:+ ($1)}: $a $b $c $d"
+        dt=""; st=""
+        for tok in $d; do
+            case "$tok" in
+                drivertag=*) dt="${tok#drivertag=}"; [[ "$dt" == "-" ]] && dt="" ;;
+                settag=*)    st="${tok#settag=}"; [[ "$st" == "-" ]] && st="" ;;
+            esac
+        done
+        MP_MD5+=("$a"); MP_SIZE+=("$b"); MP_PROG+=("$c"); MP_OPT+=("$d"); MP_DT+=("$dt"); MP_ST+=("$st")
     done < "$MANIFEST"
-    [[ ${#MP_PROG[@]} -gt 0 ]] || die 2 "manifest lists no image: $MANIFEST"
+}
 
-    # check_image FILE MD5 SIZE LABEL - refuse unless the file is there and is the one listed.
-    check_image() {
-        local got
-        [[ -f "$1" ]] || die 2 "image missing: $1 ($4)"
-        got="$(md5_of "$1")"
-        [[ "$got" == "$2" ]] || die 2 "md5 mismatch for $4: manifest $2, image $got"
-        [[ "$(size_of "$1")" == "$3" ]] || die 2 "size mismatch for $4: manifest $3, image $(size_of "$1")"
-    }
-    tags_seen=""
+# check_image FILE MD5 SIZE LABEL - refuse unless the file is there and is the one listed.
+check_image() {
+    local got
+    [[ -f "$1" ]] || die 2 "image missing: $1 ($4)"
+    got="$(md5_of "$1")"
+    [[ "$got" == "$2" ]] || die 2 "md5 mismatch for $4: manifest $2, image $got"
+    [[ "$(size_of "$1")" == "$3" ]] || die 2 "size mismatch for $4: manifest $3, image $(size_of "$1")"
+}
+
+# check_manifest_images - check the image of every manifest line, and the fixture of a line that has one.
+check_manifest_images() {
+    local i tok fx
     for i in "${!MP_PROG[@]}"; do
-        pr="${MP_PROG[$i]}"
-        check_image "$BINDIR/${pr%.spin2}.bin" "${MP_MD5[$i]}" "${MP_SIZE[$i]}" "$pr"
-        dt="-"; st="-"
+        check_image "$(image_of "${MP_PROG[$i]}" "${MP_DT[$i]}" "${MP_ST[$i]}")" "${MP_MD5[$i]}" "${MP_SIZE[$i]}" \
+            "${MP_PROG[$i]} ${MP_OPT[$i]}"
         for tok in ${MP_OPT[$i]}; do
             case "$tok" in
-                drivertag=*) dt="${tok#drivertag=}" ;;
-                settag=*)    st="${tok#settag=}" ;;
                 fixture=*)
                     fx="${tok#fixture=}"
                     check_image "$FIXTURE_BIN" "${fx%%:*}" "${fx##*:}" "fixture populate_v14" ;;
             esac
         done
-        if [[ -z "$tags_seen" ]]; then
-            tags_seen="$dt $st"
-            [[ "$dt" == "-" ]] && DRIVERTAG="" || DRIVERTAG="$dt"
-            [[ "$st" == "-" ]] && SETTAG="" || SETTAG="$st"
-        elif [[ "$tags_seen" != "$dt $st" ]]; then
-            die 2 "manifest lines come from different builds (drivertag/settag differ at $pr)"
+    done
+}
+
+# manifest_index PROGRAM - sets MIDX to the manifest line of the program built with this command
+# line's options (DRIVERTAG and SETTAG), or to nothing when there is none.
+manifest_index() {
+    local i
+    MIDX=""
+    for i in ${MP_PROG[@]+"${!MP_PROG[@]}"}; do
+        if [[ "${MP_PROG[$i]}" == "$1" && "${MP_DT[$i]}" == "$DRIVERTAG" && "${MP_ST[$i]}" == "$SETTAG" ]]; then
+            MIDX="$i"; return
         fi
     done
+}
+
+if [[ "$MODE" == prebuilt || $ADDVAR -eq 1 ]]; then
+    if [[ $ADDVAR -eq 1 ]]; then
+        [[ -f "$MANIFEST" ]] || die 2 "no manifest to add to: $MANIFEST (a --compile-only run writes it)"
+    else
+        [[ -f "$MANIFEST" ]] || die 2 "no manifest: $MANIFEST (a --compile-only run writes it)"
+    fi
+    read_manifest
+    [[ ${#MP_PROG[@]} -gt 0 ]] || die 2 "manifest lists no image: $MANIFEST"
+    check_manifest_images
     echo "manifest checked: ${#MP_PROG[@]} images, each md5 and size as listed"
+elif [[ $NEWMAN -eq 0 && -f "$MANIFEST" ]]; then
+    # this run deletes the manifest: a variant line is one its default form would not write again
+    read_manifest "--new-manifest replaces it"
+    for i in ${MP_PROG[@]+"${!MP_PROG[@]}"}; do
+        if [[ -n "${MP_DT[$i]}${MP_ST[$i]}" || "${MP_PROG[$i]}" == build/* ]]; then
+            die 2 "the manifest holds variant lines (${MP_PROG[$i]} ${MP_OPT[$i]}) and this run deletes it: give --new-manifest to replace it, or --add-variant to add to it"
+        fi
+    done
 fi
 
 # ---- validate the --set overrides ---------------------------------------------------
@@ -346,8 +415,8 @@ if [[ "$MODE" != prebuilt ]]; then
             exit 4
         fi
     done
-    # a stale manifest would describe images this run replaces
-    rm -f "$MANIFEST"
+    # a stale manifest would describe images this run replaces; --add-variant replaces none
+    [[ $ADDVAR -eq 1 ]] || rm -f "$MANIFEST"
 
     # A driver with the FLASH_FS_INCLUDE_TEST region is built with -D; an older one with the
     # marker line gets the toggle in its copy.
@@ -454,12 +523,17 @@ is_root_util() { local u; for u in "${ROOT_UTILS[@]}"; do [[ "$1" == "$u" ]] && 
 BUILD_UTILS=0
 if [[ ${#PROGS[@]} -eq 0 ]]; then
     if [[ "$MODE" == prebuilt ]]; then
-        for pr in "${MP_PROG[@]}"; do
+        # every program the manifest lists with this command line's options, in its order
+        for i in "${!MP_PROG[@]}"; do
+            pr="${MP_PROG[$i]}"
+            [[ "${MP_DT[$i]}" == "$DRIVERTAG" && "${MP_ST[$i]}" == "$SETTAG" ]] || continue
             is_harness "$(basename "$pr")" && continue
             # a root utility is in the manifest to have its image checked, not to be run
             is_root_util "$pr" && continue
             PROGS+=("$pr")
         done
+        [[ ${#PROGS[@]} -gt 0 ]] \
+            || die 2 "the manifest lists no program to run with drivertag=${DRIVERTAG:--} settag=${SETTAG:--}"
     else
         # the utilities are built against the shipped driver, so only when no generated copy is in play
         [[ "$MODE" == compile && -z "$GENDIR" ]] && BUILD_UTILS=1
@@ -472,7 +546,8 @@ if [[ ${#PROGS[@]} -eq 0 ]]; then
     fi
 fi
 
-RESOLVED=()
+# RLINE holds, for a prebuilt run, the manifest line of each resolved program
+RESOLVED=(); RLINE=()
 for p in "${PROGS[@]}"; do
     p="${p#RegresssionTests/}"
     [[ "$p" == *.spin2 ]] || p="$p.spin2"
@@ -482,11 +557,21 @@ for p in "${PROGS[@]}"; do
     esac
     [[ "$p" != *..* ]] || die 2 "program path may not contain '..': $p"
     if [[ "$MODE" == prebuilt ]]; then
-        found=0
-        for pr in "${MP_PROG[@]}"; do [[ "$pr" == "$p" ]] && found=1; done
-        [[ $found -eq 1 ]] || die 2 "program not in the manifest: $p"
+        manifest_index "$p"
+        [[ -n "$MIDX" ]] \
+            || die 2 "program not in the manifest with drivertag=${DRIVERTAG:--} settag=${SETTAG:--}: $p"
+        RLINE+=("$MIDX")
     else
         [[ -f "$TESTDIR/$p" ]] || die 2 "program not found: RegresssionTests/$p"
+        if [[ $ADDVAR -eq 1 ]]; then
+            # compiling it again would replace an image the manifest lists
+            manifest_index "$p"
+            [[ -z "$MIDX" ]] \
+                || die 2 "already in the manifest with drivertag=${DRIVERTAG:--} settag=${SETTAG:--}: $p"
+            for q in ${RESOLVED[@]+"${RESOLVED[@]}"}; do
+                [[ "$q" != "$p" ]] || die 2 "program named twice: $p"
+            done
+        fi
     fi
     RESOLVED+=("$p")
 done
@@ -578,9 +663,10 @@ build_fixture() {
 MLINES=()
 FX_MD5=""; FX_SIZE=""
 
-for p in "${RESOLVED[@]}"; do
+for r in "${!RESOLVED[@]}"; do
+    p="${RESOLVED[$r]}"
     base="${p%.spin2}"
-    bin="$BINDIR/$base.bin"
+    bin="$(image_of "$p" "$DRIVERTAG" "$SETTAG")"
     fxopt=""
 
     if [[ "$p" == "$COMPAT" ]]; then
@@ -602,9 +688,7 @@ for p in "${RESOLVED[@]}"; do
     fi
 
     if [[ "$MODE" == prebuilt ]]; then
-        for i in "${!MP_PROG[@]}"; do
-            [[ "${MP_PROG[$i]}" == "$p" ]] && BYTES="${MP_SIZE[$i]}"
-        done
+        BYTES="${MP_SIZE[${RLINE[$r]}]}"
     else
         # the generated copy, when this build has one, comes first; "." lets a program below
         # build/ find RT_utilities; ".." finds the shipped driver and the other repository-root
@@ -671,7 +755,23 @@ if [[ $BUILD_UTILS -eq 1 ]]; then
     done
 fi
 
-if [[ "$MODE" == compile ]]; then
+if [[ $ADDVAR -eq 1 ]]; then
+    if [[ $NFAIL -eq 0 && ${#MLINES[@]} -gt 0 ]]; then
+        # the compiles must have left every listed image as it was; then the old lines, byte for
+        # byte, and the new ones go to a file beside the manifest that replaces it in one move
+        check_manifest_images
+        TMPMAN="$MANIFEST.new"
+        cat "$MANIFEST" > "$TMPMAN" || die 2 "cannot write $TMPMAN"
+        # a last line with no newline is ended, so the first new line starts a line
+        [[ -z "$(tail -c 1 "$TMPMAN")" ]] || echo >> "$TMPMAN"
+        printf '%s\n' "${MLINES[@]}" >> "$TMPMAN" || die 2 "cannot write $TMPMAN"
+        mv "$TMPMAN" "$MANIFEST" || die 2 "cannot place $MANIFEST"
+        TMPMAN=""
+        echo "manifest: $MANIFEST ($((${#MP_PROG[@]} + ${#MLINES[@]})) images, ${#MLINES[@]} added)"
+    else
+        echo "manifest unchanged: a program failed to compile"
+    fi
+elif [[ "$MODE" == compile ]]; then
     if [[ $NFAIL -eq 0 && ${#MLINES[@]} -gt 0 ]]; then
         printf '%s\n' "${MLINES[@]}" > "$MANIFEST"
         echo "manifest: $MANIFEST (${#MLINES[@]} images)"
