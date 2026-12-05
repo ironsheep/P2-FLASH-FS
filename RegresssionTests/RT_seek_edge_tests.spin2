@@ -10,7 +10,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 05 DEC 2026
 ''
 '' =================================================================================================
 
@@ -32,7 +32,10 @@
   close that trims a circular file is audited with expectTrimmed(): the blocks the trim drops are
   cancelled, the head moves on with its data offset, and every byte the file holds is the newest
   bytes of the pattern.  The one block named for that close is taken by the commit and moved by the
-  trim's allocation, so each trimming close declares one move.  Each group ends with auditGroupEnd().
+  trim's allocation, so each trimming close declares one move.  Each trim case writes the pattern of
+  a seed of its own: both write one name to the same blocks, and a head written with the bytes its
+  block held, and cancelled again, is a copy the audit cannot count.  Each group ends with
+  auditGroupEnd().
 }
 
 CON
@@ -105,6 +108,10 @@ CON ' ---- Test Data ----
     ' that lands in the wrong place or a stale page shows as a differing byte
     SEED_ORIGINAL       = 1                                         ' pattern of the content a file starts with
     EDIT_SEED           = 90                                        ' pattern of the bytes an in-place edit writes over it
+    ' each trim case writes the same name to the same named blocks of a formatted flash, and a format erases nothing: a seed
+    ' of its own gives every block it writes bytes the flash did not hold there, so the audit sees each cancelled copy as changed
+    TRIM_SEED_DEEP      = 2                                         ' pattern of the circular file trimmed deep inside its second block
+    TRIM_SEED_EDGE      = 3                                         ' pattern of the circular file trimmed just inside its second block
     POISON_BYTE        = $A5                                       ' value read buffers are filled with before a read
 
 DAT  ' ---- Files and Buffers ----
@@ -362,8 +369,8 @@ PRI testTrimmedCircularSize()
 ' Write a circular file past its limit and close it: the file holds the newest bytes up to the limit, and every size the driver reports and the seek range agree with them.
 
     utils.startTestGroup(@"size of a trimmed circular file")
-    trimCase(@"open_circular(,a) with a limit that keeps data from deep inside the second block", TRIM_LIMIT_DEEP)
-    trimCase(@"open_circular(,a) with a limit that keeps data from just inside the second block", TRIM_LIMIT_EDGE)
+    trimCase(@"open_circular(,a) with a limit that keeps data from deep inside the second block", TRIM_LIMIT_DEEP, TRIM_SEED_DEEP)
+    trimCase(@"open_circular(,a) with a limit that keeps data from just inside the second block", TRIM_LIMIT_EDGE, TRIM_SEED_EDGE)
     groupEnd()
 
 PRI testEmptyFileSeekToEnd() | handle
@@ -518,11 +525,12 @@ PRI editSeekCase(pTitle, fileBytes, otherOffset) | handle
     utils.startTest(@"file holds the edit after the handle closes")
     checkFileContent(@seekFile, @modelBuf, fileBytes)
 
-PRI trimCase(pTitle, limitBytes) | handle, firstKept, readable, mismatchIdx
+PRI trimCase(pTitle, limitBytes, seed) | handle, firstKept, readable, mismatchIdx
 ' Write a circular file past its limit, close it, and compare what can be read, each size and the seek range with the bytes the limit keeps of those written, then append to it again.
 
 ' @param pTitle - address of zstring naming the open
 ' @param limitBytes - limit the circular handle is opened with, and so the bytes the trimmed file holds
+' @param seed - the seed of the pattern the case writes, which no other case writes
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
@@ -538,14 +546,14 @@ PRI trimCase(pTitle, limitBytes) | handle, firstKept, readable, mismatchIdx
     handle := openCircularChecked(@circFile, flash.FILEMODE_APPEND, limitBytes, pTitle)
     utils.startTest(@"write past the limit, then close")
     if requireHandle(handle)
-        utils.evaluateSubValue(audit.writePattern(handle, FILE_START, TRIM_WRITE_BYTES, SEED_ORIGINAL, TRUE), @"bytes written", TRUE)
+        utils.evaluateSubValue(audit.writePattern(handle, FILE_START, TRIM_WRITE_BYTES, seed, TRUE), @"bytes written", TRUE)
         closeSteered(handle)
-    checkTrimmed(NO_BYTES, TRIM_WRITE_BYTES, limitBytes, FILE_START)
+    checkTrimmed(NO_BYTES, TRIM_WRITE_BYTES, limitBytes, FILE_START, seed)
 
     handle := openChecked(@circFile, flash.FILEMODE_READ, @"open(,r) to read the trimmed file")
     utils.startTest(@"file holds the newest bytes, as many as the limit")
     if requireHandle(handle)
-        readable, mismatchIdx := countReadable(handle, firstKept)
+        readable, mismatchIdx := countReadable(handle, firstKept, seed)
         utils.evaluateSubValue(readable, @"bytes readable", limitBytes)
         utils.evaluateSubValue(mismatchIdx, @"first byte that differs from the newest bytes written", audit.AUDIT_NO_MISMATCH)
         closeAndCheck(handle)
@@ -573,11 +581,11 @@ PRI trimCase(pTitle, limitBytes) | handle, firstKept, readable, mismatchIdx
     utils.startTest(@"file_size_for_handle() of an append handle counts the readable bytes and the bytes appended")
     if requireHandle(handle)
         utils.evaluateSubValue(flash.file_size_for_handle(handle), @"file_size_for_handle() at open", limitBytes)
-        utils.evaluateSubValue(audit.writePattern(handle, TRIM_WRITE_BYTES, APPEND_BYTES, SEED_ORIGINAL, TRUE), @"bytes written", TRUE)
+        utils.evaluateSubValue(audit.writePattern(handle, TRIM_WRITE_BYTES, APPEND_BYTES, seed, TRUE), @"bytes written", TRUE)
         utils.evaluateSubValue(flash.file_size_for_handle(handle), @"file_size_for_handle() after the write", limitBytes + APPEND_BYTES)
         closeSteered(handle)
     ' the close trims the file to its limit again
-    checkTrimmed(limitBytes, APPEND_BYTES, limitBytes, firstKept)
+    checkTrimmed(limitBytes, APPEND_BYTES, limitBytes, firstKept, seed)
     utils.startTest(@"file_size() reports the limit after the second trim")
     utils.evaluateSubValue(flash.file_size(@circFile), @"file_size() after the second trim", limitBytes)
 
@@ -678,16 +686,17 @@ PRI endEditAudit(fileBytes)
     audit.expectBlocksRewritten(@seekFile, ONE_BLOCK)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): one block rewritten, exactly and only", TRUE)
 
-PRI checkTrimmed(oldBytes, addBytes, limitBytes, firstOffset)
+PRI checkTrimmed(oldBytes, addBytes, limitBytes, firstOffset, seed)
 ' Declare the close of the circular file that appended bytes and trimmed the file to its limit, with the one move its two allocations make, and end the audit: the flash is whole, the blocks the trim dropped are cancelled, the head holds the data offset the trim leaves, and the file holds the newest bytes of the pattern, as one test.
 
 ' @param oldBytes - bytes the file held before the close, 0 for a new file
 ' @param addBytes - bytes appended
 ' @param limitBytes - bytes the circular limit keeps
 ' @param firstOffset - the pattern offset of the file's first byte before the close
+' @param seed - the seed of the pattern the file is written with
 
     utils.startTest(@"the flash after the trimming close is whole and the file holds the newest bytes of the pattern")
-    audit.expectTrimmed(@circFile, SEED_ORIGINAL, oldBytes, addBytes, limitBytes, firstOffset)
+    audit.expectTrimmed(@circFile, seed, oldBytes, addBytes, limitBytes, firstOffset)
     audit.expectMoved(ONE_MOVE)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the append and the trim, exactly and only", TRUE)
 
@@ -813,11 +822,12 @@ PRI editAndWrite(handle, fileOffset, byteCount) | writeCount
     writeCount := flash.write(handle, @modelBuf + fileOffset, byteCount)
     utils.evaluateSubValue(writeCount, @"write()", byteCount)
 
-PRI countReadable(handle, firstKept) : readable, mismatchIdx | chunkCount, byteIdx
+PRI countReadable(handle, firstKept, seed) : readable, mismatchIdx | chunkCount, byteIdx
 ' Read a file to its end, counting the bytes and comparing each with the pattern byte of the offset it should hold.
 
 ' @param handle - handle of the file open for reading, positioned at its first byte
 ' @param firstKept - offset in the pattern of the byte the file should start with
+' @param seed - the seed of the pattern the file was written with
 ' @returns readable - bytes read before the end of the file
 ' @returns mismatchIdx - offset in the file of the first byte that differs from the pattern, or audit.AUDIT_NO_MISMATCH
 
@@ -832,7 +842,7 @@ PRI countReadable(handle, firstKept) : readable, mismatchIdx | chunkCount, byteI
         if chunkCount > 0
             byteIdx := -1
             repeat while ++byteIdx < chunkCount
-                if mismatchIdx == audit.AUDIT_NO_MISMATCH AND BYTE[@chunkBuf][byteIdx] <> audit.patternByte(firstKept + readable + byteIdx, SEED_ORIGINAL)
+                if mismatchIdx == audit.AUDIT_NO_MISMATCH AND BYTE[@chunkBuf][byteIdx] <> audit.patternByte(firstKept + readable + byteIdx, seed)
                     mismatchIdx := readable + byteIdx
         readable += chunkCount
         if chunkCount < CHUNK_BYTES OR readable > TRIM_WRITE_BYTES              ' a short read is the end of the file, the size bound stops a file that never ends
