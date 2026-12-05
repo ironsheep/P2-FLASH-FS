@@ -21,10 +21,17 @@
 ''   - File handles beside listings (a listing opens while every file handle is in use)
 ''   - The listing table (a full table, bad listing handles, a freed slot)
 ''
-'' 22 tests across 7 groups, and one check that the flash starts empty. The listings live in RAM and keep
-'' their API checks. The flash is audited where it changes: each test file is written inside an audit
-'' that expects its one new name, each is deleted inside an audit that expects its name removed, and
-'' every listing call of the seven groups together changes no block.
+'' 22 tests across 7 groups, and beside them the tests of the flash: that it starts empty, that the
+'' test files are written, that the listing calls change no block, that the cleanup deletes every test
+'' file and leaves none, and the audit verdicts. The test files are written to a formatted flash, so
+'' every listing is known exactly: its entries, and the name, the attribute and the size of each.
+'' The listings live in RAM and keep their API checks. The flash is audited where it changes: each
+'' test file is written inside an audit that expects its one new name, each is deleted inside an audit
+'' that expects its name removed, and every listing call of the seven groups together changes no block.
+''
+'' A step that only sets a test up or cleans up after it (a change of the current folder, a close) is
+'' compared with the status it must give, and records a failed check only when it gives another: the
+'' checks each test counts are the checks of what it tests.
 
 CON
 
@@ -35,14 +42,23 @@ CON ' ---- Expected Counts ----
     CHECKS_SINGLE       = 1                                         ' checks that make one test
     CHECKS_PAIR         = 2                                         ' checks that make one test, for a test with two
     CHECKS_TRIPLE       = 3                                         ' checks that make one test, for a test with three
-    CHECKS_BAD_HANDLES  = 6                                         ' checks of the bad listing handle test: a read and a close of each of three handles
+    CHECKS_TWO_LISTINGS = 6                                         ' checks of a test of two listings: the handle, the entries read and the entries matched of each
+    CHECKS_BAD_HANDLES  = 10                                        ' checks of the bad listing handle test: the open, then a read and its error(), and the error() of a close, of each of three handles
+    CHECKS_FREED_SLOT   = 5                                         ' checks of the freed slot test: the table filled, the reused handle, the refused open, and the entries read and matched of an older listing
     FIRST_FREED_SLOT    = 1                                         ' the listing handle the freed slot test closes: neither the first nor the last
-    ANY_ENTRY           = 1                                         ' a listing holds at least one entry
-    ROOT_MIN_ENTRIES    = 2                                         ' the root lists at least dhrootfl.dat and the folder dhtdir
-    FOLDER_MIN_ENTRIES  = 4                                         ' dhtdir lists dh1.dat, dh2.dat, dh3.dat and the folder dhsub
-    FOLDER_MIN_FILES    = 3                                         ' dhtdir holds three files
-    FOLDER_MIN_FOLDERS  = 1                                         ' dhtdir holds the folder dhsub
-    ONE_FOLDER_ENTRY    = 1                                         ' dhsub holds one file and is listed once in dhtdir
+    ROOT_FILES          = 5                                         ' the root holds dhrootfl.dat and dhpool2.dat to dhpool5.dat
+    ROOT_FOLDERS        = 1                                         ' the root holds the folder dhtdir, listed once for the four files below it
+    ROOT_ENTRIES        = ROOT_FILES + ROOT_FOLDERS                 ' the entries the root lists
+    FOLDER_FILES        = 3                                         ' dhtdir holds dh1.dat, dh2.dat and dh3.dat
+    FOLDER_FOLDERS      = 1                                         ' dhtdir holds the folder dhsub
+    FOLDER_ENTRIES      = FOLDER_FILES + FOLDER_FOLDERS             ' the entries dhtdir lists
+    SUB_ENTRIES         = 1                                         ' dhsub lists its one file, sub1.dat
+    FOLDER_BYTES        = 0                                         ' the size a listing gives a folder
+    NO_ENTRY            = 0                                         ' what readDirectoryHandle() returns at the end of a folder and for a handle it cannot read
+    NO_FILES_LEFT       = 0                                         ' test files on the flash once the cleanup has run, and files a cleanup of a formatted flash deletes
+    TEST_FILE_COUNT     = 9                                         ' the files createTestFiles() writes
+    END_OF_ENTRIES      = 0                                         ' the attribute byte that ends a list of expected entries
+    ENTRY_OVERHEAD      = 2                                         ' bytes of an expected entry beside the characters of its name: its attribute and its zero
 
 OBJ
     dfs         : "flash_fs_folders"
@@ -76,6 +92,22 @@ DAT
 ' Test data
     dhContent       BYTE    "DirHandle test content", 0
 
+' The entries each folder lists, in any order: the attribute of each, then its name as fileName() gives it; an attribute of END_OF_ENTRIES ends a list
+    rootEntries     BYTE    dfs.DIR_ATTR_ARCHIVE, "dhrootfl.dat", 0
+                    BYTE    dfs.DIR_ATTR_ARCHIVE, "dhpool2.dat", 0
+                    BYTE    dfs.DIR_ATTR_ARCHIVE, "dhpool3.dat", 0
+                    BYTE    dfs.DIR_ATTR_ARCHIVE, "dhpool4.dat", 0
+                    BYTE    dfs.DIR_ATTR_ARCHIVE, "dhpool5.dat", 0
+                    BYTE    dfs.DIR_ATTR_DIRECTORY, "dhtdir", 0
+                    BYTE    END_OF_ENTRIES
+    folderEntries   BYTE    dfs.DIR_ATTR_ARCHIVE, "dh1.dat", 0
+                    BYTE    dfs.DIR_ATTR_ARCHIVE, "dh2.dat", 0
+                    BYTE    dfs.DIR_ATTR_ARCHIVE, "dh3.dat", 0
+                    BYTE    dfs.DIR_ATTR_DIRECTORY, "dhsub", 0
+                    BYTE    END_OF_ENTRIES
+    subEntries      BYTE    dfs.DIR_ATTR_ARCHIVE, "sub1.dat", 0
+                    BYTE    END_OF_ENTRIES
+
 VAR
 
     LONG    listHandle[dfs.MAX_OPEN_DIRS]                           ' the listing handles the table tests hold open
@@ -103,7 +135,8 @@ PUB go() | status
         audit.auditForget()                             ' format() changed every block outside any audit
         audit.steerReset()                              ' the blocks a call is steered to start at the top
         runTests()
-        flash.unmount()
+        utils.startTest(@"unmount() at the end of the run")
+        utils.evaluateResultNegError(flash.unmount(), flash.SUCCESS)
     else
         utils.showErrorCode(@"format() and mount()", status)
         utils.startTest(@"format() and mount()")        ' a flash that did not mount is a failed run
@@ -112,7 +145,7 @@ PUB go() | status
     DEBUG(" ")
     utils.ShowTestResult(@"RT_folders_dirhandle_tests")
 
-PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pEntry, pName, attrib, fileBytes, entryCount, secondCount, foundFiles, foundDirs, bValidHndl, bNamed, bEnough
+PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pEntry, foundFiles, foundDirs, deletedCount, status, bValidHndl
 ' Run every group of tests over the files that createTestFiles() makes.
 
 ' Local Variables:
@@ -123,25 +156,25 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
 ' @local extraHndl - the listing handle of the open that finds the table full
 ' @local slotIdx - the entry of listHandle being used
 ' @local pEntry - the address of the name of the entry read, or 0 at the end
-' @local pName - the address of the name fileName() returned
-' @local attrib - the attribute byte of the entry read
-' @local fileBytes - the size of the entry read
-' @local entryCount - the number of entries read
-' @local secondCount - the number of entries a second reading found
-' @local foundFiles - the number of file entries read
-' @local foundDirs - the number of folder entries read
-' @local bValidHndl - TRUE when a call returned a handle
-' @local bNamed - TRUE when the name of the entry read is not empty
-' @local bEnough - TRUE when a listing holds as many entries as the test needs
+' @local foundFiles - the number of file entries read, or of them the ones with the size written
+' @local foundDirs - the number of folder entries read, or of them the ones with the size of a folder
+' @local deletedCount - the files a cleanup deleted
+' @local status - the first status of a cleanup that is not SUCCESS
+' @local bValidHndl - TRUE when every call of a series returned a handle
 
 ' The format left no file in the calling cog's current folder
 
     utils.startTest(@"Ensure we have no files at start")
     utils.ensureEmptyDirectoryDev()
 
-    ' Clean up any leftover test files, then create the test file structure
+    ' The flash was formatted: the cleanup finds no test file, then the test file structure is created
     utils.startTestGroup(@"Test files: each written inside an audit")
-    cleanupTestFiles()
+    utils.startTest(@"a cleanup of the formatted flash deletes no file")
+    utils.setCheckCountPerTest(CHECKS_PAIR)
+    deletedCount, status := cleanupTestFiles()
+    utils.evaluateSubStatus(status, @"first status of the deletes", dfs.SUCCESS)
+    utils.evaluateSubValue(deletedCount, @"files deleted", NO_FILES_LEFT)
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
     utils.startTest(@"every test file is written")
     utils.evaluateSingleValue(createTestFiles(), @"first status of the writes", dfs.SUCCESS)
     utils.auditGroupVerdict()
@@ -153,128 +186,106 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
     ' TEST GROUP 1: Basic Enumeration (5 tests)
     ' ======================================================================
     utils.startTestGroup(@"Basic Enumeration")
+    utils.setCheckCountPerTest(CHECKS_TRIPLE)
 
     ' An empty folder name is the current folder, here the root
     utils.startTest(@"openDirectory('') enumerates root")
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@cwdRoot)
     dirHndl := dfs.openDirectory(@dhEmpty)
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"openDirectory('') succeeds", TRUE)
-    if bValidHndl == TRUE
-        entryCount := count_dir_entries(dirHndl)
-        ' The root lists dhrootfl.dat and the folder dhtdir at least
-        bEnough := (entryCount >= ROOT_MIN_ENTRIES)
-        utils.evaluateSubBool(bEnough, @"root has >= 2 entries", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory('') succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @rootEntries, ROOT_ENTRIES)
+        close_listing(dirHndl)
 
     ' "." is the current folder too
     utils.startTest(@"openDirectory(.) enumerates root")
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@cwdRoot)
     dirHndl := dfs.openDirectory(@dhDot)
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"openDirectory(.) succeeds", TRUE)
-    if bValidHndl == TRUE
-        entryCount := count_dir_entries(dirHndl)
-        bEnough := (entryCount >= ROOT_MIN_ENTRIES)
-        utils.evaluateSubBool(bEnough, @"root via . has >= 2 entries", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(.) succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @rootEntries, ROOT_ENTRIES)
+        close_listing(dirHndl)
 
+    ' dhtdir lists dh1.dat, dh2.dat, dh3.dat and the folder dhsub
     utils.startTest(@"openDirectory(dhtdir) enumerates subdir")
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@cwdRoot)
     dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"openDirectory(dhtdir) succeeds", TRUE)
-    if bValidHndl == TRUE
-        entryCount := count_dir_entries(dirHndl)
-        ' dhtdir lists dh1.dat, dh2.dat, dh3.dat and the folder dhsub
-        bEnough := (entryCount >= FOLDER_MIN_ENTRIES)
-        utils.evaluateSubBool(bEnough, @"dhtdir has >= 4 entries", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(dhtdir) succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @folderEntries, FOLDER_ENTRIES)
+        close_listing(dirHndl)
 
-    utils.startTest(@"closeDirectoryHandle releases handle slot")
+    ' A close of an open listing leaves SUCCESS in error(), and the folder opens again. That a close frees
+    ' its slot is the freed slot test of the listing table group, which fills the table first.
+    utils.startTest(@"closeDirectoryHandle closes a listing that opens again")
     dirHndl := dfs.openDirectory(@dhDot)
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"first open succeeds", TRUE)
+    utils.evaluateSubHandle(dirHndl, @"first open succeeds")
     dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubStatus(dfs.error(), @"error() after closeDirectoryHandle()", dfs.SUCCESS)
     dirHndl := dfs.openDirectory(@dhDot)
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"reopen after close succeeds", TRUE)
-    if bValidHndl == TRUE
-        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubHandle(dirHndl, @"reopen after close succeeds")
+    if dirHndl >= 0
+        close_listing(dirHndl)
 
     utils.startTest(@"Enumerate dhtdir finds 3 files and 1 subdir")
-    utils.setCheckCountPerTest(CHECKS_PAIR)
     dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(dhtdir) succeeds")
+    if dirHndl >= 0
         foundFiles, foundDirs := count_by_kind(dirHndl)
-        bEnough := (foundFiles >= FOLDER_MIN_FILES)
-        utils.evaluateSubBool(bEnough, @"found >= 3 files", TRUE)
-        bEnough := (foundDirs >= FOLDER_MIN_FOLDERS)
-        utils.evaluateSubBool(bEnough, @"found >= 1 subdir", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
-    else
-        utils.evaluateSubBool(FALSE, @"found >= 3 files", TRUE)
-        utils.evaluateSubBool(FALSE, @"found >= 1 subdir", TRUE)
-    utils.setCheckCountPerTest(CHECKS_SINGLE)
+        utils.evaluateSubValue(foundFiles, @"file entries of dhtdir", FOLDER_FILES)
+        utils.evaluateSubValue(foundDirs, @"folder entries of dhtdir", FOLDER_FOLDERS)
+        close_listing(dirHndl)
 
     ' ======================================================================
     ' TEST GROUP 2: Entry Inspection (4 tests)
     ' ======================================================================
     utils.startTestGroup(@"Entry Inspection")
 
-    utils.startTest(@"fileName() returns valid names during enumeration")
+    ' Every entry of dhtdir is one the test wrote, read once: the name fileName() gives is the name of the entry
+    utils.startTest(@"fileName() returns the name of each entry during enumeration")
     dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        repeat
-            pEntry := dfs.readDirectoryHandle(dirHndl)
-            if pEntry == 0
-                quit
-            pName := dfs.fileName()
-            bNamed := (strsize(pName) > 0)
-            utils.evaluateSubBool(bNamed, @"filename non-empty", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(dhtdir) succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @folderEntries, FOLDER_ENTRIES)
+        close_listing(dirHndl)
 
+    ' The root holds five files and one folder, and attributes() tells them apart
     utils.startTest(@"attributes() distinguishes file vs directory")
-    dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
+    dirHndl := dfs.openDirectory(@dhAbsRoot)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(/) succeeds")
+    if dirHndl >= 0
         foundFiles, foundDirs := count_by_kind(dirHndl)
-        bEnough := (foundFiles >= ANY_ENTRY)
-        utils.evaluateSubBool(bEnough, @"has file entries", TRUE)
-        bEnough := (foundDirs >= ANY_ENTRY)
-        utils.evaluateSubBool(bEnough, @"has dir entries", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
+        utils.evaluateSubValue(foundFiles, @"file entries of the root", ROOT_FILES)
+        utils.evaluateSubValue(foundDirs, @"folder entries of the root", ROOT_FOLDERS)
+        close_listing(dirHndl)
 
-    utils.startTest(@"Nested subdirectory enumeration finds file")
+    utils.startTest(@"Nested subdirectory enumeration finds its one file")
     dirHndl := dfs.openDirectory(@dhSubDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        foundFiles, foundDirs := count_by_kind(dirHndl)
-        bEnough := (foundFiles >= ANY_ENTRY)
-        utils.evaluateSubBool(bEnough, @"nested subdir has file", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
-    else
-        utils.evaluateSubBool(FALSE, @"nested subdir has file", TRUE)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(dhtdir/dhsub) succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @subEntries, SUB_ENTRIES)
+        close_listing(dirHndl)
 
-    utils.startTest(@"fileSize() returns correct size for files")
+    ' Each file of dhtdir holds the content and its zero, and the folder dhsub has the size of a folder
+    utils.startTest(@"fileSize() returns the size written for each file, and 0 for a folder")
     dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(dhtdir) succeeds")
+    if dirHndl >= 0
         foundFiles := 0
+        foundDirs := 0
         repeat
             pEntry := dfs.readDirectoryHandle(dirHndl)
-            if pEntry == 0
+            if pEntry == NO_ENTRY
                 quit
-            attrib := dfs.attributes()
-            if (attrib & dfs.DIR_ATTR_DIRECTORY) == 0
-                fileBytes := dfs.fileSize()
-                if fileBytes > 0
+            if (dfs.attributes() & dfs.DIR_ATTR_DIRECTORY) == 0
+                if dfs.fileSize() == strsize(@dhContent) + 1
                     foundFiles++
-        bEnough := (foundFiles >= ANY_ENTRY)
-        utils.evaluateSubBool(bEnough, @"file has size > 0", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
+            elseif dfs.fileSize() == FOLDER_BYTES
+                foundDirs++
+        utils.evaluateSubValue(foundFiles, @"files with the size written", FOLDER_FILES)
+        utils.evaluateSubValue(foundDirs, @"folders with size 0", FOLDER_FOLDERS)
+        close_listing(dirHndl)
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
 
     ' ======================================================================
     ' TEST GROUP 3: Error Conditions (3 tests)
@@ -284,55 +295,57 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
     ' -1 is not a handle: nothing is read, and the result is 0
     utils.startTest(@"readDirectoryHandle(-1) returns 0")
     pEntry := dfs.readDirectoryHandle(-1)
-    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(-1)", 0)
+    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(-1)", NO_ENTRY)
 
     ' The handles are 0 to MAX_OPEN_DIRS - 1: MAX_OPEN_DIRS is the first one out of range
     utils.startTest(@"readDirectoryHandle(MAX) returns 0")
     pEntry := dfs.readDirectoryHandle(dfs.MAX_OPEN_DIRS)
-    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(MAX)", 0)
+    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(MAX)", NO_ENTRY)
 
-    ' Closing a handle that is not open changes nothing: the call returns and the test counts as passed
-    utils.startTest(@"closeDirectoryHandle(-1) no crash")
+    ' A handle that is not an open listing is not closed: error() holds E_BAD_HANDLE
+    utils.startTest(@"closeDirectoryHandle(-1) reports E_BAD_HANDLE")
     dfs.closeDirectoryHandle(-1)
-    utils.recordPass()
+    utils.evaluateResultNegError(dfs.error(), dfs.E_BAD_HANDLE)
 
     ' ======================================================================
     ' TEST GROUP 4: Subdirectory Dedup (3 tests)
     ' ======================================================================
     utils.startTestGroup(@"Subdirectory Dedup")
+    utils.setCheckCountPerTest(CHECKS_TRIPLE)
 
-    ' dhtdir holds one folder (dhsub) with one file: it is listed once
-    utils.startTest(@"Multiple files produce single dir entry")
-    dfs.changeDirectory(@cwdRoot)
+    ' dhtdir holds one folder, dhsub: it is one entry beside the three files
+    utils.startTest(@"A folder is one entry of the folder that holds it")
+    enter_folder(@cwdRoot)
     dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(dhtdir) succeeds")
+    if dirHndl >= 0
         foundFiles, foundDirs := count_by_kind(dirHndl)
-        utils.evaluateSingleValue(foundDirs, @"exactly 1 subdir entry", ONE_FOLDER_ENTRY)
-        dfs.closeDirectoryHandle(dirHndl)
+        utils.evaluateSubValue(foundDirs, @"exactly 1 subdir entry", FOLDER_FOLDERS)
+        utils.evaluateSubValue(foundFiles, @"exactly 3 file entries", FOLDER_FILES)
+        close_listing(dirHndl)
 
-    ' A second reading of the same folder finds the same entries
-    utils.startTest(@"Re-enumerate gives same count")
+    ' A second reading of the same folder finds the same entries: each reading is the entries the test wrote
+    utils.startTest(@"Re-enumerate gives the same entries")
+    utils.setCheckCountPerTest(CHECKS_TWO_LISTINGS)
     dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        entryCount := count_dir_entries(dirHndl)
-        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubHandle(dirHndl, @"first openDirectory(dhtdir) succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @folderEntries, FOLDER_ENTRIES)
+        close_listing(dirHndl)
     dirHndl := dfs.openDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        secondCount := count_dir_entries(dirHndl)
-        dfs.closeDirectoryHandle(dirHndl)
-    utils.evaluateSingleValue(secondCount, @"second enum matches first", entryCount)
+    utils.evaluateSubHandle(dirHndl, @"second openDirectory(dhtdir) succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @folderEntries, FOLDER_ENTRIES)
+        close_listing(dirHndl)
+    utils.setCheckCountPerTest(CHECKS_TRIPLE)
 
-    utils.startTest(@"Root shows subdirectory pseudo-entry")
+    ' Four files lie below dhtdir, three in it and one in dhsub: the root lists dhtdir once
+    utils.startTest(@"Multiple files produce single dir entry in the root")
     dirHndl := dfs.openDirectory(@dhAbsRoot)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        foundFiles, foundDirs := count_by_kind(dirHndl)
-        bEnough := (foundDirs >= ANY_ENTRY)
-        utils.evaluateSubBool(bEnough, @"root has dir entry", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(/) succeeds")
+    if dirHndl >= 0
+        check_listing(dirHndl, @rootEntries, ROOT_ENTRIES)
+        close_listing(dirHndl)
 
     ' ======================================================================
     ' TEST GROUP 5: CWD Independence (3 tests)
@@ -340,51 +353,43 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
     utils.startTestGroup(@"CWD Independence")
 
     utils.startTest(@"Handle prefix independent of CWD change")
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@cwdRoot)
     dirHndl := dfs.openDirectory(@dhDot)                ' opens the root
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(.) at the root succeeds")
     ' The current folder moves to dhtdir after the handle is open
-    dfs.changeDirectory(@dhDirName)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        entryCount := count_dir_entries(dirHndl)
-        ' The handle fixed its folder, the root, when it was opened, not the current folder
-        bEnough := (entryCount >= ANY_ENTRY)
-        utils.evaluateSubBool(bEnough, @"root entries from handle", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@dhDirName)
+    if dirHndl >= 0
+        ' The handle fixed its folder, the root, when it was opened: it lists the root's entries, not those of dhtdir
+        check_listing(dirHndl, @rootEntries, ROOT_ENTRIES)
+        close_listing(dirHndl)
+    enter_folder(@cwdRoot)
 
     utils.startTest(@"Absolute path ignores CWD")
-    dfs.changeDirectory(@dhDirName)                     ' the current folder is dhtdir
+    enter_folder(@dhDirName)                            ' the current folder is dhtdir
     dirHndl := dfs.openDirectory(@dhAbsRoot)            ' "/" is the root, whatever the current folder is
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        entryCount := count_dir_entries(dirHndl)
-        bEnough := (entryCount >= ANY_ENTRY)
-        utils.evaluateSubBool(bEnough, @"abs / returns root entries", TRUE)
-        dfs.closeDirectoryHandle(dirHndl)
-    dfs.changeDirectory(@cwdRoot)
+    utils.evaluateSubHandle(dirHndl, @"openDirectory(/) from dhtdir succeeds")
+    if dirHndl >= 0
+        ' The entries are the root's, not those of the current folder
+        check_listing(dirHndl, @rootEntries, ROOT_ENTRIES)
+        close_listing(dirHndl)
+    enter_folder(@cwdRoot)
 
     utils.startTest(@"Two handles enumerate different dirs")
-    dfs.changeDirectory(@cwdRoot)
+    utils.setCheckCountPerTest(CHECKS_TWO_LISTINGS)
+    enter_folder(@cwdRoot)
     dirHndl := dfs.openDirectory(@dhDot)                ' the root
     dirHndl2 := dfs.openDirectory(@dhDirName)           ' dhtdir
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"root handle OK", TRUE)
-    bValidHndl := (dirHndl2 >= 0)
-    utils.evaluateSubBool(bValidHndl, @"dhtdir handle OK", TRUE)
-    bValidHndl := (dirHndl >= 0 AND dirHndl2 >= 0)
-    if bValidHndl == TRUE
-        entryCount := count_dir_entries(dirHndl)
-        secondCount := count_dir_entries(dirHndl2)
-        ' The root and dhtdir hold different entries, so the counts differ
-        bEnough := (entryCount <> secondCount)
-        utils.evaluateSubBool(bEnough, @"different entry counts", TRUE)
-    bValidHndl := (dirHndl >= 0)
-    if bValidHndl == TRUE
-        dfs.closeDirectoryHandle(dirHndl)
-    bValidHndl := (dirHndl2 >= 0)
-    if bValidHndl == TRUE
-        dfs.closeDirectoryHandle(dirHndl2)
+    utils.evaluateSubHandle(dirHndl, @"root handle OK")
+    utils.evaluateSubHandle(dirHndl2, @"dhtdir handle OK")
+    ' Each handle lists its own folder while the other is open
+    if dirHndl >= 0
+        check_listing(dirHndl, @rootEntries, ROOT_ENTRIES)
+    if dirHndl2 >= 0
+        check_listing(dirHndl2, @folderEntries, FOLDER_ENTRIES)
+    if dirHndl >= 0
+        close_listing(dirHndl)
+    if dirHndl2 >= 0
+        close_listing(dirHndl2)
 
     ' ======================================================================
     ' TEST GROUP 6: File Handles Beside Listings (1 test)
@@ -394,24 +399,23 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
     ' A listing is not a file: it takes a slot of the listing table and no driver handle, so a
     ' listing opens while every one of the driver's handles is in use.
     utils.startTest(@"Dir handle opens while every file handle is in use")
-    utils.setCheckCountPerTest(CHECKS_PAIR)
-    dfs.changeDirectory(@cwdRoot)
+    utils.setCheckCountPerTest(CHECKS_TRIPLE)
+    enter_folder(@cwdRoot)
     ' The driver's handles: MAX_FLASH_BUFFERS files, each a distinct file
     fileHndl1 := dfs.open(@dhRootFile, dfs.FILEMODE_READ)
     fileHndl2 := dfs.open(@dhPoolFile2, dfs.FILEMODE_READ)
-    bValidHndl := (fileHndl1 >= 0 AND fileHndl2 >= 0)
-    utils.evaluateSubBool(bValidHndl, @"2 file handles OK", TRUE)
+    utils.evaluateSubHandle(fileHndl1, @"first file handle OK")
+    utils.evaluateSubHandle(fileHndl2, @"second file handle OK")
     ' The directory handle still opens: it needs no driver handle
     dirHndl := dfs.openDirectory(@dhDot)
-    bValidHndl := (dirHndl >= 0)
-    utils.evaluateSubBool(bValidHndl, @"dir handle with files open", TRUE)
+    utils.evaluateSubHandle(dirHndl, @"dir handle with files open")
     ' Clean up
     if fileHndl1 >= 0
-        flash.close(fileHndl1)
+        require_status(flash.close(fileHndl1), @"close() of the first file handle", flash.SUCCESS)
     if fileHndl2 >= 0
-        flash.close(fileHndl2)
+        require_status(flash.close(fileHndl2), @"close() of the second file handle", flash.SUCCESS)
     if dirHndl >= 0
-        dfs.closeDirectoryHandle(dirHndl)
+        close_listing(dirHndl)
     utils.setCheckCountPerTest(CHECKS_SINGLE)
 
     ' ======================================================================
@@ -422,7 +426,7 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
     ' The table holds MAX_OPEN_DIRS listings: the next open finds no slot, whatever folder it asks for
     utils.startTest(@"openDirectory() with every listing slot in use returns E_NO_HANDLE")
     utils.setCheckCountPerTest(CHECKS_TRIPLE)
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@cwdRoot)
     bValidHndl := TRUE
     repeat dfs.MAX_OPEN_DIRS with slotIdx
         listHandle[slotIdx] := dfs.openDirectory(@dhDot)
@@ -433,27 +437,29 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
     utils.evaluateSubStatus(extraHndl, @"openDirectory() with the table full", dfs.E_NO_HANDLE)
     utils.evaluateSubStatus(dfs.error(), @"error() after the refused open", dfs.E_NO_HANDLE)
     if extraHndl >= 0
-        dfs.closeDirectoryHandle(extraHndl)
+        close_listing(extraHndl)
     repeat dfs.MAX_OPEN_DIRS with slotIdx
         if listHandle[slotIdx] >= 0
-            dfs.closeDirectoryHandle(listHandle[slotIdx])
+            close_listing(listHandle[slotIdx])
     utils.setCheckCountPerTest(CHECKS_SINGLE)
 
-    ' A handle below 0, one at MAX_OPEN_DIRS and one that was closed are not open listings
+    ' A handle below 0, one at MAX_OPEN_DIRS and one that was closed are not open listings: a read of one
+    ' returns 0, and error() holds E_BAD_HANDLE after the read and after a close
     utils.startTest(@"A bad listing handle reports E_BAD_HANDLE")
     utils.setCheckCountPerTest(CHECKS_BAD_HANDLES)
     dirHndl := dfs.openDirectory(@dhDot)
+    utils.evaluateSubHandle(dirHndl, @"the listing that is then closed opens")
     if dirHndl >= 0
-        dfs.closeDirectoryHandle(dirHndl)
-    dfs.readDirectoryHandle(-1)
+        close_listing(dirHndl)
+    utils.evaluateSubValue(dfs.readDirectoryHandle(-1), @"readDirectoryHandle(-1)", NO_ENTRY)
     utils.evaluateSubStatus(dfs.error(), @"error() after readDirectoryHandle(-1)", dfs.E_BAD_HANDLE)
     dfs.closeDirectoryHandle(-1)
     utils.evaluateSubStatus(dfs.error(), @"error() after closeDirectoryHandle(-1)", dfs.E_BAD_HANDLE)
-    dfs.readDirectoryHandle(dfs.MAX_OPEN_DIRS)
+    utils.evaluateSubValue(dfs.readDirectoryHandle(dfs.MAX_OPEN_DIRS), @"readDirectoryHandle(MAX_OPEN_DIRS)", NO_ENTRY)
     utils.evaluateSubStatus(dfs.error(), @"error() after readDirectoryHandle(MAX_OPEN_DIRS)", dfs.E_BAD_HANDLE)
     dfs.closeDirectoryHandle(dfs.MAX_OPEN_DIRS)
     utils.evaluateSubStatus(dfs.error(), @"error() after closeDirectoryHandle(MAX_OPEN_DIRS)", dfs.E_BAD_HANDLE)
-    dfs.readDirectoryHandle(dirHndl)                    ' dirHndl is closed
+    utils.evaluateSubValue(dfs.readDirectoryHandle(dirHndl), @"readDirectoryHandle(closed)", NO_ENTRY)  ' dirHndl is closed
     utils.evaluateSubStatus(dfs.error(), @"error() after readDirectoryHandle(closed)", dfs.E_BAD_HANDLE)
     dfs.closeDirectoryHandle(dirHndl)
     utils.evaluateSubStatus(dfs.error(), @"error() after closeDirectoryHandle(closed)", dfs.E_BAD_HANDLE)
@@ -461,23 +467,26 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
 
     ' A closed listing frees its slot: the next open takes that slot, and the table is full again after it
     utils.startTest(@"A freed listing slot is reused")
-    utils.setCheckCountPerTest(CHECKS_TRIPLE)
+    utils.setCheckCountPerTest(CHECKS_FREED_SLOT)
+    bValidHndl := TRUE
     repeat dfs.MAX_OPEN_DIRS with slotIdx
         listHandle[slotIdx] := dfs.openDirectory(@dhDot)
-    dfs.closeDirectoryHandle(listHandle[FIRST_FREED_SLOT])
+        if listHandle[slotIdx] < 0
+            bValidHndl := FALSE
+    utils.evaluateSubBool(bValidHndl, @"MAX_OPEN_DIRS listings open", TRUE)
+    close_listing(listHandle[FIRST_FREED_SLOT])
     dirHndl := dfs.openDirectory(@dhDot)
     utils.evaluateSubValue(dirHndl, @"the open takes the freed handle", listHandle[FIRST_FREED_SLOT])
     extraHndl := dfs.openDirectory(@dhDot)
     utils.evaluateSubStatus(extraHndl, @"openDirectory() after the slot is taken again", dfs.E_NO_HANDLE)
-    entryCount := count_dir_entries(listHandle[0])      ' a listing open beside the reused slot still reads
-    bEnough := (entryCount >= ROOT_MIN_ENTRIES)
-    utils.evaluateSubBool(bEnough, @"an older listing still reads", TRUE)
+    check_listing(listHandle[0], @rootEntries, ROOT_ENTRIES)        ' a listing open beside the reused slot still reads its folder, the root
     if extraHndl >= 0
-        dfs.closeDirectoryHandle(extraHndl)
+        close_listing(extraHndl)
     if dirHndl >= 0 AND dirHndl <> listHandle[FIRST_FREED_SLOT]
-        dfs.closeDirectoryHandle(dirHndl)
+        close_listing(dirHndl)
     repeat dfs.MAX_OPEN_DIRS with slotIdx
-        dfs.closeDirectoryHandle(listHandle[slotIdx])
+        if listHandle[slotIdx] >= 0
+            close_listing(listHandle[slotIdx])
     utils.setCheckCountPerTest(CHECKS_SINGLE)
 
     ' the audit that spans the seven groups ends here as its own test: calls that only list and read need no full audit of the flash
@@ -490,7 +499,15 @@ PRI runTests() | dirHndl, dirHndl2, fileHndl1, fileHndl2, extraHndl, slotIdx, pE
     ' Cleanup and Summary
     ' ======================================================================
     utils.startTestGroup(@"Cleanup: each test file deleted inside an audit")
-    cleanupTestFiles()
+    utils.startTest(@"the cleanup deletes every test file")
+    utils.setCheckCountPerTest(CHECKS_PAIR)
+    deletedCount, status := cleanupTestFiles()
+    utils.evaluateSubStatus(status, @"first status of the deletes", dfs.SUCCESS)
+    utils.evaluateSubValue(deletedCount, @"files deleted", TEST_FILE_COUNT)
+    utils.setCheckCountPerTest(CHECKS_SINGLE)
+    ' The checker reads the flash raw: no name of a test file is on it
+    utils.startTest(@"no test file is left on the flash")
+    utils.evaluateSingleValue(test_files_found(), @"test files the checker finds, or -1 when it could not read the flash", NO_FILES_LEFT)
     utils.auditGroupVerdict()
 
 PRI createTestFiles() : status
@@ -508,7 +525,7 @@ PRI createTestFiles() : status
     DEBUG("* Creating test file structure...")
 
     status := dfs.SUCCESS
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@cwdRoot)
 
     utils.keepFirst(@status, write_text_file(@dhRootFile))
     utils.keepFirst(@status, write_text_file(@dhDirFile1))
@@ -520,26 +537,159 @@ PRI createTestFiles() : status
     utils.keepFirst(@status, write_text_file(@dhPoolFile4))
     utils.keepFirst(@status, write_text_file(@dhPoolFile5))
 
-    dfs.changeDirectory(@cwdRoot)
+    enter_folder(@cwdRoot)
 
     DEBUG("* Test structure created")
     DEBUG(" ")
 
-PRI cleanupTestFiles()
+PRI cleanupTestFiles() : deletedCount, status
 ' Delete every test file that is there, each inside an audit that expects its name removed; a folder is gone with its last file.
+'
+' @returns deletedCount - the files that were there and were deleted
+' @returns status - SUCCESS, or the first code a delete returned
 
-    dfs.changeDirectory(@cwdRoot)
-    utils.auditRefresh()                                ' the files the checker finds are the files that are there
+    deletedCount := 0
+    status := dfs.SUCCESS
+    enter_folder(@cwdRoot)
+    require_value(utils.auditRefresh(), @"auditRefresh() before the cleanup", TRUE)    ' the files the checker finds are the files that are there
 
-    utils.deleteIfPresent(@dhRootFile)
-    utils.deleteIfPresent(@dhPoolFile2)
-    utils.deleteIfPresent(@dhPoolFile3)
-    utils.deleteIfPresent(@dhPoolFile4)
-    utils.deleteIfPresent(@dhPoolFile5)
-    utils.deleteIfPresent(@dhDirFile1)
-    utils.deleteIfPresent(@dhDirFile2)
-    utils.deleteIfPresent(@dhDirFile3)
-    utils.deleteIfPresent(@dhSubFile)
+    deletedCount += delete_test_file(@dhRootFile, @status)
+    deletedCount += delete_test_file(@dhPoolFile2, @status)
+    deletedCount += delete_test_file(@dhPoolFile3, @status)
+    deletedCount += delete_test_file(@dhPoolFile4, @status)
+    deletedCount += delete_test_file(@dhPoolFile5, @status)
+    deletedCount += delete_test_file(@dhDirFile1, @status)
+    deletedCount += delete_test_file(@dhDirFile2, @status)
+    deletedCount += delete_test_file(@dhDirFile3, @status)
+    deletedCount += delete_test_file(@dhSubFile, @status)
+
+PRI delete_test_file(pPath, pStatus) : deletedCnt | bDeleted, status
+' Delete one test file when the checker's last check found it, and keep the first status that is not SUCCESS.
+'
+' @param pPath - address of the path of the file, from the root
+' @param pStatus - address of the long that holds the first failure, or SUCCESS
+' @returns deletedCnt - 1 when the file was there and was deleted, else 0
+
+' Local Variables:
+' @local bDeleted - TRUE when the file was there and was deleted
+' @local status - what the delete returned, SUCCESS when no file was there
+
+    deletedCnt := 0
+    bDeleted, status := utils.deleteIfPresent(pPath)
+    utils.keepFirst(pStatus, status)
+    if bDeleted == TRUE
+        deletedCnt++
+
+PRI test_files_found() : foundCount
+' Count the test files the checker finds on the flash, read raw.
+'
+' @returns foundCount - the test files found, or -1 when the checker could not read the flash
+
+    foundCount := -1
+    if utils.auditRefresh() == TRUE
+        foundCount := file_found(@dhRootFile) + file_found(@dhPoolFile2) + file_found(@dhPoolFile3) + file_found(@dhPoolFile4) + file_found(@dhPoolFile5)
+        foundCount += file_found(@dhDirFile1) + file_found(@dhDirFile2) + file_found(@dhDirFile3) + file_found(@dhSubFile)
+
+PRI file_found(pName) : foundCnt
+' Tell whether the checker's last check found a file.
+'
+' @param pName - address of the stored name of the file: its path from the root
+' @returns foundCnt - 1 when the file is on the flash, else 0
+
+    foundCnt := 0
+    if audit.fileBlock(pName, 0) <> utils.NO_BLOCK_FOUND
+        foundCnt++
+
+PRI enter_folder(pFolder)
+' Make a folder the current folder, for a step that sets a test up: the change must return SUCCESS.
+'
+' @param pFolder - address of the folder
+
+    require_status(dfs.changeDirectory(pFolder), @"changeDirectory() of a setup step", dfs.SUCCESS)
+
+PRI close_listing(dirHndl)
+' Close an open listing: the close must leave SUCCESS in error().
+'
+' @param dirHndl - the handle of an open listing
+
+    dfs.closeDirectoryHandle(dirHndl)
+    require_status(dfs.error(), @"error() after closeDirectoryHandle() of an open listing", dfs.SUCCESS)
+
+PRI require_status(status, pMessage, expectedStatus)
+' Compare the status of a step that sets up or cleans up with the one it must give, and record a failed check when it differs.
+' A status that is right records nothing, so each test keeps its count of checks.
+'
+' @param status - the status the call returned
+' @param pMessage - address of zstring naming the call
+' @param expectedStatus - the status the step must give
+
+    if status <> expectedStatus
+        utils.evaluateSubStatus(status, pMessage, expectedStatus)
+
+PRI require_value(value, pMessage, expectedValue)
+' Compare a value of a step that sets up or cleans up with the one it must give, and record a failed check when it differs.
+' A value that is right records nothing, so each test keeps its count of checks.
+'
+' @param value - the value the call returned
+' @param pMessage - address of zstring naming the call
+' @param expectedValue - the value the step must give
+
+    if value <> expectedValue
+        utils.evaluateSubValue(value, pMessage, expectedValue)
+
+PRI check_listing(dirHndl, pExpected, expectedCount) | entryCount, matchedCount
+' Read an open listing to its end and make two checks: it lists as many entries as the folder holds, and each expected
+' entry was read once with its name, its attribute and its size.
+'
+' @param dirHndl - the handle of an open listing, not yet read
+' @param pExpected - address of the list of expected entries
+' @param expectedCount - the entries of that list
+
+' Local Variables:
+' @local entryCount - the entries read
+' @local matchedCount - the expected entries read once, each with its attribute and size
+
+    entryCount, matchedCount := read_listing(dirHndl, pExpected)
+    utils.evaluateSubValue(entryCount, @"entries the listing read", expectedCount)
+    utils.evaluateSubValue(matchedCount, @"expected entries read once with their name, attribute and size", expectedCount)
+
+PRI read_listing(dirHndl, pExpected) : entryCount, matchedCount | pEntry, pItem, itemIdx, seenMask, expectedBytes
+' Read an open listing to its end against a list of expected entries. A file is expected with the attribute of a file and
+' the size written to every test file, a folder with the attribute of a folder and the size of a folder. The end of the
+' folder must leave SUCCESS in error().
+'
+' @param dirHndl - the handle of an open listing
+' @param pExpected - address of the list of expected entries: for each its attribute and its name, ended by END_OF_ENTRIES
+' @returns entryCount - the entries read
+' @returns matchedCount - the expected entries read for the first time with the name fileName() gives, the attribute and the size
+
+' Local Variables:
+' @local pEntry - the address of the name of the entry read, or 0 at the end
+' @local pItem - the address of the expected entry being compared
+' @local itemIdx - its place in the list
+' @local seenMask - one bit for each expected entry already read
+' @local expectedBytes - the size the entry must have
+
+    entryCount := 0
+    matchedCount := 0
+    seenMask := 0
+    repeat
+        pEntry := dfs.readDirectoryHandle(dirHndl)
+        if pEntry == NO_ENTRY
+            quit
+        entryCount++
+        pItem := pExpected
+        itemIdx := 0
+        repeat while BYTE[pItem] <> END_OF_ENTRIES
+            if strcomp(pItem + 1, pEntry)
+                expectedBytes := BYTE[pItem] == dfs.DIR_ATTR_ARCHIVE ? strsize(@dhContent) + 1 : FOLDER_BYTES
+                if strcomp(pEntry, dfs.fileName()) AND dfs.attributes() == BYTE[pItem] AND dfs.fileSize() == expectedBytes AND (seenMask & (decod itemIdx)) == 0
+                    matchedCount++
+                seenMask |= decod itemIdx
+                quit
+            pItem += strsize(pItem + 1) + ENTRY_OVERHEAD
+            itemIdx++
+    require_status(dfs.error(), @"error() at the end of a listing", dfs.SUCCESS)
 
 PRI write_text_file(pFilename) : status
 ' Write the test content and its terminator to a file, inside an audit that expects the one new name.
@@ -548,22 +698,6 @@ PRI write_text_file(pFilename) : status
 ' @returns status - SUCCESS, or the first code the open, the write or the close returned
 
     status := utils.auditedWrite(pFilename, dfs.FILEMODE_WRITE, utils.SOURCE_BYTES, @dhContent, 0, strsize(@dhContent) + 1)
-
-PRI count_dir_entries(dirHndl) : entryCount | pEntry
-' Read an open directory to its end and count the entries: files and folders.
-'
-' @param dirHndl - the handle of an open directory
-' @returns entryCount - the number of entries read
-
-' Local Variables:
-' @local pEntry - the address of the name of the entry read, or 0 at the end
-
-    entryCount := 0
-    repeat
-        pEntry := dfs.readDirectoryHandle(dirHndl)
-        if pEntry == 0
-            quit
-        entryCount++
 
 PRI count_by_kind(dirHndl) : fileCount, folderCount | pEntry
 ' Read an open directory to its end and count the file entries and the folder entries.
@@ -579,7 +713,7 @@ PRI count_by_kind(dirHndl) : fileCount, folderCount | pEntry
     folderCount := 0
     repeat
         pEntry := dfs.readDirectoryHandle(dirHndl)
-        if pEntry == 0
+        if pEntry == NO_ENTRY
             quit
         if (dfs.attributes() & dfs.DIR_ATTR_DIRECTORY) <> 0
             folderCount++

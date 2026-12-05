@@ -27,6 +27,7 @@ OBJ ' the driver comes before the constants below: FlexSpin reads flash.HANDLE_B
 CON
 
     TEST_SIGNATURE      = $12345678
+    RELEASE_VERSION     = 220                                       ' what version() returns for the release under test, 2.2.0: the one copy, for every program that checks it
     FIRST_HANDLE        = flash.HANDLE_BASE                         ' lowest handle value open() returns for a file that opened
     OPEN_RETRY_LIMIT    = 3000                                      ' open attempts made while every handle is in use by other cogs
     OPEN_RETRY_WAIT_MS  = 10                                        ' pause between those attempts
@@ -41,6 +42,8 @@ CON
     RCD_ID_LONG         = 1                                         ' index of the record number long within a test record
     DECIMAL_BASE        = 10                                        ' radix of the numbers shown in titles
     RCD_NUMBER_BYTES    = 4                                         ' bytes a record number title holds, with its zero
+    NO_CHARS_READ       = 0                                         ' what rd_str() returns when the file has no byte left
+    SHOWN_BYTES         = 30                                        ' bytes of the buffer showFiles() reads the start of a file into
 
 DAT { harness lock }
 
@@ -342,10 +345,11 @@ PUB releaseHandle(handle) | slotIdx
         releaseHarnessLock()
 
 PUB closeHandle(handle) : status
-'' Close a file and forget that a cog holds its handle.
+'' Close a file and forget that a cog holds its handle. The close is not checked here: the caller
+'' compares the status with the one it intends.
 ''
 '' @param handle - handle to close
-'' @returns status - the status close() returned
+'' @returns status - what close() returned, unchanged: SUCCESS or its error code
 
     status := flash.close(handle)
     releaseHandle(handle)
@@ -359,12 +363,14 @@ PUB checkDriverInstance(maxFilesOpen)
     evaluateSingleValue(maxFilesOpen, @"MAX_FILES_OPEN", flash.MAX_FILES_OPEN)
 
 PUB openWaitOnHandle(pFilename, mode) : handle, status | pErr, retryIdx
-'' Open a file, retrying while every file handle is in use by other cogs.
+'' Open a file, retrying while every file handle is in use by other cogs. The open is not checked
+'' here: the caller compares both results with the ones it intends.
 ''
 '' @param pFilename - address of zstring with file name
 '' @param mode - open mode character such as "r", "w" or "a"
-'' @returns handle - handle from open(), or a negative error code
-'' @returns status - SUCCESS, or the error open() reported (E_NO_HANDLE after OPEN_RETRY_LIMIT attempts)
+'' @returns handle - what the last open() returned, unchanged: a handle, or its negative error code
+'' @returns status - what error() held after that open(): SUCCESS, or the code (E_NO_HANDLE after
+'' .. OPEN_RETRY_LIMIT attempts); when open() returned a code and error() held SUCCESS, the code open() returned
 
 ' Local Variables:
 ' @local pErr - address of the text for an error code
@@ -536,22 +542,23 @@ PUB testVerifyStrings(pFilename, count) | handle, status, strCount, slotIdx, str
         evaluateResultNegError(status, flash.SUCCESS)
 
         startTest(@"BAD: read one more STRING than written")
-        flash.rd_str(handle, pReadBuffer, TEST_STRING_SIZE)
+        rdLength := flash.rd_str(handle, pReadBuffer, TEST_STRING_SIZE)
         status := flash.error()
-        evaluateResultNegError(status, flash.E_END_OF_FILE)
+        evaluateSubValue(rdLength, @"rd_str() past the end", NO_CHARS_READ)
+        evaluateSubStatus(status, @"rd_str() past the end", flash.E_END_OF_FILE)
 
         startTest(@"Close read file")
         status := closeHandle(handle)
         evaluateResultNegError(status, flash.SUCCESS)
 
-PUB verifyRecord(pRcd, rcdSize, expectedId, readLength) : bRecordGood | storedId, storedCrc, calcCrc
-'' Check a record just read: its length, its record number and its CRC.
+PUB verifyRecord(pRcd, rcdSize, expectedId, readLength) | storedId, storedCrc, calcCrc
+'' Check a record just read, as three sub-test checks: its length, its record number and its CRC.
+'' It returns nothing: each check is counted here.
 ''
 '' @param pRcd - address of the buffer the record was read into
 '' @param rcdSize - bytes in a record; the CRC is the record's last long
 '' @param expectedId - record number the record must hold
 '' @param readLength - bytes the read returned
-'' @returns bRecordGood - TRUE when all three checks passed
 
 ' Local Variables:
 ' @local storedId - record number held in the record
@@ -565,7 +572,6 @@ PUB verifyRecord(pRcd, rcdSize, expectedId, readLength) : bRecordGood | storedId
     evaluateSubValue(readLength, @"read()", rcdSize)
     evaluateSubValue(storedId, @"recordID", expectedId)
     evaluateSubValue(calcCrc, @"recordCRC", storedCrc)
-    bRecordGood := readLength == rcdSize AND storedId == expectedId AND calcCrc == storedCrc
 
 PUB recordTitle(rcdNumber) : pTitle
 '' Build the text "Record #n" for a record number.
@@ -718,16 +724,34 @@ PUB ShowStats() | blocksUsed, blocksFree, fileCount
     blocksUsed, blocksFree, fileCount := flash.stats()
     DEBUG(udec(blocksUsed, blocksFree, fileCount))
 
-PUB showFiles() | blockID, byteCount, BYTE Buff[30], BlocksUsed
+PUB showFiles() : bShown | blockID, byteCount, status, BYTE Buff[SHOWN_BYTES], BlocksUsed
+'' Show every file of the flash: its name, its size, its blocks and the start of its contents.
+''
+'' @returns bShown - TRUE when every directory() returned SUCCESS and the start of every file was read;
+'' .. the caller compares it with TRUE
+
+' Local Variables:
+' @local blockID - block ID cursor of the directory scan
+' @local byteCount - size of the file the scan returned
+' @local status - what directory() returned
+' @local Buff - the start of the file's contents
+' @local BlocksUsed - blocks a file of that size takes
+
+    bShown := true
     DEBUG(" ")                                                                                          ' blank line
     DEBUG("  All Files:")
-    blockID := 0                                                                                        ' strictly speaking only needed for flexspin, but it helps to remind us that blockID must be initialized to 0
+    blockID := 0                                                                                        ' the scan starts at block ID 0
     repeat
-        flash.directory(@blockID, @filename, @byteCount)                                                ' get next file
+        status := flash.directory(@blockID, @filename, @byteCount)                                      ' get next file
+        if status <> flash.SUCCESS
+            showError(@"directory()", status)
+            bShown := false
+            quit
         BlocksUsed := blockCountForFileSize(byteCount)
         if filename[0]                                                                                  ' is there a filename?
-            ReadFile(@filename, @Buff, 30)                                                              ' read file
-            if isZstr(@Buff, 30)
+            ifnot ReadFile(@filename, @Buff, SHOWN_BYTES)                                               ' read file
+                bShown := false
+            if isZstr(@Buff, SHOWN_BYTES)
                 DEBUG(zstr_(@filename), udec(byteCount, blockID, BlocksUsed), zstr(@Buff))              ' show filename, bytes, blockID, and file contents
             else
                 DEBUG(zstr_(@filename), udec(byteCount, blockID, BlocksUsed), ", @Buff={binary data}")  ' show filename, bytes, blockID, and file contents
@@ -758,30 +782,63 @@ PUB isZstr(pBffr, count) : bIsStringStatus | bytIdx
         if pBffr[bytIdx] < 32 OR pBffr[bytIdx] > 126
             quit
 
-PUB ReadFile(pFilename, pStr, maxlen) | handle, byteCount
+PUB ReadFile(pFilename, pStr, maxlen) : bRead | handle, byteCount, status
+'' Read the first string of a strings file into a buffer, for showFiles() to show; the buffer of any other
+'' file is filled with $FF, and no call is made. A string longer than the buffer is cut to fit it.
+''
+'' @param pFilename - address of zstring with file name
+'' @param pStr - address of the buffer
+'' @param maxlen - bytes of the buffer
+'' @returns bRead - TRUE when no call was needed, or when open() gave a handle, rd_str() returned the length of
+'' .. the string it placed with error() SUCCESS or E_TRUNCATED_STRING, and close() returned SUCCESS
+
+' Local Variables:
+' @local handle - what open() returned
+' @local byteCount - what rd_str() returned
+' @local status - what error() held after rd_str(), then what close() returned
+
+    bRead := true
     if isStringsFile(pFilename)
         handle := flash.open(pFilename,"R")                                     ' open file for reading
-        if handle >= 0
+        if handle < 0
+            showError(@"open()", handle)
+            bRead := false
+        else
             byteCount := flash.rd_str(handle, pStr, maxlen)                     ' read bytes of zstring
-            if byteCount < 0
-                showError(@"rd_str()", byteCount)
-            ' debug("- read str(", udec_(byteCount), ")=[", zstr_(pStr), "]")      'show filename, bytes, blockID, and file contents
-
-            flash.close(handle)                                                 ' close file
+            status := flash.error()
+            if status <> flash.SUCCESS and status <> flash.E_TRUNCATED_STRING   ' the buffer holds the start of a longer string
+                showError(@"rd_str()", status)
+                bRead := false
+            if byteCount <> strsize(pStr)
+                DEBUG("EEEE rd_str() returned ", sdec_(byteCount), " (expected ", udec_(strsize(pStr)), ", the length of the string read)")
+                bRead := false
+            status := flash.close(handle)                                       ' close file
+            if status <> flash.SUCCESS
+                showError(@"close()", status)
+                bRead := false
     else
         bytefill(pStr, $ff, maxlen)
 
-PUB ensureEmptyDirectory() | blockID, byteCount, bPassed, pPassFail
-'' validate that directory is empty!
+PUB ensureEmptyDirectory() | blockID, byteCount, status, bPassed, pPassFail
+'' Count a test that passes when directory() returns SUCCESS and finds no file from block ID 0.
 
-    flash.directory(@blockID, @filename, @byteCount)    ' get first file
-    bPassed := true
-    if filename[0]                                      ' is there a filename?
-        bPassed := false
+' Local Variables:
+' @local blockID - block ID cursor of the directory scan, 0 before the first call
+' @local byteCount - size of the file the scan returned
+' @local status - what directory() returned
+' @local bPassed - TRUE when the call succeeded and found no file
+' @local pPassFail - address of the verdict text
+
+    blockID := 0                                        ' the scan starts at block ID 0
+    status := flash.directory(@blockID, @filename, @byteCount)    ' get first file
+    bPassed := status == flash.SUCCESS and filename[0] == 0
     pPassFail := !bPassed ? @"FAIL" : @"pass"
 
     ifnot bPassed
-        DEBUG("  # Error Found file: [", zstr_(@filename), "] (expected: no files)")
+        if status <> flash.SUCCESS
+            showError(@"directory()", status)
+        else
+            DEBUG("  # Error Found file: [", zstr_(@filename), "] (expected: no files)")
         failCount[COGID()]++
     else
         passCount[COGID()]++
@@ -822,7 +879,7 @@ PUB bytesInLastBlock(totalBytes) : bytesInLast
     if bytesInLast > flash.BYTES_IN_BODY_BLOCK
         bytesInLast := bytesInLast +// flash.BYTES_IN_BODY_BLOCK
 
-PUB checkMatchingEntries(pDirEntries) | blockID, byteCount, bPassed, pPassFail, refFileCount, foundFileCount, pCurrRefDir, pRefFilename, refByteCount, refBlocks, calcBlocks, bBadEntry
+PUB checkMatchingEntries(pDirEntries) | blockID, byteCount, status, bPassed, pPassFail, refFileCount, foundFileCount, pCurrRefDir, pRefFilename, refByteCount, refBlocks, calcBlocks, bBadEntry
 {
         ' structure for directory checking
         ' (pDirEntries := @dirEntr1)
@@ -844,8 +901,12 @@ dirEnd          LONG    0              ' ptr = NULL, no more entries
         pRefFilename := LONG[pCurrRefDir][0]                                    ' get pointer to reference filename -OR- NULL
         refByteCount := LONG[pCurrRefDir][1]                                    ' get byte count
         refBlocks    := LONG[pCurrRefDir][2]                                    ' get block count
-        flash.directory(@blockID, @filename, @byteCount)                        ' get next file
-        if pRefFilename == 0                                                    ' if not beyond last REF entry
+        status := flash.directory(@blockID, @filename, @byteCount)              ' get next file
+        if status <> flash.SUCCESS                                              ' a scan that fails names no file: the check fails here
+            showError(@"directory()", status)
+            bPassed := false
+            quit
+        if pRefFilename == 0                                                 ' if not beyond last REF entry
         ' debug(" - end of table entries!")
         else
             refFileCount++
@@ -1053,7 +1114,7 @@ PRI openCircularForRead(pFilename, circularLenBytes) : handle | status
     evaluateHandle(handle, @"open_circular(,'r')")
 
 PRI seekAndVerifyRecord(handle, seekOffset, recordNbr, pRcdBuffer, rcdSize) | endPosition, status, rdLength
-' Seek to a position, read a record there and verify it.
+' Seek to a position, read a record there and verify it: two checks of the seek and the three of verifyRecord().
 '
 ' @param handle - handle of the open circular file
 ' @param seekOffset - byte position to seek to

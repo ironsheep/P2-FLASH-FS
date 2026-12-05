@@ -147,9 +147,11 @@ CON ' ---- Clashing Names ----
 
     RACE_ROUNDS   = 50                                              ' times the two cogs create their names at the same moment
     ORDER_ROUNDS  = 10                                              ' times the same race is run with each cog started first
-    RACE_CHECKS   = 4                                               ' checks of each round
-    ORDER_CHECKS  = 5                                               ' checks of each round in which one cog starts first: the four, and the first cog wins
-    RACE_UNSET    = -1000                                           ' what a contender's result holds before it opens: neither a handle nor a code
+    RACE_CHECKS   = 5                                               ' checks of each round
+    ORDER_CHECKS  = 6                                               ' checks of each round in which one cog starts first: the five, and the first cog wins
+    RACE_WINNERS  = 1                                               ' contenders that get the handle in a round, and so the closes a round makes
+    RACE_LOSERS   = 1                                               ' contenders that get the code of the clash in a round
+    RACE_UNSET    = -1000                                           ' what a contender's result holds before it opens or closes: neither a handle nor a code
     JITTER_US     = 8                                               ' the longest delay after the start time that a contender is given, so each cog is first in some rounds
     LEAD_US       = 50_000                                          ' the delay of the cog that starts second in an ordered round: far more than the first cog's call takes
     JITTER_SEED   = $1F2E3D4C                                       ' start of the random delays, which make every run the same
@@ -164,7 +166,7 @@ CON ' ---- Listing Slots ----
 
     DIR_RACE_ROUNDS  = 50                                           ' times all the cogs open a listing at the same moment
     DIR_RACE_CHECKS  = 5                                            ' checks of each round
-    DIR_RACE_UNSET   = -1000                                        ' what a cog's result holds before it opens: neither a handle nor a code
+    DIR_RACE_UNSET   = -1000                                        ' what a cog's result holds before it opens or closes: neither a handle nor a code
     ALL_SLOTS_MASK   = (1 << dfs.MAX_OPEN_DIRS) - 1                 ' one bit for each listing handle the table holds
 
 OBJ
@@ -186,22 +188,24 @@ DAT  ' ---- Phase State ----
     phaseCommand        LONG                    CMD_NONE                        ' the command of that phase
     startTick           LONG                    0                               ' the clock count at which every worker of that phase starts
     phaseTimedOut       LONG                    FALSE                           ' TRUE once a phase did not finish in time: no later phase is run
+    bReadingAudit       LONG                    FALSE                           ' TRUE while the audit begin_reading_audit() began is open
     errorMainRole       LONG                    FAIL_NOT_DIR                    ' the failure the main cog provokes in the error run
     jitterSeed          LONG                    JITTER_SEED
     ackRound            LONG                    0[WORKER_COUNT]                 ' the latest phase each worker finished
     workerCogId         LONG                    0[WORKER_COUNT]                 ' the cog each worker runs in
     raceOffset          LONG                    0[RACE_CONTENDERS]              ' clocks each contender waits after the start time
+    raceCwdStatus       LONG                    0[RACE_CONTENDERS]              ' what each contender's changeDirectory() to its own folder returned
     raceHandle          LONG                    0[RACE_CONTENDERS]              ' what each contender's open() returned
     raceErrorCode       LONG                    0[RACE_CONTENDERS]              ' what each contender's error() held right after
     raceLate            LONG                    0[RACE_CONTENDERS]              ' clocks each contender began its open() after the time it waited for
     raceBegin           LONG                    0[RACE_CONTENDERS]              ' the clock count just before each contender's open()
     raceEnd             LONG                    0[RACE_CONTENDERS]              ' the clock count just after it
-    raceCloseStatus     LONG                    0[RACE_CONTENDERS]              ' what each contender's close() returned
+    raceCloseStatus     LONG                    0[RACE_CONTENDERS]              ' what each contender's close() returned, RACE_UNSET for a contender that had no handle to close
     raceWins            LONG                    0[RACE_CONTENDERS]              ' the rounds each contender got the handle
     dirRaceOffset       LONG                    0[OWNER_COUNT]                  ' clocks each cog waits after the start time before it opens a listing
     dirRaceHandle       LONG                    0[OWNER_COUNT]                  ' what each cog's openDirectory() returned
     dirRaceError        LONG                    0[OWNER_COUNT]                  ' what each cog's error() held right after
-    dirRaceClose        LONG                    0[OWNER_COUNT]                  ' what each cog's error() held after it closed its listing
+    dirRaceClose        LONG                    0[OWNER_COUNT]                  ' what each cog's error() held after it closed its listing, DIR_RACE_UNSET for a cog that had no listing to close
     raceDirHandle       LONG                    0[dfs.MAX_OPEN_DIRS]            ' the listings that fill the table
     listEntryPtr        LONG                    0[OWNER_COUNT]                  ' the entry text address each cog's latest read returned
     workerStack         LONG                    0[STACK_SIZE_PER_COG * WORKER_COUNT]
@@ -301,14 +305,30 @@ PRI begin_reading_audit()
 
     ifnot phaseTimedOut
         audit.auditBegin()
+        bReadingAudit := TRUE
 
 PRI end_reading_audit(pWhat)
-' End the audit begin_reading_audit() began, at the join of the last phase, as a change of no block. It is not ended once a phase did not finish: a cog that did not report may still be inside a call.
+' End the audit begin_reading_audit() began, at the join of the last phase, as a change of no block. It is not ended once a phase did not
+' finish: a cog that did not report may still be inside a call, and the audit is then recorded as a failed test.
 
 ' @param pWhat - address of zstring naming the calls the audit ran over
 
-    ifnot phaseTimedOut
-        utils.auditEndNoChange(pWhat)
+    if bReadingAudit
+        bReadingAudit := FALSE
+        ifnot phaseTimedOut
+            utils.auditEndNoChange(pWhat)
+        else
+            audit_lost(pWhat)
+
+PRI audit_lost(pWhat)
+' Record as a failed test an audit that was open when a phase did not finish. A cog that did not report may still be inside a call, so
+' the flash cannot be read for the audit, and it has no verdict.
+
+' @param pWhat - address of zstring naming the calls the audit ran over
+
+    utils.startTest(@"The audit that was open when a phase did not finish has no verdict")
+    DEBUG("  audit never ended: ", zstr_(pWhat))
+    utils.evaluateBool(phaseTimedOut, @"a phase did not finish while the audit was open", FALSE)
 
 ' ======================================================================
 ' Cogs and phases
@@ -690,6 +710,8 @@ PRI test_current_folders() | rootMask, workerIdx
             expect_owner_files(workerIdx)
         audit.expectMovedAny()
         utils.auditEndOp(@"the files of the workers")
+    else
+        audit_lost(@"the files of the workers")
 
     ifnot phaseTimedOut
         audit.auditBegin()
@@ -697,6 +719,8 @@ PRI test_current_folders() | rootMask, workerIdx
         waitct(startTick)
         check_owner_folder(OWNER_MAIN)
         finish_phase(@"Every worker checked its own current folder")
+        if phaseTimedOut
+            audit_lost(@"the current folder checks of every cog")
 
     ifnot phaseTimedOut
         utils.auditEndNoChange(@"the current folder checks of every cog")
@@ -727,7 +751,7 @@ PRI expect_owner_files(ownerIdx) | pName
 PRI root_folder_mask() : folderMask | dirHandle, pEntry, ownerIdx, pFolderName, entryCount
 ' List the root and collect the folders of the owners.
 
-' @returns folderMask - one bit for each owner's folder listed; 0 when the root holds an entry that is not one of those folders
+' @returns folderMask - one bit for each owner's folder listed; 0 when the root holds an entry that is not one of those folders, or the listing did not open or close
 
 ' Local Variables:
 ' @local dirHandle - the handle of the root directory
@@ -757,6 +781,8 @@ PRI root_folder_mask() : folderMask | dirHandle, pEntry, ownerIdx, pFolderName, 
                 if strcomp(pEntry, pFolderName)
                     folderMask |= 1 << ownerIdx
         dfs.closeDirectoryHandle(dirHandle)
+        if dfs.error() <> dfs.SUCCESS                   ' the close of an open listing leaves SUCCESS
+            folderMask := 0
 
 ' ======================================================================
 ' Directory entries
@@ -888,24 +914,27 @@ PRI expected_code(failKind) : status
         other:
             status := dfs.SUCCESS
 
-PRI provoke(failKind)
+PRI provoke(failKind) : bAsIntended
 ' Make the call that fails in this way, or a call that succeeds, and leave its code in error().
 
 ' @param failKind - FAIL_NOT_FOUND to FAIL_NONE
+' @returns bAsIntended - TRUE when the call returned what this kind returns: the code of its failure, or FALSE from exists(); a
+' .. closeDirectoryHandle() returns nothing, and is always TRUE
 
     case failKind
         FAIL_NOT_FOUND:
-            dfs.open(@nameMissing, dfs.FILEMODE_READ)                           ' no such file
+            bAsIntended := dfs.open(@nameMissing, dfs.FILEMODE_READ) == dfs.E_FILE_NOT_FOUND    ' no such file
         FAIL_BAD_HANDLE:
-            dfs.closeDirectoryHandle(dfs.MAX_OPEN_DIRS)                         ' one past the last handle of the listing table
+            dfs.closeDirectoryHandle(dfs.MAX_OPEN_DIRS)                                         ' one past the last handle of the listing table
+            bAsIntended := TRUE
         FAIL_BAD_NAME:
-            dfs.open(@pathEmpty, dfs.FILEMODE_READ)                             ' a file call needs a name: an empty path names a folder
+            bAsIntended := dfs.open(@pathEmpty, dfs.FILEMODE_READ) == dfs.E_BAD_FILENAME        ' a file call needs a name: an empty path names a folder
         FAIL_NOT_DIR:
-            dfs.changeDirectory(@nameAFile)                                     ' a file is not a folder
+            bAsIntended := dfs.changeDirectory(@nameAFile) == dfs.E_NOT_A_DIR                   ' a file is not a folder
         other:
-            dfs.exists(@nameMissing)                                            ' a file that is not there is an answer, not an error
+            bAsIntended := dfs.exists(@nameMissing) == FALSE                                    ' a file that is not there is an answer, not an error
 
-PRI run_errors(failKind) | roundIdx, badCount, expectedStatus
+PRI run_errors(failKind) | roundIdx, badCount, badReturns, expectedStatus
 ' Provoke one kind of failure ERROR_ROUNDS times, reading error() after a pause each time, and count the tests.
 
 ' @param failKind - FAIL_NOT_FOUND to FAIL_NONE
@@ -913,17 +942,22 @@ PRI run_errors(failKind) | roundIdx, badCount, expectedStatus
 ' Local Variables:
 ' @local roundIdx - number of the round
 ' @local badCount - reads of error() that were not this cog's own code
+' @local badReturns - calls that did not return what their kind returns
 ' @local expectedStatus - the code this kind of failure leaves
 
     expectedStatus := expected_code(failKind)
     badCount := 0
+    badReturns := 0
     repeat ERROR_ROUNDS with roundIdx
-        provoke(failKind)
+        ifnot provoke(failKind)
+            badReturns++
         waitus(ERROR_GAP_US)                            ' a shared error() would be overwritten by another cog here
         if dfs.error() <> expectedStatus
             badCount++
-    utils.startTest(@"error() holds this cog's own code through every round of the run")
-    utils.evaluateSingleValue(badCount, @"reads of error() that were not this cog's code", 0)
+    utils.startTest(@"error() holds this cog's own code through every round of the run, and every call returned its own result")
+    utils.setCheckCountPerTest(CHECKS_TWO)
+    utils.evaluateSubValue(badCount, @"reads of error() that were not this cog's code", 0)
+    utils.evaluateSubValue(badReturns, @"calls that did not return the result of their kind", 0)
     utils.startTest(@"error() still holds this cog's own code when the run is over")
     utils.evaluateResultNegError(dfs.error(), expectedStatus)
 
@@ -1009,9 +1043,9 @@ PRI race_open(contenderIdx) | waitTarget, beginTicks, endTicks, handle
 ' @local handle - the handle or code open() returned
 
     if contenderIdx == 0
-        dfs.changeDirectory(@raceFolderA)
+        raceCwdStatus[contenderIdx] := dfs.changeDirectory(@raceFolderA)
     else
-        dfs.changeDirectory(@pathRoot)
+        raceCwdStatus[contenderIdx] := dfs.changeDirectory(@pathRoot)
     waitTarget := startTick + raceOffset[contenderIdx]
     waitct(waitTarget)
     beginTicks := GETCT()
@@ -1027,11 +1061,10 @@ PRI race_open(contenderIdx) | waitTarget, beginTicks, endTicks, handle
     raceHandle[contenderIdx] := handle
 
 PRI race_close(contenderIdx)
-' Close the handle the race gave this contender; a contender that got none closes nothing.
+' Close the handle the race gave this contender; a contender that got none closes nothing, and its close status stays RACE_UNSET.
 
 ' @param contenderIdx - number of this contender, 0 or 1
 
-    raceCloseStatus[contenderIdx] := dfs.SUCCESS
     if raceHandle[contenderIdx] >= 0
         raceCloseStatus[contenderIdx] := flash.close(raceHandle[contenderIdx])
 
@@ -1046,11 +1079,16 @@ PRI test_name_clash_race()
         run_clash_rounds(ROUND_B_FIRST, ORDER_ROUNDS)
         ifnot phaseTimedOut
             utils.auditEndNoChange(@"every round of the clashing names, the winner's empty file closed")
+        else
+            audit_lost(@"every round of the clashing names, the winner's empty file closed")
 
-PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMicro, winnerCount, loserCount, consistentCount, closeOkCount, winnerIdx, overlapRounds, maxLateTicks, shortestCall, lateTicks, callTicks, bAcked, firstIdx, loserCode
+PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMicro, winnerCount, loserCount, consistentCount, closeOkCount, folderOkCount, winnerIdx, overlapRounds, maxLateTicks, shortestCall, lateTicks, callTicks, bAcked, firstIdx, loserCode
 ' Run roundCount rounds of one kind. In each, both contenders are released together with the delays of the kind: a random delay of a few
 ' microseconds for each, so that either may be first, or LEAD_US for the cog that is to start second. The round is checked, then the
-' winner's handle is closed.
+' winner's handle is closed. A round the workers do not finish in time is a failed check, and ends the rounds.
+'
+' The rounds with random delays assert that exactly one cog wins each round, and not which: which cog wins them, the latest start and the
+' shortest winning call are shown for the reader and compared with nothing. The rounds with an order assert the winner.
 
 ' @param roundKind - ROUND_JITTER, ROUND_A_FIRST or ROUND_B_FIRST
 ' @param roundCount - the rounds to run
@@ -1062,7 +1100,8 @@ PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMi
 ' @local winnerCount - contenders that got a handle in the round
 ' @local loserCount - contenders that got the code of the clash in the round
 ' @local consistentCount - contenders whose error() matches their own call's result
-' @local closeOkCount - contenders whose close() returned SUCCESS
+' @local closeOkCount - contenders that had a handle and whose close() of it returned SUCCESS
+' @local folderOkCount - contenders whose changeDirectory() to their own folder returned SUCCESS
 ' @local winnerIdx - the contender that got the handle
 ' @local overlapRounds - rounds in which each call began before the other returned
 ' @local maxLateTicks - the most clocks a contender began after its own start time
@@ -1082,7 +1121,7 @@ PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMi
 
     case roundKind
         ROUND_JITTER:
-            utils.startTest(@"Random delays, every round: one cog gets the handle, the other the code of the clash, each cog's error() is its own, both closes succeed")
+            utils.startTest(@"Random delays, every round: one cog gets the handle (which cog is not asserted), the other the code of the clash, each cog's error() is its own, the winner's close succeeds")
             utils.setCheckCountPerTest(RACE_CHECKS)
         ROUND_A_FIRST:
             utils.startTest(@"The cog in /r starts first, every round: it gets the handle and the other gets E_NOT_A_DIR")
@@ -1099,6 +1138,7 @@ PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMi
                 raceOffset[contenderIdx] := 0
             else
                 raceOffset[contenderIdx] := LEAD_US * ticksPerMicro
+            raceCwdStatus[contenderIdx] := RACE_UNSET
             raceHandle[contenderIdx] := RACE_UNSET
             raceErrorCode[contenderIdx] := RACE_UNSET
             raceCloseStatus[contenderIdx] := RACE_UNSET
@@ -1109,6 +1149,7 @@ PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMi
             release_phase(CMD_RACE_CLOSE)
             bAcked := await_phase()
         ifnot bAcked
+            utils.evaluateSubBool(bAcked, @"both contenders finished the round in time", TRUE)   ' the round has no results to check: it fails the test
             quit
 
         winnerCount := 0
@@ -1116,33 +1157,37 @@ PRI run_clash_rounds(roundKind, roundCount) | roundIdx, contenderIdx, ticksPerMi
         loserCount := 0
         consistentCount := 0
         closeOkCount := 0
+        folderOkCount := 0
         repeat RACE_CONTENDERS with contenderIdx
             loserCode := contenderIdx == 0 ? dfs.E_NOT_A_FILE : dfs.E_NOT_A_DIR  ' "r/x" is a folder when "r/x/y" won, and a file when "x" in "/r" won
+            if raceCwdStatus[contenderIdx] == dfs.SUCCESS
+                folderOkCount++
             if raceHandle[contenderIdx] >= 0
                 winnerCount++
                 winnerIdx := contenderIdx
                 if raceErrorCode[contenderIdx] == dfs.SUCCESS
                     consistentCount++
+                if raceCloseStatus[contenderIdx] == dfs.SUCCESS                  ' only a contender with a handle closes one
+                    closeOkCount++
             elseif raceHandle[contenderIdx] == loserCode
                 loserCount++
                 if raceErrorCode[contenderIdx] == loserCode
                     consistentCount++
-            if raceCloseStatus[contenderIdx] == dfs.SUCCESS
-                closeOkCount++
             lateTicks := raceLate[contenderIdx]
             if lateTicks > maxLateTicks
                 maxLateTicks := lateTicks
-        utils.evaluateSubValue(winnerCount, @"cogs that got a handle", 1)
-        utils.evaluateSubValue(loserCount, @"cogs that got the code of the clash", 1)
+        utils.evaluateSubValue(folderOkCount, @"cogs whose changeDirectory() to their own folder succeeded", RACE_CONTENDERS)
+        utils.evaluateSubValue(winnerCount, @"cogs that got a handle", RACE_WINNERS)
+        utils.evaluateSubValue(loserCount, @"cogs that got the code of the clash", RACE_LOSERS)
         utils.evaluateSubValue(consistentCount, @"cogs whose error() matches their own call", RACE_CONTENDERS)
-        utils.evaluateSubValue(closeOkCount, @"closes that succeeded", RACE_CONTENDERS)
+        utils.evaluateSubValue(closeOkCount, @"closes of a handle that succeeded", RACE_WINNERS)
         if roundKind <> ROUND_JITTER
             utils.evaluateSubValue(winnerIdx, @"the cog that started first got the handle", firstIdx)
 
         ' The calls overlapped when each began before the other returned
         if raceBegin[1] - raceEnd[0] < 0 AND raceBegin[0] - raceEnd[1] < 0
             overlapRounds++
-        if winnerCount == 1
+        if winnerCount == RACE_WINNERS
             raceWins[winnerIdx]++
             callTicks := raceEnd[winnerIdx] - raceBegin[winnerIdx]
             if callTicks < shortestCall
@@ -1173,11 +1218,10 @@ PRI dir_race_open(ownerIdx) | handle
     dirRaceHandle[ownerIdx] := handle
 
 PRI dir_race_close(ownerIdx)
-' Close the listing the race gave this cog; a cog that got none closes nothing.
+' Close the listing the race gave this cog; a cog that got none closes nothing, and its close status stays DIR_RACE_UNSET.
 
 ' @param ownerIdx - number of the owner: a worker, or the main cog
 
-    dirRaceClose[ownerIdx] := dfs.SUCCESS
     if dirRaceHandle[ownerIdx] >= 0
         dfs.closeDirectoryHandle(dirRaceHandle[ownerIdx])
         dirRaceClose[ownerIdx] := dfs.error()
@@ -1194,7 +1238,7 @@ PRI test_listing_slot_race() | roundIdx, ownerIdx, ticksPerMicro, grantedCount, 
 ' @local grantedCount - cogs that got a listing handle in the round
 ' @local refusedCount - cogs that got E_NO_HANDLE in the round
 ' @local consistentCount - cogs whose error() matches their own call's result
-' @local closeOkCount - cogs whose close left SUCCESS in error()
+' @local closeOkCount - cogs that had a listing and whose close of it left SUCCESS in error()
 ' @local slotMask - one bit for each listing handle a cog was given
 ' @local bAcked - TRUE when every worker reported a phase in time
 
@@ -1202,7 +1246,7 @@ PRI test_listing_slot_race() | roundIdx, ownerIdx, ticksPerMicro, grantedCount, 
         utils.startTestGroup(@"Listing slots: more cogs than slots open a listing at the same moment")
         ticksPerMicro := clkfreq +/ MICROS_PER_SECOND
 
-        utils.startTest(@"Every round: exactly MAX_OPEN_DIRS cogs get a different handle, the others get E_NO_HANDLE, each cog's error() is its own, every close succeeds")
+        utils.startTest(@"Every round: exactly MAX_OPEN_DIRS cogs get a different handle, the others get E_NO_HANDLE, each cog's error() is its own, the close of every listing succeeds")
         utils.setCheckCountPerTest(DIR_RACE_CHECKS)
         repeat DIR_RACE_ROUNDS with roundIdx
             repeat OWNER_COUNT with ownerIdx
@@ -1221,6 +1265,7 @@ PRI test_listing_slot_race() | roundIdx, ownerIdx, ticksPerMicro, grantedCount, 
                 dir_race_close(OWNER_MAIN)
                 bAcked := await_phase()
             ifnot bAcked
+                utils.evaluateSubBool(bAcked, @"every worker finished the round in time", TRUE)   ' the round has no results to check: it fails the test
                 quit
 
             grantedCount := 0
@@ -1234,24 +1279,25 @@ PRI test_listing_slot_race() | roundIdx, ownerIdx, ticksPerMicro, grantedCount, 
                     slotMask |= 1 << dirRaceHandle[ownerIdx]
                     if dirRaceError[ownerIdx] == dfs.SUCCESS
                         consistentCount++
+                    if dirRaceClose[ownerIdx] == dfs.SUCCESS                    ' only a cog with a listing closes one
+                        closeOkCount++
                 elseif dirRaceHandle[ownerIdx] == dfs.E_NO_HANDLE
                     refusedCount++
                     if dirRaceError[ownerIdx] == dfs.E_NO_HANDLE
                         consistentCount++
-                if dirRaceClose[ownerIdx] == dfs.SUCCESS
-                    closeOkCount++
             utils.evaluateSubValue(grantedCount, @"cogs that got a listing handle", dfs.MAX_OPEN_DIRS)
             utils.evaluateSubValue(slotMask, @"slots taken: one bit for each different handle", ALL_SLOTS_MASK)
             utils.evaluateSubValue(refusedCount, @"cogs that got E_NO_HANDLE", OWNER_COUNT - dfs.MAX_OPEN_DIRS)
             utils.evaluateSubValue(consistentCount, @"cogs whose error() matches their own call", OWNER_COUNT)
-            utils.evaluateSubValue(closeOkCount, @"closes that succeeded", OWNER_COUNT)
+            utils.evaluateSubValue(closeOkCount, @"closes of a listing that left SUCCESS in error()", dfs.MAX_OPEN_DIRS)
 
-PRI test_table_not_leaked() | openedCount, extraHandle, fillIdx
-' Take every slot of the listing table: all must open, and one more must be refused. A slot left taken by a race, a
-' refusal or a failed open would make one of them fail.
+PRI test_table_not_leaked() | openedCount, closedCount, extraHandle, fillIdx
+' Take every slot of the listing table: all must open, one more must be refused, and all must close. A slot left taken by a
+' race, a refusal or a failed open would make one of them fail.
 
 ' Local Variables:
 ' @local openedCount - the directories opened
+' @local closedCount - the directories whose close left SUCCESS in error()
 ' @local extraHandle - what the open one past the table returned
 ' @local fillIdx - number of the directory being opened or closed
 
@@ -1263,13 +1309,17 @@ PRI test_table_not_leaked() | openedCount, extraHandle, fillIdx
             if raceDirHandle[fillIdx] >= 0
                 openedCount++
         extraHandle := dfs.openDirectory(@pathRoot)
-        utils.startTest(@"Every slot of the listing table can be taken, and one more is refused")
-        utils.setCheckCountPerTest(CHECKS_TWO)
+        utils.startTest(@"Every slot of the listing table can be taken, one more is refused, and every one closes")
+        utils.setCheckCountPerTest(CHECKS_THREE)
         utils.evaluateSubValue(openedCount, @"directories opened", dfs.MAX_OPEN_DIRS)
         utils.evaluateSubStatus(extraHandle, @"open past the table", dfs.E_NO_HANDLE)
+        closedCount := 0
         repeat dfs.MAX_OPEN_DIRS with fillIdx
             if raceDirHandle[fillIdx] >= 0
                 dfs.closeDirectoryHandle(raceDirHandle[fillIdx])
+                if dfs.error() == dfs.SUCCESS
+                    closedCount++
+        utils.evaluateSubValue(closedCount, @"directories closed", dfs.MAX_OPEN_DIRS)
 
 CON { license }
 

@@ -64,6 +64,10 @@ OBJ
 CON ' ---- Test Geometry ----
 
     MIN_HANDLES_NEEDED  = 2                                                     ' handles the open-file cases hold at one time
+    HANDLES_ENOUGH      = (flash.MAX_FILES_OPEN >= MIN_HANDLES_NEEDED) & 1      ' 1 when the driver has the handles the open-file cases hold, 0 when it has not
+    PENDING_CODE        = flash.E_FILE_NOT_FOUND                                ' the code setPendingError() leaves in error()
+    FILES_AT_STATS      = 5                                                     ' files the flash holds when stats() is called: the data, second, tiny, string and written files
+    FILES_AT_CREATE     = FILES_AT_STATS + 1                                    ' files it holds when create_file() is refused: those and the created file
     HANDLE_SLOTS        = flash.MAX_FILES_OPEN #> 1                             ' handles the cases record as held
     DATA_BYTES          = 64                                                    ' bytes of the data file, each the offset plus DATA_BASE
     DATA_BASE           = 1                                                     ' value of the first byte of the data file
@@ -140,7 +144,8 @@ CON ' ---- Handle Methods and Bad Handles ----
 
 DAT  ' ---- Counters, Flags and Worker Stack ----
 
-    workDone            LONG                    FALSE                           ' set by the worker cog when it has recorded every result
+                        BYTE                    0[HANDLES_ENOUGH - 1]           ' build guard: a count below zero, which no compiler accepts, when MAX_FILES_OPEN is below MIN_HANDLES_NEEDED
+    workDone           LONG                    FALSE                           ' set by the worker cog when it has recorded every result
     workWriteHandle     LONG                    0                               ' write handle the worker calls write() with
     workReadHandle      LONG                    0                               ' read handle the worker calls write() with
     workZeroResult      LONG                    0                               ' what write() returned for a count of zero
@@ -217,7 +222,6 @@ PUB go() | status, pFailedCall
         utils.showChipAndDriverVersion()
         utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
 
-        testHandlesAvailable()
         testNotMounted()
         testSuccessPaths()
         audit.auditBegin()
@@ -280,17 +284,6 @@ PUB go() | status, pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_error_paths_tests")
 
-PRI testHandlesAvailable() | bEnoughHandles
-' Check that the driver has the handles the open-file cases hold at one time.
-
-' Local Variables:
-' @local bEnoughHandles - TRUE when the driver has at least MIN_HANDLES_NEEDED handles
-
-    utils.startTestGroup(@"handles available to the cases")
-    utils.startTest(@"MAX_FILES_OPEN covers the files the open-file cases hold at one time")
-    bEnoughHandles := flash.MAX_FILES_OPEN >= MIN_HANDLES_NEEDED
-    utils.evaluateSingleValue(bEnoughHandles, @"MAX_FILES_OPEN is enough", TRUE)
-
 PRI endGroup()
 ' End a group of calls that change no block, as one test: the audit begun before the group's first call finds no block changed, and the driver's tables still agree with the flash.
 
@@ -325,12 +318,11 @@ PRI testNotMounted()
     testNotMountedQueries()
 
     utils.startTest(@"can_mount() while not mounted")
-    flash.unmount()                                     ' leaves E_NOT_MOUNTED pending
-    flash.can_mount()
-    utils.evaluateSubStatus(flash.error(), @"error() after can_mount()", flash.SUCCESS)
+    setPendingNotMounted()
+    checkValue(flash.can_mount(), TRUE, flash.SUCCESS)  ' a mount of the formatted flash would change nothing
 
     utils.startTest(@"mount() after an unmount")
-    flash.unmount()                                     ' leaves E_NOT_MOUNTED pending
+    setPendingNotMounted()
     checkStatus(flash.mount(), flash.SUCCESS, flash.SUCCESS)
     endGroup()
 
@@ -371,11 +363,10 @@ PRI testNotMountedHandles() | methodIdx
         utils.startTest(handleMethodName(methodIdx))
         checkValue(callHandleMethod(methodIdx, utils.FIRST_HANDLE), expectedReturn(methodIdx, flash.E_NOT_MOUNTED), flash.E_NOT_MOUNTED)
 
-PRI testNotMountedQueries() | pending, errCode, serialHigh, serialLow, usedBlocks, freeBlocks, fileCount, bMounted, versionNumber
+PRI testNotMountedQueries() | errCode, serialHigh, serialLow, usedBlocks, freeBlocks, fileCount, bMounted, versionNumber
 ' The calls that take no name and no handle, made while the filesystem is not mounted.
 
 ' Local Variables:
-' @local pending - code the call that set the pending error returned
 ' @local errCode - error() after the call
 ' @local serialHigh - high long of the serial number serial_number() returned
 ' @local serialLow - low long of the serial number serial_number() returned
@@ -411,17 +402,17 @@ PRI testNotMountedQueries() | pending, errCode, serialHigh, serialLow, usedBlock
     utils.evaluateSubStatus(errCode, @"error() after stats()", flash.E_NOT_MOUNTED)
 
     utils.startTest(@"mounted() leaves the pending E_NOT_MOUNTED alone")
-    pending := flash.unmount()
+    setPendingNotMounted()
     bMounted := flash.mounted()
     errCode := flash.error()
     utils.evaluateSubValue(bMounted, @"mounted()", FALSE)
-    utils.evaluateSubStatus(errCode, @"error() after mounted()", pending)
+    utils.evaluateSubStatus(errCode, @"error() after mounted()", flash.E_NOT_MOUNTED)
 
     utils.startTest(@"version() works while not mounted and leaves SUCCESS")
-    flash.unmount()                                     ' leaves E_NOT_MOUNTED pending
+    setPendingNotMounted()
     versionNumber := flash.version()
     errCode := flash.error()
-    utils.evaluateSubValue(versionNumber, @"version()", flash.LIB_VERSION)
+    utils.evaluateSubValue(versionNumber, @"version()", utils.RELEASE_VERSION)
     utils.evaluateSubStatus(errCode, @"error() after version()", flash.SUCCESS)
 
 PRI testSuccessPaths()
@@ -452,24 +443,35 @@ PRI testSuccessPaths()
     testSyncNothingToCommit()
     groupEnd()
 
-PRI testQuerySuccess() | versionNumber, errCode
+PRI testQuerySuccess() | versionNumber, errCode, serialHigh, serialLow, againHigh, againLow
 ' The calls that only look at the filesystem, made with a failure code pending.
 
 ' Local Variables:
 ' @local versionNumber - what version() returned
 ' @local errCode - error() after the call
+' @local serialHigh - high long of the serial number the first serial_number() returned
+' @local serialLow - low long of the serial number the first serial_number() returned
+' @local againHigh - high long of the serial number the second serial_number() returned
+' @local againLow - low long of the serial number the second serial_number() returned
 
     utils.startTest(@"version() clears a pending failure code")
     setPendingError()
     versionNumber := flash.version()
     errCode := flash.error()
-    utils.evaluateSubValue(versionNumber, @"version()", flash.LIB_VERSION)
+    utils.evaluateSubValue(versionNumber, @"version()", utils.RELEASE_VERSION)
     utils.evaluateSubStatus(errCode, @"error() after version()", flash.SUCCESS)
 
-    utils.startTest(@"serial_number() clears a pending failure code")
+    utils.startTest(@"serial_number() clears a pending failure code and returns the same id every time")
     setPendingError()
-    flash.serial_number()
-    utils.evaluateSubStatus(flash.error(), @"error() after serial_number()", flash.SUCCESS)
+    serialHigh, serialLow := flash.serial_number()
+    errCode := flash.error()
+    utils.evaluateSubStatus(errCode, @"error() after serial_number()", flash.SUCCESS)
+    utils.evaluateSubValue((serialHigh | serialLow) <> 0, @"the id is not the 0, 0 of a failed call", TRUE)
+    againHigh, againLow := flash.serial_number()
+    errCode := flash.error()
+    utils.evaluateSubStatus(errCode, @"error() after the second serial_number()", flash.SUCCESS)
+    utils.evaluateSubValue(againHigh, @"high long of the second id", serialHigh)
+    utils.evaluateSubValue(againLow, @"low long of the second id", serialLow)
 
     utils.startTest(@"mount() of a mounted filesystem clears a pending failure code")
     setPendingError()
@@ -477,8 +479,7 @@ PRI testQuerySuccess() | versionNumber, errCode
 
     utils.startTest(@"can_mount() of a mounted filesystem clears a pending failure code")
     setPendingError()
-    flash.can_mount()
-    utils.evaluateSubStatus(flash.error(), @"error() after can_mount()", flash.SUCCESS)
+    checkValue(flash.can_mount(), TRUE, flash.SUCCESS)  ' a filesystem that is mounted would not be changed
 
     utils.startTest(@"exists() of a file that exists")
     setPendingError()
@@ -726,7 +727,8 @@ PRI checkSyncContent(pFilename, prefixBytes) | HANDLE, readCount
     closeSub(HANDLE)
     ' the bytes the file started with, those written before sync() and those written after it are one run of the pattern
     audit.patternFill(@expectSyncBuf, 0, SYNC_BUF_BYTES, DATA_BASE)
-    utils.evaluateSubValue(audit.firstMismatch(@expectSyncBuf, @syncBuf, prefixBytes), @"first byte that differs in the bytes the file started with", audit.AUDIT_NO_MISMATCH)
+    if prefixBytes > 0                                  ' a file that started empty has no such bytes to compare
+        utils.evaluateSubValue(audit.firstMismatch(@expectSyncBuf, @syncBuf, prefixBytes), @"first byte that differs in the bytes the file started with", audit.AUDIT_NO_MISMATCH)
     utils.evaluateSubValue(audit.firstMismatch(@expectSyncBuf + prefixBytes, @syncBuf + prefixBytes, SYNC_FIRST_BYTES), @"first byte that differs in the bytes written before sync()", audit.AUDIT_NO_MISMATCH)
     utils.evaluateSubValue(audit.firstMismatch(@expectSyncBuf + prefixBytes + SYNC_FIRST_BYTES, @syncBuf + prefixBytes + SYNC_FIRST_BYTES, SYNC_MORE_BYTES), @"first byte that differs in the bytes written after sync()", audit.AUDIT_NO_MISMATCH)
 
@@ -763,7 +765,7 @@ PRI testDirectoryAndStats() | status, errCode, usedBlocks, freeBlocks, fileCount
     usedBlocks, freeBlocks, fileCount := flash.stats()
     errCode := flash.error()
     utils.evaluateSubValue(usedBlocks + freeBlocks, @"used plus free blocks", flash.BLOCKS)
-    utils.evaluateSubValue(fileCount > 0, @"at least one file", TRUE)
+    utils.evaluateSubValue(fileCount, @"files in the directory", FILES_AT_STATS)
     utils.evaluateSubStatus(errCode, @"error() after stats()", flash.SUCCESS)
 
 PRI testRenameDeleteCreateSuccess()
@@ -807,37 +809,36 @@ PRI testRenameDeleteCreateSuccess()
     utils.startTest(@"the created file has the length it was given")
     checkValue(flash.file_size(@createdFile), CREATE_BYTES, flash.SUCCESS)
 
-PRI testExemptAccessors() | pending, pText, bMounted
+PRI testExemptAccessors() | pText, bMounted
 ' The accessors that never change the code a failing call left: error(), string_for_error(), null() and mounted().
 
 ' Local Variables:
-' @local pending - code the failing call left in error()
 ' @local pText - address of the text string_for_error() returned
 ' @local bMounted - what mounted() returned
 
     utils.startTestGroup(@"accessors that leave a pending code alone")
 
     utils.startTest(@"error() reports the pending code every time it is called")
-    pending := setPendingError()
-    utils.evaluateSubStatus(flash.error(), @"first error()", pending)
-    utils.evaluateSubStatus(flash.error(), @"second error()", pending)
+    setPendingError()
+    utils.evaluateSubStatus(flash.error(), @"first error()", PENDING_CODE)
+    utils.evaluateSubStatus(flash.error(), @"second error()", PENDING_CODE)
 
     utils.startTest(@"string_for_error() leaves the pending code alone")
-    pending := setPendingError()
+    setPendingError()
     pText := flash.string_for_error(flash.E_BAD_HANDLE)
     utils.evaluateSubValue(pText <> 0, @"string_for_error() returned a text", TRUE)
-    utils.evaluateSubStatus(flash.error(), @"error() after string_for_error()", pending)
+    utils.evaluateSubStatus(flash.error(), @"error() after string_for_error()", PENDING_CODE)
 
     utils.startTest(@"null() leaves the pending code alone")
-    pending := setPendingError()
+    setPendingError()
     flash.null()
-    utils.evaluateSubStatus(flash.error(), @"error() after null()", pending)
+    utils.evaluateSubStatus(flash.error(), @"error() after null()", PENDING_CODE)
 
     utils.startTest(@"mounted() leaves the pending code alone")
-    pending := setPendingError()
+    setPendingError()
     bMounted := flash.mounted()
     utils.evaluateSubValue(bMounted, @"mounted()", TRUE)
-    utils.evaluateSubStatus(flash.error(), @"error() after mounted()", pending)
+    utils.evaluateSubStatus(flash.error(), @"error() after mounted()", PENDING_CODE)
 
 PRI testBadHandleBase() | status, errCode, bAnswer
 ' Call mount(), format() and can_mount() of a second driver instance whose HANDLE_BASE is not 0 or 1: each refuses with
@@ -1073,7 +1074,7 @@ PRI testReadResults() | HANDLE
     checkValue(flash.rd_long(HANDLE), 0, flash.E_END_OF_FILE)
 
     utils.startTest(@"rd_word() of the first two bytes")
-    flash.seek(HANDLE, 0, flash.SK_FILE_START)
+    seekSub(HANDLE, 0)
     setPendingError()
     checkValue(flash.rd_word(HANDLE), TINY_WORD, flash.SUCCESS)
 
@@ -1081,7 +1082,7 @@ PRI testReadResults() | HANDLE
     checkStatus(flash.rd_word(HANDLE), flash.E_END_OF_FILE, flash.E_END_OF_FILE)
 
     utils.startTest(@"rd_byte() at the end of the file")
-    flash.seek(HANDLE, TINY_BYTES, flash.SK_FILE_START)
+    seekSub(HANDLE, TINY_BYTES)
     checkStatus(flash.rd_byte(HANDLE), flash.E_END_OF_FILE, flash.E_END_OF_FILE)
 
     utils.startTest(@"rd_word() at the end of the file")
@@ -1094,11 +1095,11 @@ PRI testReadResults() | HANDLE
     checkValue(flash.read(HANDLE, @readBuf, DATA_BYTES), NO_BYTES, flash.E_END_OF_FILE)
 
     utils.startTest(@"read() of more bytes than the file holds")
-    flash.seek(HANDLE, 0, flash.SK_FILE_START)
+    seekSub(HANDLE, 0)
     checkValue(flash.read(HANDLE, @readBuf, DATA_BYTES), TINY_BYTES, flash.E_END_OF_FILE)
 
     utils.startTest(@"read() of exactly the bytes the file holds")
-    flash.seek(HANDLE, 0, flash.SK_FILE_START)
+    seekSub(HANDLE, 0)
     setPendingError()
     checkValue(flash.read(HANDLE, @readBuf, TINY_BYTES), TINY_BYTES, flash.SUCCESS)
 
@@ -1182,13 +1183,12 @@ PRI testSeekCodes() | HANDLE
     utils.startTest(@"close() of the data file")
     closeSub(HANDLE)
 
-PRI testWriteFromOtherCog() | writeHandle, readHandle, pending, workerCog, waitLimit
+PRI testWriteFromOtherCog() | writeHandle, readHandle, workerCog, waitLimit
 ' Call write() from a cog other than the first: the results and error() are those of the cog that called, and the first cog's pending code is left alone.
 
 ' Local Variables:
 ' @local writeHandle - handle of the file the worker cog writes zero bytes to
 ' @local readHandle - handle of the file the worker cog fails to write to
-' @local pending - code the first cog has pending while the worker runs
 ' @local workerCog - number of the cog the worker runs in
 ' @local waitLimit - time at which the wait for the worker ends
 
@@ -1200,7 +1200,7 @@ PRI testWriteFromOtherCog() | writeHandle, readHandle, pending, workerCog, waitL
     workWriteHandle := writeHandle
     workReadHandle := readHandle
     workDone := FALSE
-    pending := setPendingError()
+    setPendingError()
     workerCog := cogspin(NEWCOG, writeWorker(), @workStack)
     utils.evaluateSubValue(workerCog >= 0, @"worker cog started", TRUE)
     waitLimit := getms() + WORKER_WAIT_MS
@@ -1209,6 +1209,8 @@ PRI testWriteFromOtherCog() | writeHandle, readHandle, pending, workerCog, waitL
             quit
         waitms(WORKER_POLL_MS)
     utils.evaluateSubValue(workDone, @"worker cog finished", TRUE)
+    if workerCog >= 0 AND NOT workDone
+        cogstop(workerCog)                              ' a worker still running would make its calls after the audit of the group ended
     utils.evaluateSubValue(workZeroResult, @"write() of zero bytes", NO_BYTES)
     utils.evaluateSubStatus(workZeroError, @"error() of the worker after zero bytes", flash.SUCCESS)
     utils.evaluateSubStatus(workBadResult, @"write() with a handle that is no handle", flash.E_BAD_HANDLE)
@@ -1217,7 +1219,7 @@ PRI testWriteFromOtherCog() | writeHandle, readHandle, pending, workerCog, waitL
     utils.evaluateSubStatus(workModeError, @"error() of the worker after the read handle", flash.E_FILE_MODE)
 
     utils.startTest(@"the calls of the worker cog left the code of the first cog alone")
-    utils.evaluateSubStatus(flash.error(), @"error() of the first cog", pending)
+    utils.evaluateSubStatus(flash.error(), @"error() of the first cog", PENDING_CODE)
 
     utils.startTest(@"close() of the handles the worker used")
     closeSub(writeHandle)
@@ -1282,8 +1284,9 @@ PRI testCreateFileLength()
     quietEnd(@"the refused create_file() calls changed no block")
     formatFresh(@"format() to clear any file the cases made")
 
-PRI createLengthCase(pTitle, pFilename, byteCount) | status, errCode, bFound, filesBefore, filesAfter
-' Call create_file() with a length that is no length, and check it refused, said so, and made no directory entry.
+PRI createLengthCase(pTitle, pFilename, byteCount) | status, errCode, bFound, usedBlocks, freeBlocks, fileCount
+' Call create_file() with a length that is no length, and check it refused, said so, and made no directory entry:
+' the directory still holds the FILES_AT_CREATE files the cases before this one left.
 
 ' @param pTitle - address of zstring naming the test
 ' @param pFilename - address of zstring with the name to create
@@ -1293,19 +1296,20 @@ PRI createLengthCase(pTitle, pFilename, byteCount) | status, errCode, bFound, fi
 ' @local status - what create_file() returned
 ' @local errCode - error() after create_file()
 ' @local bFound - TRUE when a file of that name exists afterward
-' @local filesBefore - files in the directory before the call
-' @local filesAfter - files in the directory after the call
+' @local usedBlocks - first value stats() returned after the call
+' @local freeBlocks - second value stats() returned after the call
+' @local fileCount - files in the directory after the call
 
     utils.startTest(pTitle)
-    _, _, filesBefore := flash.stats()
     status := flash.create_file(pFilename, CREATE_FILL, byteCount)
     errCode := flash.error()
     bFound := flash.exists(pFilename)
-    _, _, filesAfter := flash.stats()
+    usedBlocks, freeBlocks, fileCount := flash.stats()
     utils.evaluateSubStatus(status, @"create_file()", flash.E_BAD_FILE_LENGTH)
     utils.evaluateSubStatus(errCode, @"error() after create_file()", flash.E_BAD_FILE_LENGTH)
     utils.evaluateSubValue(bFound, @"exists() of the name", FALSE)
-    utils.evaluateSubValue(filesAfter, @"files in the directory", filesBefore)
+    utils.evaluateSubValue(usedBlocks + freeBlocks, @"used plus free blocks", flash.BLOCKS)
+    utils.evaluateSubValue(fileCount, @"files in the directory", FILES_AT_CREATE)
 
 PRI testBadHandles() | methodIdx
 ' Every handle call, but file_size_for_handle(), with every kind of handle outside the range of handles.
@@ -1404,13 +1408,43 @@ PRI testPoolAfterDoubleClose() | HANDLE, dumpBytes, mismatchIdx
     closeAllHandles()
     remountCase(@"unmount() and mount() give every handle back")
 
-PRI setPendingError() : code
-' Leave E_FILE_NOT_FOUND in error() by asking for the size of a file that does not exist, which needs no free handle, and check that it got there.
+PRI setPendingError() | code
+' Leave PENDING_CODE in error() by asking for the size of a file that does not exist, which needs no free handle, and check
+' that file_size() returned the code and that it got there.
 
-' @returns code - the code file_size() returned
+' Local Variables:
+' @local code - what file_size() returned
 
     code := flash.file_size(@missingFile)
-    utils.evaluateSubStatus(flash.error(), @"setup: the pending code", flash.E_FILE_NOT_FOUND)
+    utils.evaluateSubStatus(code, @"setup: file_size() of a file that does not exist", PENDING_CODE)
+    utils.evaluateSubStatus(flash.error(), @"setup: the pending code", PENDING_CODE)
+
+PRI setPendingNotMounted() | status
+' Leave E_NOT_MOUNTED in error() by unmounting a filesystem that is not mounted, and check that unmount() returned the
+' code and that it got there.
+
+' Local Variables:
+' @local status - what unmount() returned
+
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"setup: unmount() of a filesystem that is not mounted", flash.E_NOT_MOUNTED)
+    utils.evaluateSubStatus(flash.error(), @"setup: the pending code", flash.E_NOT_MOUNTED)
+
+PRI seekSub(HANDLE, position) | endPosition, errCode
+' Seek a handle to a position from the start of its file inside a running test, and check seek() returned the position
+' and error() holds SUCCESS.
+
+' @param handle - handle of a file open for reading
+' @param position - position to seek to, from the first byte
+
+' Local Variables:
+' @local endPosition - what seek() returned
+' @local errCode - error() after seek()
+
+    endPosition := flash.seek(HANDLE, position, flash.SK_FILE_START)
+    errCode := flash.error()
+    utils.evaluateSubValue(endPosition, @"setup: seek()", position)
+    utils.evaluateSubStatus(errCode, @"setup: error() after seek()", flash.SUCCESS)
 
 PRI checkStatus(returned, expectedStatus, expectedCode) | errCode
 ' Check the status a call returned and the error() it left.
@@ -1574,7 +1608,8 @@ PRI openAllHandles() | slotIdx, errCode
         heldHandles[slotIdx] := flash.OPEN(@fillFile, flash.FILEMODE_WRITE)
         errCode := flash.error()
         utils.evaluateSubValue(audit.isUsableHandle(heldHandles[slotIdx]), @"open() returned a usable handle", TRUE)
-        utils.evaluateSubValue(isNewHandle(slotIdx), @"handle differs from the handles already held", TRUE)
+        if slotIdx > 0                                  ' the first handle has no handle before it to differ from
+            utils.evaluateSubValue(isNewHandle(slotIdx), @"handle differs from the handles already held", TRUE)
         utils.evaluateSubStatus(errCode, @"error() after open()", flash.SUCCESS)
 
 PRI closeAllHandles() | slotIdx
@@ -1605,11 +1640,10 @@ PRI isNewHandle(slotIdx) : bNew | priorIdx
 ' @local priorIdx - number of the earlier slot being compared
 
     bNew := TRUE
-    if slotIdx > 0
-        priorIdx := -1
-        repeat while ++priorIdx < slotIdx
-            if heldHandles[priorIdx] == heldHandles[slotIdx]
-                bNew := FALSE
+    priorIdx := -1
+    repeat while ++priorIdx < slotIdx
+        if heldHandles[priorIdx] == heldHandles[slotIdx]
+            bNew := FALSE
 
 PRI badHandle(kindIdx) : HANDLE
 ' Give a handle outside the range of handles.

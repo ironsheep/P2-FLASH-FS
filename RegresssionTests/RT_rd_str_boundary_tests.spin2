@@ -20,8 +20,9 @@
   would have filled that byte is read from the file and dropped.
 
   Every expectation is computed by the program from the string it wrote, never taken from the
-  driver.  The last case reports what the driver does for a buffer size of zero without judging it;
-  it runs after every other case, so that whatever it does cannot disturb them.
+  driver.  The last case reads with a buffer size of zero, which reads nothing and is not an error:
+  the count is 0, error() is SUCCESS, the handle stays where it was and no byte of the buffer area
+  is written.  It runs after every other case, so that whatever it does cannot disturb them.
 
   Each string file is the bytes of a seeded pattern, written inside an audit on a freshly formatted
   flash, which proves its blocks and bytes on the flash.  The seed of a string of n characters is
@@ -46,7 +47,6 @@ CON
 
 OBJ
     flash       : "flash_fs"
-    fsck        : "flash_fs_fsck_utility"
     audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
@@ -77,6 +77,7 @@ DAT  ' ---- Files and Buffers ----
 
     fileModel  BYTE    0[FILE_MODEL_BYTES]                         ' what the string file holds
     strBuf      BYTE    0[STR_AREA_BYTES]                           ' receives the string, followed by the guard bytes
+    expectBuf   BYTE    0[BUF_SIZE]                                 ' what the buffer must hold after a read: the characters, then zeros
 
 PUB go() | status, pFailedCall
 '' Run every rd_str boundary test, then show the result.
@@ -105,7 +106,7 @@ PUB go() | status, pFailedCall
         testUnterminatedTail()
         testEmptyString()
         testInvalidHandle()
-        testMeasuredBufSizes()
+        testZeroBufSize()
     else
         utils.showError(pFailedCall, status)
         utils.startTest(@"format() and mount()")        ' a filesystem that did not mount is a failed run
@@ -181,17 +182,18 @@ PRI testInvalidHandle()
     invalidHandleCase(@"rd_str() with a handle below every valid handle", BEFORE_FIRST_HANDLE)
     invalidHandleCase(@"rd_str() with the handle after the last valid handle", utils.FIRST_HANDLE + flash.MAX_FILES_OPEN)
 
-PRI testMeasuredBufSizes() | handle
-' Report what rd_str() does for a buffer size of zero; nothing here is checked.
+PRI testZeroBufSize() | handle
+' Read with a buffer size of zero: nothing is read, nothing is written to the buffer, and it is not an error.
 
 ' Local Variables:
 ' @local handle - handle of the file being read
 
-    utils.startTestGroup(@"buf_size 0, measured")
+    utils.startTestGroup(@"buf_size 0")
     writeStringFile(MEASURE_LEN, TRUE)
     handle := openChecked(@stringFile, flash.FILEMODE_READ, @"open(,r) for the buffer size probes")
-    if handle >= utils.FIRST_HANDLE
-        measureRdStr(handle, @"0", ZERO_BUF_SIZE)
+    utils.startTest(@"rd_str() with buf_size 0 reads nothing and is not an error")
+    if requireHandle(handle)
+        zeroBufSizeCase(handle)
 
     utils.startTest(@"close the file after the buffer size probe")
     if requireHandle(handle)
@@ -230,7 +232,10 @@ PRI stringCase(pTitle, stringLen, bTerminated, bufSize, expectedCount, expectedE
         errorCode := flash.error()
         utils.evaluateSubValue(bytesRead, @"rd_str()", expectedCount)
         utils.evaluateSubStatus(errorCode, @"error() after rd_str()", expectedError)
-        utils.evaluateSubValue(audit.firstMismatch(@fileModel, @strBuf, expectedCount), @"first character that differs", audit.AUDIT_NO_MISMATCH)
+        ' the buffer is cleared first, so its bufSize bytes are the characters and then zeros
+        bytefill(@expectBuf, 0, BUF_SIZE)
+        bytemove(@expectBuf, @fileModel, expectedCount)
+        utils.evaluateSubValue(audit.firstMismatch(@expectBuf, @strBuf, bufSize), @"first byte of the buffer that differs", audit.AUDIT_NO_MISMATCH)
         utils.evaluateSubValue(BYTE[@strBuf][expectedCount], @"terminator after the characters", 0)
         utils.evaluateSubValue(firstNotPoison(bufSize, STR_AREA_BYTES - bufSize), @"first byte past the buffer that was written", audit.AUDIT_NO_MISMATCH)
         expectedNext := expectedNextOffset == AT_END_OF_FILE ? flash.E_END_OF_FILE : BYTE[@fileModel][expectedNextOffset]
@@ -255,28 +260,24 @@ PRI invalidHandleCase(pTitle, badHandle) | bytesRead, errorCode
     utils.evaluateSubStatus(errorCode, @"error() after rd_str()", flash.E_BAD_HANDLE)
     utils.evaluateSubValue(firstNotPoison(0, STR_AREA_BYTES), @"first byte of the buffer area that was written", audit.AUDIT_NO_MISMATCH)
 
-PRI measureRdStr(handle, pSizeText, bufSize) | bytesRead, errorCode, positionAfter, nextByte
-' Call rd_str() with a buffer size and print what it did: no check is made.
+PRI zeroBufSizeCase(handle) | bytesRead, errorCode
+' Call rd_str() with a buffer size of zero, as checks of the running test: it returns 0 with SUCCESS, leaves the handle at the first byte and writes no byte of the buffer area.
 
-' @param handle - handle of the file open for reading, positioned at its first byte
-' @param pSizeText - address of zstring with the buffer size as text
-' @param bufSize - buf_size passed to rd_str()
+' @param handle - handle of the file open for reading
 
 ' Local Variables:
 ' @local bytesRead - value rd_str() returned
 ' @local errorCode - what error() reported after rd_str()
-' @local positionAfter - file offset of the handle after the call
-' @local nextByte - the byte, or the error, rd_byte() returned after the call
 
     bytefill(@strBuf, POISON_BYTE, STR_AREA_BYTES)
-    flash.seek(handle, 0, flash.SK_FILE_START)
-    DEBUG("* measure: calling rd_str() with buf_size ", zstr_(pSizeText))
-    bytesRead := flash.rd_str(handle, @strBuf, bufSize)
+    utils.evaluateSubValue(flash.seek(handle, FILE_START, flash.SK_FILE_START), @"seek() to the first byte", FILE_START)
+    bytesRead := flash.rd_str(handle, @strBuf, ZERO_BUF_SIZE)
     errorCode := flash.error()
-    positionAfter := flash.seek(handle, 0, flash.SK_CURRENT_POSN)
-    nextByte := flash.rd_byte(handle)
-    DEBUG("* measure: buf_size ", zstr_(pSizeText), " returned ", sdec_(bytesRead), ", error() ", sdec_(errorCode), " ", zstr_(flash.string_for_error(errorCode)), ", position after ", sdec_(positionAfter), ", next rd_byte() ", sdec_(nextByte))
-    DEBUG("* measure: buf_size ", zstr_(pSizeText), " buffer starts ", uhex_byte_(BYTE[@strBuf][0]), " ", uhex_byte_(BYTE[@strBuf][1]), " ", uhex_byte_(BYTE[@strBuf][2]), " ", uhex_byte_(BYTE[@strBuf][3]), ", first byte of the buffer area written ", sdec_(firstNotPoison(0, STR_AREA_BYTES)))
+    utils.evaluateSubValue(bytesRead, @"rd_str() with buf_size 0", 0)
+    utils.evaluateSubStatus(errorCode, @"error() after rd_str() with buf_size 0", flash.SUCCESS)
+    utils.evaluateSubValue(flash.seek(handle, 0, flash.SK_CURRENT_POSN), @"position after rd_str() with buf_size 0", FILE_START)
+    utils.evaluateSubValue(flash.rd_byte(handle), @"rd_byte() after rd_str() with buf_size 0", BYTE[@fileModel][FILE_START])
+    utils.evaluateSubValue(firstNotPoison(0, STR_AREA_BYTES), @"first byte of the buffer area that was written", audit.AUDIT_NO_MISMATCH)
 
 PRI stringSeed(stringLen) : seed
 ' Give the seed whose pattern has its first zero byte at an offset: the stringLen bytes before it are never zero.
@@ -305,17 +306,22 @@ PRI writeStringFile(stringLen, bTerminated) | seed, fileBytes, bWritten
     bWritten := audit.auditedWrite(@stringFile, fileBytes, seed)
     utils.evaluateSubValue(bWritten, @"the string file is written, and the audit passes", TRUE)
 
-PRI openChecked(pFilename, mode, pMessage) : handle
-' Open a file as a test that passes when open() returned a usable handle.
+PRI openChecked(pFilename, mode, pMessage) : handle | status
+' Open a file as a test that passes when open() returned a usable handle, and a test that passes when error() then held SUCCESS.
 
 ' @param pFilename - address of zstring with the file name
 ' @param mode - open mode
 ' @param pMessage - address of zstring naming the test
 ' @returns handle - handle from open(), or a negative error code
 
+' Local Variables:
+' @local status - what error() held after the open
+
     utils.startTest(pMessage)
-    handle, _ := utils.openWaitOnHandle(pFilename, mode)
+    handle, status := utils.openWaitOnHandle(pFilename, mode)
     utils.evaluateHandle(handle, pMessage)
+    utils.startTest(@"error() after the open")
+    utils.evaluateResultNegError(status, flash.SUCCESS)
 
 PRI requireHandle(handle) : bUsable
 ' Tell whether open() returned a handle; when it did not, record that as a failed check of the running test.

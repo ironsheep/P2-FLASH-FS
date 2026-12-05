@@ -73,7 +73,6 @@ CON
 
 OBJ
     flash       : "flash_fs"
-    fsck        : "flash_fs_fsck_utility"
     audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
@@ -477,11 +476,11 @@ PRI writeStreamCase() | handle, status, callIdx, startOffset, endOffset, spanLen
 PRI streamFailures() : failCount | handle, status, fileOffset, chunkLen, readCount
 ' Read the write stream file back in chunks and count the chunks that differ from its pattern.
 
-' @returns failCount - chunks that were short or differed, one more when the file did not open
+' @returns failCount - chunks that were short or differed, one more when the file did not open or its close failed
 
 ' Local Variables:
 ' @local handle - handle of the stream file
-' @local status - status of the open
+' @local status - status of the open and of the close
 ' @local fileOffset - file offset of the chunk being read
 ' @local chunkLen - bytes of the chunk
 ' @local readCount - what read() returned
@@ -503,7 +502,9 @@ PRI streamFailures() : failCount | handle, status, fileOffset, chunkLen, readCou
             if audit.firstMismatch(@chunkBuf, @readBuf, chunkLen) <> audit.AUDIT_NO_MISMATCH
                 failCount++
             fileOffset += chunkLen
-        utils.closeHandle(handle)
+        status := utils.closeHandle(handle)
+        if status <> flash.SUCCESS
+            failCount++
 
 PRI rmwOffset(sampleIdx) : fileOffset
 ' Give the file offset a read/write sample starts at: a sampled offset of the first body block, or, for the sample after them all, just before the end of the full last block.
@@ -588,19 +589,22 @@ PRI rmwSample(handle, sampleIdx) : bSampleGood | fileOffset, byteCount, bWritten
     bEnd := audit.auditEnd()
     bSampleGood := bEnd AND bWritten AND flushStatus == flash.SUCCESS AND readBackSpan(handle, fileOffset, byteCount) == flash.SUCCESS
 
-PRI readBackSpan(handle, fileOffset, byteCount) : status | readCount
+PRI readBackSpan(handle, fileOffset, byteCount) : status | endPosition, readCount
 ' Seek to a file offset through an r+ handle and read the bytes of the sweep model there.
 
 ' @param handle - handle of the boundary sweep file, open r+
 ' @param fileOffset - file offset of the first byte to read
 ' @param byteCount - bytes to read, no more than SWEEP_READ_BYTES
-' @returns status - SUCCESS when every byte was read as the model has it, the first code a call left in error(), or E_SHORT_TRANSER for a short count or a byte that differs
+' @returns status - SUCCESS when the seek returned the offset and every byte was read as the model has it, the first code a call left in error(), or E_SHORT_TRANSER for a seek to another position, a short count or a byte that differs
 
 ' Local Variables:
+' @local endPosition - what seek() returned
 ' @local readCount - what read() returned
 
-    flash.seek(handle, fileOffset, flash.SK_FILE_START)
+    endPosition := flash.seek(handle, fileOffset, flash.SK_FILE_START)
     status := flash.error()
+    if status == flash.SUCCESS AND endPosition <> fileOffset
+        status := flash.E_SHORT_TRANSER
     if status == flash.SUCCESS
         bytefill(@sweepRead, POISON_BYTE, byteCount)
         readCount := flash.read(handle, @sweepRead, byteCount)
@@ -614,11 +618,11 @@ PRI sweepFileFailures(byteCount) : failCount | handle, status, fileOffset, piece
 ' Read the boundary sweep file back through a new read handle and count the pieces that differ from the sweep model.
 
 ' @param byteCount - bytes the file should hold
-' @returns failCount - pieces that were short or differed, one more when the file did not open
+' @returns failCount - pieces that were short or differed, one more when the file did not open or its close failed
 
 ' Local Variables:
 ' @local handle - handle of the boundary sweep file
-' @local status - status of the open
+' @local status - status of the open and of the close
 ' @local fileOffset - file offset of the piece being read
 ' @local pieceLen - bytes of the piece
 ' @local readCount - what read() returned
@@ -639,7 +643,9 @@ PRI sweepFileFailures(byteCount) : failCount | handle, status, fileOffset, piece
             if audit.firstMismatch(@sweepModel + fileOffset, @sweepRead, pieceLen) <> audit.AUDIT_NO_MISMATCH
                 failCount++
             fileOffset += pieceLen
-        utils.closeHandle(handle)
+        status := utils.closeHandle(handle)
+        if status <> flash.SUCCESS
+            failCount++
 
 PRI writeSweepFile() | bWritten
 ' On a freshly formatted flash, write the sweep file in chunks inside an audit that expects it new, as one test.
@@ -655,7 +661,7 @@ PRI writeSweepFile() | bWritten
     utils.evaluateSubValue(bWritten, @"the sweep file is written, and the audit passes", TRUE)
     utils.evaluateSubValue(flash.file_size(@sweepFile), @"file_size()", SWEEP_BYTES)
 
-PRI sweepCase(pTitle, mode) | handle, status, offsetIdx, seekError, readCount, readError, failCount, firstFailIdx
+PRI sweepCase(pTitle, mode) | handle, status, offsetIdx, endPosition, seekError, readCount, readError, failCount, firstFailIdx
 ' Open the sweep file in a read mode and, for every offset of the first body block, seek there and read across into the second body block, as one test.
 
 ' @param pTitle - address of zstring naming the test
@@ -665,6 +671,7 @@ PRI sweepCase(pTitle, mode) | handle, status, offsetIdx, seekError, readCount, r
 ' @local handle - handle of the sweep file
 ' @local status - status of the open and the close
 ' @local offsetIdx - offset in the first body block the read starts at
+' @local endPosition - what seek() returned
 ' @local seekError - error() after the seek
 ' @local readCount - what read() returned
 ' @local readError - error() after the read
@@ -679,18 +686,18 @@ PRI sweepCase(pTitle, mode) | handle, status, offsetIdx, seekError, readCount, r
     utils.evaluateSubStatus(status, @"open()", flash.SUCCESS)
     if status == flash.SUCCESS
         repeat SWEEP_OFFSETS with offsetIdx
-            flash.seek(handle, SWEEP_START + offsetIdx, flash.SK_FILE_START)
+            endPosition := flash.seek(handle, SWEEP_START + offsetIdx, flash.SK_FILE_START)
             seekError := flash.error()
             bytefill(@sweepRead, POISON_BYTE, SWEEP_READ_BYTES)
             readCount := flash.read(handle, @sweepRead, SWEEP_READ_BYTES)
             readError := flash.error()
-            if seekError <> flash.SUCCESS OR readError <> flash.SUCCESS OR readCount <> SWEEP_READ_BYTES
+            if endPosition <> SWEEP_START + offsetIdx OR seekError <> flash.SUCCESS OR readError <> flash.SUCCESS OR readCount <> SWEEP_READ_BYTES
                 failCount++
             elseif audit.firstMismatch(@sweepModel + SWEEP_START + offsetIdx, @sweepRead, SWEEP_READ_BYTES) <> audit.AUDIT_NO_MISMATCH
                 failCount++
             if failCount <> NO_FAILURES AND firstFailIdx == NO_FIRST_FAIL
                 firstFailIdx := offsetIdx
-                DEBUG("  first failing offset ", udec_(offsetIdx), ": seek error ", sdec_(seekError), ", read ", sdec_(readCount), ", read error ", sdec_(readError))
+                DEBUG("  first failing offset ", udec_(offsetIdx), ": seek returned ", sdec_(endPosition), ", seek error ", sdec_(seekError), ", read ", sdec_(readCount), ", read error ", sdec_(readError))
         status := utils.closeHandle(handle)
         utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
     utils.evaluateSubValue(failCount, @"offsets whose read did not return the bytes written", NO_FAILURES)

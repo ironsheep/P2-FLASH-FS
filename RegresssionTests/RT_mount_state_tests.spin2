@@ -221,6 +221,7 @@ DAT  ' ---- Worker Flags and Stacks ----
     raceCalling     LONG    FALSE[MAX_WORKERS]                      ' set by each lock waiter just before it calls its locked method
     raceDone        LONG    FALSE[MAX_WORKERS]                      ' set by each worker once its call returned
     raceStatus      LONG    NO_STATUS[MAX_WORKERS]                  ' what each worker's call returned, or the error() a lock waiter's call left
+    raceReturned    LONG    NO_STATUS[MAX_WORKERS]                  ' what each lock waiter's call returned: for stats(), its first value
     raceCogs        LONG    NO_COG[MAX_WORKERS]                     ' cog of each worker, or NO_COG when it did not start
     raceHeadAddr    LONG    0                                       ' head block of the file whose table entry the sampler reads
     crcHeadAddr     LONG    0                                       ' the one block of the file the can_mount() case corrupts
@@ -247,6 +248,8 @@ DAT  ' ---- Opener Flags ----
     openerNotMounted    LONG                    0                   ' of those, the calls that returned E_NOT_MOUNTED
     openerHalf          LONG                    0                   ' of those, the calls that returned anything but E_NOT_MOUNTED or E_FILE_NOT_FOUND
     openerHalfValue     LONG                    0                   ' what the last of those calls returned
+    openerBadClose      LONG                    0                   ' close() calls of the opener that returned neither SUCCESS nor E_BAD_HANDLE
+    openerCloseValue    LONG                    0                   ' what the last of those calls returned
 
 DAT  ' ---- Files and Buffers ----
 
@@ -350,10 +353,11 @@ PRI testNoFreeLock() | takenCount, startedCount, readyCount, doneCount, workerId
         takenCount--
         LOCKRET(heldLocks[takenCount])                                          ' one hub lock is free again
     utils.evaluateSubValue(retryCog <> NO_COG, @"a cog none of the first workers ran on is free", TRUE)
-    startedCount := doneCount := 0
+    startedCount := readyCount := doneCount := 0
     if retryCog <> NO_COG
         startedCount, readyCount, doneCount, _, _ := runMountWorkers(SOLO_WORKERS, retryCog)
     utils.evaluateSubValue(startedCount, @"worker cogs started", SOLO_WORKERS)
+    utils.evaluateSubValue(readyCount, @"workers waiting when released", SOLO_WORKERS)
     utils.evaluateSubValue(doneCount, @"mount() calls that returned before the time limit", SOLO_WORKERS)
     utils.evaluateSubStatus(raceStatus[0], @"mount() of the worker once a hub lock is free", flash.SUCCESS)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the worker's mount()", TRUE)
@@ -377,9 +381,8 @@ PRI repeatNoFreeLock() | roundIdx, status
         DEBUG("* election round ", udec_(roundIdx + 1), " of ", udec_(ELECTION_ROUND_COUNT))
         testNoFreeLock()
         utils.startTest(@"the round ends unmounted, with the election as at power-up")
-        if flash.mounted()                              ' a round whose worker did not return left the filesystem unmounted
-            status := flash.unmount()
-            utils.evaluateSubStatus(status, @"unmount() after the round", flash.SUCCESS)
+        status := flash.unmount()                       ' the round's last worker mounted the filesystem: a round whose worker did not return fails here too
+        utils.evaluateSubStatus(status, @"unmount() after the round", flash.SUCCESS)
         status := flash.TEST_resetElection()
         utils.evaluateSubStatus(status, @"TEST_resetElection() after the unmount", flash.SUCCESS)
 
@@ -584,7 +587,7 @@ PRI repairCrcBlock() | status, bCanMount
 ' mount() cancels the block whose CRC does not match and reports it, audited across it, then a further can_mount() is TRUE, as one test.
 
 ' Local Variables:
-' @local status - what auditBeginFaulted() and unmount() returned
+' @local status - what unmount() returned
 ' @local bCanMount - what can_mount() returned
 
     utils.startTest(@"mount() removes the block, audited across it, then can_mount() is TRUE")
@@ -592,8 +595,7 @@ PRI repairCrcBlock() | status, bCanMount
     if bCrcSetUp
         audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
         audit.addExpect(fsck.V2_BLOCK_CRC, crcHeadAddr)             ' the one violation: the block of the one-block file, whose head it is
-        status := audit.auditBeginFaulted()
-        utils.evaluateSubStatus(status, @"auditBeginFaulted()", flash.SUCCESS)
+        audit.auditBeginFaulted()
         utils.evaluateSubValue(audit.expectViolations(), @"check() finds exactly the damage", TRUE)
         audit.expectStateRepairs()
         mountAndCheck(flash.E_BAD_BLOCKS_REMOVED)       ' a block whose CRC does not match is cancelled and reported
@@ -648,7 +650,8 @@ PRI poolModeCase(modeIdx) | slotIdx, status
         setPoolName(slotIdx)
         heldHandles[slotIdx] := openPoolMode(@poolFile, modeIdx)
         utils.evaluateSubValue(audit.isUsableHandle(heldHandles[slotIdx]), @"the open returned a usable handle", TRUE)
-        utils.evaluateSubValue(isNewHandle(slotIdx), @"the handle differs from the handles already held", TRUE)
+        if slotIdx > 0                                  ' the first handle has no handle before it to differ from
+            utils.evaluateSubValue(isNewHandle(slotIdx), @"the handle differs from the handles already held", TRUE)
     repeat flash.MAX_FILES_OPEN with slotIdx
         status := utils.closeHandle(heldHandles[slotIdx])
         utils.evaluateSubStatus(status, @"close() gives the handle back", flash.SUCCESS)
@@ -674,7 +677,8 @@ PRI poolRefillCase() | slotIdx, handle, status
         setPoolName(slotIdx)
         heldHandles[slotIdx] := flash.open(@poolFile, flash.FILEMODE_APPEND)
         utils.evaluateSubValue(audit.isUsableHandle(heldHandles[slotIdx]), @"open(,a) returned a usable handle", TRUE)
-        utils.evaluateSubValue(isNewHandle(slotIdx), @"the handle differs from the handles already held", TRUE)
+        if slotIdx > 0                                  ' the first handle has no handle before it to differ from
+            utils.evaluateSubValue(isNewHandle(slotIdx), @"the handle differs from the handles already held", TRUE)
     handle := flash.open(@spareFile, flash.FILEMODE_APPEND)                     ' every handle is in use, so this open finds none
     utils.evaluateSubStatus(handle, @"open(,a) with every handle in use", flash.E_NO_HANDLE)
     repeat flash.MAX_FILES_OPEN with slotIdx
@@ -984,20 +988,18 @@ PRI firstFreeBlock() : blockAddr | scanAddr
             blockAddr := scanAddr
             quit
 
-PRI reuseSlot(reuseKind) | status, bFillers, handle, bDone, closeStatus
+PRI reuseSlot(reuseKind) | bFillers, handle, bDone, closeStatus
 ' Inside an audit, hold the filler handles open, take the dropped handle's slot with the open of one kind, use it and close it, and declare the one change the use makes.
 
 ' @param reuseKind - how the open uses the slot, one of the REUSE_ values
 
 ' Local Variables:
-' @local status - what auditBegin() returned
 ' @local bFillers - TRUE when the filler files are open
 ' @local handle - what the open returned
 ' @local bDone - TRUE when the bytes were written and the handle closed
 ' @local closeStatus - what close() of the handle returned
 
-    status := audit.auditBegin()
-    utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+    audit.auditBegin()
     bFillers := openFillers()
     utils.evaluateSubValue(bFillers, @"the filler files are open in the slots before the last", TRUE)
     case reuseKind
@@ -1116,12 +1118,13 @@ PRI raceCase() | status, startedCount, readyCount, doneCount, bLeftAfterFirst, w
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the workers' mount()", TRUE)
     joinCheck(doneCount == RACE_WORKERS)                ' the loser of the race refused nothing and changed nothing: the flash is as it was
 
-PRI testUnmountWithWaiters() | status, startedCount, callingCount, unmountStatus, doneCount, workerIdx
-' unmount() while every other cog waits for the lock in a different locked method: each waiter returns E_NOT_MOUNTED.
+PRI testUnmountWithWaiters() | status, startedCount, readyCount, callingCount, unmountStatus, doneCount, workerIdx
+' unmount() while every other cog waits for the lock in a different locked method: each waiter's call is refused with E_NOT_MOUNTED, which it returns in the way flash_fs.txt gives its return style.
 
 ' Local Variables:
 ' @local status - what the lock hook returned
 ' @local startedCount - waiter cogs that started
+' @local readyCount - waiters that were waiting when the main cog released them
 ' @local callingCount - waiters that had called their locked method before the unmount
 ' @local unmountStatus - what unmount() returned
 ' @local doneCount - waiters whose call returned before the time limit
@@ -1133,14 +1136,17 @@ PRI testUnmountWithWaiters() | status, startedCount, callingCount, unmountStatus
     audit.auditBegin()                                  ' the flash is audited before the lock is taken and after every waiter has returned
     status := flash.TEST_holdLock()                     ' the main cog holds the lock, so each waiter's call stops at it
     utils.evaluateSubStatus(status, @"the main cog takes the driver's lock", flash.SUCCESS)
-    startedCount, callingCount, unmountStatus, doneCount := runLockWaiters()
+    startedCount, readyCount, callingCount, unmountStatus, doneCount := runLockWaiters()
     utils.evaluateSubValue(startedCount, @"waiter cogs started", LOCK_WAITERS)
+    utils.evaluateSubValue(readyCount, @"waiters waiting when released", LOCK_WAITERS)
     utils.evaluateSubValue(callingCount, @"waiters that called before the unmount", LOCK_WAITERS)
     utils.evaluateSubStatus(unmountStatus, @"unmount() from the main cog", flash.SUCCESS)
     utils.evaluateSubValue(doneCount, @"waiter calls that returned before the time limit", LOCK_WAITERS)
     repeat LOCK_WAITERS with workerIdx
         ' the unmount ran while the waiter was at the lock, so the waiter finds the filesystem not mounted once it has the lock
         utils.evaluateSubStatus(raceStatus[workerIdx], @"error() a waiter's call left", flash.E_NOT_MOUNTED)
+        ' exists() answers FALSE; every other call, and the first value of stats(), is the code in place of its result
+        utils.evaluateSubValue(raceReturned[workerIdx], @"what a waiter's call returned", workerIdx == WAIT_EXISTS ? FALSE : flash.E_NOT_MOUNTED)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the waiters returned", FALSE)
     mountAndCheck(flash.SUCCESS)
     joinCheck(doneCount == LOCK_WAITERS)                ' each waiter's call was refused with E_NOT_MOUNTED and changed nothing
@@ -1157,7 +1163,7 @@ PRI testFormatWhileOpening() | roundIdx, bEnded
     utils.startTest(@"open() begun while format() runs returns only E_NOT_MOUNTED or the answer of the formatted filesystem")
     openerPhase := PHASE_BEFORE
     openerPause := openerPaused := openerArmed := openerSawAfter := openerStop := openerDone := FALSE
-    openerOpened := openerJudged := openerNotMounted := openerHalf := openerHalfValue := 0
+    openerOpened := openerJudged := openerNotMounted := openerHalf := openerHalfValue := openerBadClose := openerCloseValue := 0
     resetWorkerFlags()
     raceCogs[0] := cogspin(NEWCOG, openerWorker(), @workerStacks[0])
     utils.evaluateSubValue(raceCogs[0] >= 0, @"the opener cog started", TRUE)
@@ -1179,6 +1185,11 @@ PRI testFormatWhileOpening() | roundIdx, bEnded
     utils.evaluateSubValue(openerHalf, @"open() calls during a format that returned neither E_NOT_MOUNTED nor E_FILE_NOT_FOUND", 0)
     if openerHalf > 0
         DEBUG("* the last such open() returned ", sdec_(openerHalfValue))
+    ' a handle the opener was given is open until its close(), which returns SUCCESS, or was freed by a format that ran
+    ' between the two calls, and its close() then returns E_BAD_HANDLE; no other code is a close() of a mounted filesystem
+    utils.evaluateSubValue(openerBadClose, @"close() calls of the opener that returned neither SUCCESS nor E_BAD_HANDLE", 0)
+    if openerBadClose > 0
+        DEBUG("* the last such close() returned ", sdec_(openerCloseValue))
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the last format", TRUE)
 
     ' the opener has returned: the flash is read at the join, never while it runs. format() erases every block and the format
@@ -1305,11 +1316,12 @@ PRI mountWorker(workerIdx)
     raceStatus[workerIdx] := flash.MOUNT()
     raceDone[workerIdx] := TRUE
 
-PRI runLockWaiters() : startedCount, callingCount, unmountStatus, doneCount | workerIdx
+PRI runLockWaiters() : startedCount, readyCount, callingCount, unmountStatus, doneCount | workerIdx
 ' Start a lock waiter in every other cog, release them, and once each has called its locked method, which stops at the lock the
 ' main cog holds, call unmount(); then wait until every waiter has returned or the time limit has passed, and stop the rest.
 
 ' @returns startedCount - waiter cogs that started
+' @returns readyCount - waiters that were waiting when the main cog released them
 ' @returns callingCount - waiters that had called their locked method before the unmount
 ' @returns unmountStatus - what unmount() returned
 ' @returns doneCount - waiters whose call returned before the time limit
@@ -1326,8 +1338,8 @@ PRI runLockWaiters() : startedCount, callingCount, unmountStatus, doneCount | wo
         else
             raceCogs[workerIdx] := NO_COG
 
-    waitForFlags(@raceReady, LOCK_WAITERS, startedCount, WORKER_START_MS)
-    raceStart := TRUE                                   ' every waiting waiter leaves its wait within one pass of its loop
+    readyCount := waitForFlags(@raceReady, LOCK_WAITERS, startedCount, WORKER_START_MS)
+    raceStart := TRUE                                  ' every waiting waiter leaves its wait within one pass of its loop
     callingCount := waitForFlags(@raceCalling, LOCK_WAITERS, startedCount, WORKER_START_MS)
     waitms(WAITER_SETTLE_MS)                            ' each waiter that called has passed the check made before the lock
 
@@ -1335,32 +1347,38 @@ PRI runLockWaiters() : startedCount, callingCount, unmountStatus, doneCount | wo
     doneCount := waitForFlags(@raceDone, LOCK_WAITERS, startedCount, WORKER_WAIT_MS)
     stopUnfinished(LOCK_WAITERS)
 
-PRI lockWaiter(workerIdx)
-' Run in its own cog: report ready, wait for the main cog's release, call this waiter's locked method, and record the error() it left.
+PRI lockWaiter(workerIdx) | returned
+' Run in its own cog: report ready, wait for the main cog's release, call this waiter's locked method, and record what it returned and the error() it left.
 
 ' @param workerIdx - number of this waiter, the index of its flags and one of the WAIT_ values
+
+' Local Variables:
+' @local returned - what the call returned: for stats(), its first value
 
     raceReady[workerIdx] := TRUE
     repeat until raceStart
     raceCalling[workerIdx] := TRUE
     case workerIdx
-        WAIT_FILE_SIZE: flash.file_size(@missingFile)
-        WAIT_SIZE_UNUSED: flash.file_size_unused(@missingFile)
-        WAIT_EXISTS: flash.exists(@missingFile)
-        WAIT_STATS: flash.stats()
-        WAIT_OPEN: flash.open(@missingFile, flash.FILEMODE_READ)
-        WAIT_DIRECTORY: flash.directory(@dirBlockId, @dirName, @dirFileSize)
-        other: flash.delete(@missingFile)
+        WAIT_FILE_SIZE: returned := flash.file_size(@missingFile)
+        WAIT_SIZE_UNUSED: returned := flash.file_size_unused(@missingFile)
+        WAIT_EXISTS: returned := flash.exists(@missingFile)
+        WAIT_STATS: returned, _, _ := flash.stats()
+        WAIT_OPEN: returned := flash.open(@missingFile, flash.FILEMODE_READ)
+        WAIT_DIRECTORY: returned := flash.directory(@dirBlockId, @dirName, @dirFileSize)
+        other: returned := flash.delete(@missingFile)
     raceStatus[workerIdx] := flash.error()              ' each of these calls leaves its status in the calling cog's error()
+    raceReturned[workerIdx] := returned
     raceDone[workerIdx] := TRUE
 
-PRI openerWorker() | callPhase, handle
+PRI openerWorker() | callPhase, handle, closeStatus
 ' Run in its own cog: call open() of the format file over and over until told to stop, and record what each call
-' begun during PHASE_FORMATTING returned; between two calls, wait while the main cog holds the opener.
+' begun during PHASE_FORMATTING returned, and each close() that returned a code a close() of a handle open() gave cannot
+' return; between two calls, wait while the main cog holds the opener.
 
 ' Local Variables:
 ' @local callPhase - what the main cog said about the format when the call began
 ' @local handle - what open() returned
+' @local closeStatus - what close() of a handle open() gave returned
 
     repeat until openerStop
         if openerPause
@@ -1373,7 +1391,10 @@ PRI openerWorker() | callPhase, handle
                 openerArmed := TRUE
             handle := flash.open(@formatFile, flash.FILEMODE_READ)
             if audit.isUsableHandle(handle)
-                flash.close(handle)                     ' a format abandons the handle, so this close may find it free already
+                closeStatus := flash.close(handle)      ' a format abandons the handle, so this close may find it free already
+                if closeStatus <> flash.SUCCESS AND closeStatus <> flash.E_BAD_HANDLE
+                    openerBadClose++
+                    openerCloseValue := closeStatus
             if callPhase == PHASE_FORMATTING
                 openerJudged++
                 if handle == flash.E_NOT_MOUNTED
@@ -1399,6 +1420,7 @@ PRI resetWorkerFlags() | workerIdx
         raceCalling[workerIdx] := FALSE
         raceDone[workerIdx] := FALSE
         raceStatus[workerIdx] := NO_STATUS
+        raceReturned[workerIdx] := NO_STATUS
         raceCogs[workerIdx] := NO_COG
 
 PRI waitForFlags(pFlags, flagCount, wantCount, limitMs) : setCount | waitLimit
@@ -1569,11 +1591,10 @@ PRI isNewHandle(slotIdx) : bNew | priorIdx
 ' @local priorIdx - number of the earlier slot being compared
 
     bNew := TRUE
-    if slotIdx > 0
-        priorIdx := -1
-        repeat while ++priorIdx < slotIdx
-            if heldHandles[priorIdx] == heldHandles[slotIdx]
-                bNew := FALSE
+    priorIdx := -1
+    repeat while ++priorIdx < slotIdx
+        if heldHandles[priorIdx] == heldHandles[slotIdx]
+            bNew := FALSE
 
 PRI writeNewFile(pFilename, pBuffer, byteCount) : bWritten | handle, writeCount, status
 ' Write bytes to a file opened with "w" and close it.
@@ -1595,17 +1616,18 @@ PRI writeNewFile(pFilename, pBuffer, byteCount) : bWritten | handle, writeCount,
         status := utils.closeHandle(handle)
         bWritten := writeCount == byteCount AND status == flash.SUCCESS
 
-PRI fileHolds(pFilename, byteCount) : bHolds | handle, readCount, byteIdx
-' Read a whole file and tell whether it holds the bytes of the expected-content buffer, and nothing more.
+PRI fileHolds(pFilename, byteCount) : bHolds | handle, readCount, byteIdx, status
+' Read a whole file and tell whether it holds the bytes of the expected-content buffer, and nothing more, and whether its close() succeeded.
 
 ' @param pFilename - address of zstring with the file name
 ' @param byteCount - bytes the file must hold
-' @returns bHolds - TRUE when the size and every byte match
+' @returns bHolds - TRUE when the size and every byte match and close() returned SUCCESS
 
 ' Local Variables:
 ' @local handle - handle of the file
 ' @local readCount - what read() returned
 ' @local byteIdx - offset of the byte being compared
+' @local status - what close() returned
 
     bHolds := FALSE
     if flash.file_size(pFilename) == byteCount
@@ -1613,8 +1635,10 @@ PRI fileHolds(pFilename, byteCount) : bHolds | handle, readCount, byteIdx
         handle := flash.open(pFilename, flash.FILEMODE_READ)
         if audit.isUsableHandle(handle)
             readCount := flash.read(handle, @readBuf, byteCount)
-            utils.closeHandle(handle)
-            bHolds := readCount == byteCount
+            status := utils.closeHandle(handle)
+            if status <> flash.SUCCESS
+                utils.showError(@"close() of the file read back", status)
+            bHolds := readCount == byteCount AND status == flash.SUCCESS
             byteIdx := -1
             repeat while ++byteIdx < byteCount
                 if readBuf[byteIdx] <> expectBuf[byteIdx]

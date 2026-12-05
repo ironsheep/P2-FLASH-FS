@@ -10,7 +10,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 03 DEC 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
 
@@ -352,7 +352,7 @@ PRI threeFilesStep() | status
     bSetUp := bSetUp and status == flash.SUCCESS
     bFaultGroup := FALSE
 
-PRI plantStep(caseIdx) | keepHead, targetHead, targetBody, smallHead
+PRI plantStep(caseIdx) | keepHead, targetHead, targetBody, smallHead, chainFirstLong
 ' Plant one state raw beside the three files, set what the later steps expect of it, and read it back, as one test.
 
 ' @param caseIdx - the state: one of the PLANT_ values
@@ -362,6 +362,7 @@ PRI plantStep(caseIdx) | keepHead, targetHead, targetBody, smallHead
 ' @local targetHead - the target file's head
 ' @local targetBody - the target file's body block
 ' @local smallHead - the one-block file's block
+' @local chainFirstLong - the first long of the first block of the unreached chain, as planted
 
     utils.startTest(@"plant the state raw, its block CRC computed here, and read it back")
     audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
@@ -402,6 +403,7 @@ PRI plantStep(caseIdx) | keepHead, targetHead, targetBody, smallHead
                 LONG[pPlant][0] := (LONG[pPlant][0] & !audit.FORMAT_TYPE_MORE) | audit.FORMAT_TYPE_BODY_MORE
                 audit.sealActive(audit.FORMAT_LIFE_FIRST)
                 audit.plantAt(plantAddr)
+                chainFirstLong := LONG[pPlant][0]                   ' the image is built again for the second block
                 audit.copyBlock(targetBody)
                 setIdField(CHAIN_ID)
                 audit.sealActive(audit.FORMAT_LIFE_FIRST)
@@ -447,7 +449,10 @@ PRI plantStep(caseIdx) | keepHead, targetHead, targetBody, smallHead
         utils.evaluateSubValue(audit.plantErrorCount(), @"every block planted raw", NO_ERRORS)
         if caseIdx == PLANT_CRC
             utils.evaluateSubValue(audit.rawFirstLong(smallHead) & RESERVED_LOW_BIT, @"the reserved bit reads cleared", NO_BITS)
-        elseif caseIdx <> PLANT_CHAIN
+        elseif caseIdx == PLANT_CHAIN
+            utils.evaluateSubValue(audit.rawFirstLong(plantAddr), @"the first planted block of the chain reads back", chainFirstLong)
+            utils.evaluateSubValue(audit.rawFirstLong(plantAddr2), @"the second planted block of the chain reads back", LONG[pPlant][0])
+        else
             utils.evaluateSubValue(audit.rawFirstLong(plantAddr), @"the planted block reads back", LONG[pPlant][0])
         bPlanted := audit.plantErrorCount() == NO_ERRORS
     audit.auditForget()                                                     ' the plant changed the flash outside any audit
@@ -477,24 +482,22 @@ PRI reportStep() | digestBefore, bAnswer, errCode
         if countedCheck(TRUE)
             utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after can_mount(): flash_digest() unchanged", digestBefore)
 
-PRI repairStep() | status, mountStatus
-' Audit the recovering mount() with auditBeginFaulted(): one expectRepair() for each expected violation and fork body, every kept file unchanged, the status expected; then check the kept files' data, as one test.
+PRI repairStep() | mountStatus
+' Audit the recovering mount() with auditBeginFaulted(): one expectRepair() for each expected violation and fork body, every kept file unchanged, the status expected and the filesystem mounted; then check the kept files' data, as one test. A state that was not made is a failure recorded here: no mount is made over it, and groupEndStep() mounts.
 
 ' Local Variables:
-' @local status - what auditBeginFaulted() returned
 ' @local mountStatus - what mount() returned
 
     utils.startTest(@"the recovering mount() repairs exactly what the repair table says, audited across it, and every kept file is whole")
+    utils.evaluateSubValue(bPlanted, @"the state was made", TRUE)
     if bPlanted
-        status := audit.auditBeginFaulted()
-        utils.evaluateSubStatus(status, @"auditBeginFaulted()", flash.SUCCESS)
+        audit.auditBeginFaulted()
         declareRepairs()
         mountStatus := flash.mount()
         utils.evaluateSubStatus(mountStatus, @"mount()", audit.expectedMountStatus())
         utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): exactly those blocks cancelled, nothing else changed", TRUE)
+        utils.evaluateSubValue(flash.mounted(), @"mounted() after the mount()", TRUE)
         checkKeptData()
-    if flash.mounted() == FALSE
-        flash.mount()
     audit.auditForget()                                                     ' a mount() above that failed its audit may have changed the flash
 
 PRI declareRepairs() | entryIdx
@@ -581,7 +584,7 @@ PRI testMovedNewHead() | status, headAddr, bWritten
 ' create_file() with one free block named for its allocations: its head is written there, inactive, and each body allocation picks another block; the file must be whole, audited, and survive an unmount and a mount.
 
 ' Local Variables:
-' @local status - what auditBegin() and create_file() returned
+' @local status - what steerTo() and create_file() returned
 ' @local headAddr - the new file's head
 ' @local bWritten - TRUE when the flash was formatted
 
@@ -590,9 +593,9 @@ PRI testMovedNewHead() | status, headAddr, bWritten
     bWritten := countedFormat()
     if bWritten
         namedAddr := audit.pickTableFree()
-        status := audit.auditBegin()
-        utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
-        audit.steerTo(namedAddr)
+        audit.auditBegin()
+        status := audit.steerTo(namedAddr)
+        utils.evaluateSubStatus(status, @"steerTo(): a free block named for the allocations", flash.SUCCESS)
         ' the head is written to the named block, still inactive, so each body allocation takes another block
         status := flash.create_file(@movedName, MOVED_FILL, MOVED_BYTES)
         audit.unsteer()
@@ -774,7 +777,7 @@ PRI openWriter(path) : bReady | status, bWritten, position
 ' @returns bReady - TRUE when the writer is open as the path needs
 
 ' Local Variables:
-' @local status - what the audit's begin, flush() or seek() returned
+' @local status - what steerTo() or flush() returned
 ' @local bWritten - TRUE when the bytes were written
 ' @local position - what seek() returned
 
@@ -784,8 +787,8 @@ PRI openWriter(path) : bReady | status, bWritten, position
             writerHndl := flash.open(@writerName, flash.FILEMODE_WRITE)
             if audit.isUsableHandle(writerHndl)
                 forkHead := audit.pickTableFree()
-                status := audit.auditBegin()
-                audit.steerTo(forkHead)
+                audit.auditBegin()
+                status := audit.steerTo(forkHead)
                 ' the head is programmed inactive when the first byte of the body arrives; the body stays in the buffer
                 bWritten := audit.writePattern(writerHndl, FILE_START, TWO_BLOCK_BYTES, WRITER_SEED, FALSE)
                 audit.unsteer()
@@ -794,10 +797,10 @@ PRI openWriter(path) : bReady | status, bWritten, position
         PATH_APPEND, PATH_APPEND_OLD:
             writerHndl := flash.open(@writerName, flash.FILEMODE_APPEND)
             if audit.isUsableHandle(writerHndl)
-                status := audit.auditBegin()
+                audit.auditBegin()
                 bWritten := audit.writePattern(writerHndl, oldLength - APPEND_STEP_BYTES, APPEND_STEP_BYTES, WRITER_SEED, FALSE)
                 audit.steer()
-                status |= flash.flush(writerHndl)                           ' the flush commits the first bytes appended
+                status := flash.flush(writerHndl)                           ' the flush commits the first bytes appended
                 audit.unsteer()
                 audit.expectAppended(@writerName, WRITER_SEED, oldLength - APPEND_STEP_BYTES, APPEND_STEP_BYTES)
                 bReady := audit.auditEnd() and bWritten and status == flash.SUCCESS
@@ -805,10 +808,10 @@ PRI openWriter(path) : bReady | status, bWritten, position
         PATH_R_PLUS:
             writerHndl := flash.open(@writerName, flash.FILEMODE_READ_EXTENDED)
             if audit.isUsableHandle(writerHndl)
-                status := audit.auditBegin()
+                audit.auditBegin()
                 bWritten := audit.writePattern(writerHndl, FILE_START, REWRITE_BYTES, RP_FLUSH_SEED, FALSE)
                 audit.steer()
-                status |= flash.flush(writerHndl)                           ' the flush commits the first rewrite
+                status := flash.flush(writerHndl)                           ' the flush commits the first rewrite
                 audit.unsteer()
                 audit.expectRun(FILE_START, REWRITE_BYTES, RP_FLUSH_SEED)
                 audit.expectBlocksRewritten(@writerName, ONE_BLOCK)
@@ -882,17 +885,27 @@ PRI faultedCall() : status
         PATH_GROW:   status := flash.write(writerHndl, @chunkBuf, GROW_WRITE_BYTES)     ' the write grows the file into a new last block
         other:       status := flash.close(writerHndl)                      ' the close commits the file
 
-PRI recordBeforeFault() : bRecorded
-' Check the flash as the writer leaves it, keep the checker's tables in the harness's snapshot buffer, and record the blocks of the second file and of the writer's file.
+PRI recordBeforeFault() : bRecorded | status, secondCnt
+' Check the flash as the writer leaves it, which breaks no rule, keep the checker's tables in the harness's snapshot buffer, and record the blocks of the second file and of the writer's file, each count checked against the blocks the file's length takes.
 
-' @returns bRecorded - TRUE when the check succeeded
+' @returns bRecorded - TRUE when the check read every block and the snapshot was taken
+
+' Local Variables:
+' @local status - what snapshot() returned
+' @local secondCnt - blocks of the second file recorded
 
     bRecorded := countedCheck(FALSE)
     if bRecorded
-        fsck.snapshot(audit.snapshotBuffer())
-        audit.recordChain(@secondName, @secondAddrs, MAX_CHAIN)
+        ' an open writer has left only committed files and, for a new "w" file, an inactive head: no violation
+        utils.evaluateSubValue(fsck.violation_count(), @"violations of the flash before the fault", NO_VIOLATIONS)
+        status := fsck.snapshot(audit.snapshotBuffer())
+        utils.evaluateSubStatus(status, @"snapshot() before the fault", flash.SUCCESS)
+        bRecorded := status == flash.SUCCESS
+        secondCnt := audit.recordChain(@secondName, @secondAddrs, MAX_CHAIN)
+        utils.evaluateSubValue(secondCnt, @"blocks of the second file", audit.formatBlockCount(TWO_BLOCK_BYTES))
         chainCnt := audit.recordChain(@writerName, @chainAddrs, MAX_CHAIN)
-        if forkHead <> NO_BLOCK                                             ' a new "w" file: its one block on the flash is the inactive head
+        utils.evaluateSubValue(chainCnt, @"blocks of the writer's file as of its last commit", oldLength > NO_BYTES ? audit.formatBlockCount(oldLength) : NO_BLOCKS)
+        if forkHead <> NO_BLOCK                                            ' a new "w" file: its one block on the flash is the inactive head
             chainAddrs[HEAD_PLACE] := forkHead
             chainCnt := ONE_BLOCK
 
@@ -935,7 +948,7 @@ PRI testRecoveryFaults()
     ' The cancel of the fork's body block was sent before its wait failed, so the next mount() finds nothing to remove
     recoveryGroup(@"a fault in the cancel of the fork's body block by the recovering mount()", WAIT_MOUNT_CANCEL, flash.SUCCESS)
 
-PRI recoveryGroup(pTitle, recoveryWait, retryStatus) | status, mountStatus, errCode, retryCode
+PRI recoveryGroup(pTitle, recoveryWait, retryStatus) | mountStatus, errCode, retryCode
 ' Run one fault in recovery as a test group: a "w" close() whose last block's activate fails, then a mount() whose own wait fails and a mount() that recovers, both audited as one repair.
 
 ' @param pTitle - address of zstring naming the test
@@ -943,7 +956,6 @@ PRI recoveryGroup(pTitle, recoveryWait, retryStatus) | status, mountStatus, errC
 ' @param retryStatus - the status the next mount() must return
 
 ' Local Variables:
-' @local status - what auditBeginFaulted() returned
 ' @local mountStatus - what the faulted mount() returned
 ' @local errCode - error() after it
 ' @local retryCode - what the next mount() returned
@@ -957,9 +969,9 @@ PRI recoveryGroup(pTitle, recoveryWait, retryStatus) | status, mountStatus, errC
     keepFault(OUT_GONE)
     reportStep()
     utils.startTest(@"a mount() whose own flash wait fails returns E_FLASH_TIMEOUT and stays unmounted; the next mount() recovers; both audited as one repair")
+    utils.evaluateSubValue(bPlanted, @"the state was made", TRUE)
     if bPlanted
-        status := audit.auditBeginFaulted()
-        utils.evaluateSubStatus(status, @"auditBeginFaulted()", flash.SUCCESS)
+        audit.auditBeginFaulted()
         declareRepairs()
         flash.TEST_armFlashFault(recoveryWait)
         mountStatus := flash.mount()                    ' the armed wait reports a timeout inside mount()
@@ -974,9 +986,8 @@ PRI recoveryGroup(pTitle, recoveryWait, retryStatus) | status, mountStatus, errC
         retryCode := flash.mount()
         utils.evaluateSubStatus(retryCode, @"the next mount()", retryStatus)
         utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the fork's body block cancelled, nothing else changed", TRUE)
+        utils.evaluateSubValue(flash.mounted(), @"mounted() after the next mount()", TRUE)
         checkKeptData()
-    if flash.mounted() == FALSE
-        flash.mount()
     audit.auditForget()
     groupEndStep()
 
@@ -1213,12 +1224,13 @@ PRI testUnmountedFault() | status, digestBefore, bAnswer, errCode, refusedBefore
             utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after can_mount(): flash_digest() unchanged", digestBefore)
         refusedBefore := flash.TEST_refusedBlockCount()
         crcStatus, crcBefore := flash.TEST_readBelowFsCrc()
+        utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem before the program", flash.SUCCESS)
         ' the device fault stays raised until mount() or format(): the program is refused without being counted
         status := flash.TEST_programBelowFs(flash.TEST_BLK_PROGRAM)
         crcStatus, crcNow := flash.TEST_readBelowFsCrc()
         utils.evaluateSubStatus(status, @"a block program while the fault is raised and the filesystem is not mounted", flash.SUCCESS)
         utils.evaluateSubValue(flash.TEST_refusedBlockCount(), @"refused block programs: the fault refused it before the range check", refusedBefore)
-        utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem", flash.SUCCESS)
+        utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem after the program", flash.SUCCESS)
         utils.evaluateSubValue(crcNow, @"the sector below the filesystem is unchanged", crcBefore)
     mountStep()                                                             ' mount() waits for the chip, clears the fault and mounts
     groupEndStep()
@@ -1311,17 +1323,15 @@ PRI guardGroup(blockOp, pTitle) | crcStatus, crcBefore, refusedBefore, status, e
     mountStep()                                                             ' mount() clears the fault and mounts
     groupEndStep()
 
-PRI mountStep() | status, mountStatus
+PRI mountStep() | mountStatus
 ' Mount the filesystem inside an audit that expects no change, as one test.
 
 ' Local Variables:
-' @local status - what auditBegin() returned
 ' @local mountStatus - what mount() returned
 
     utils.startTest(@"mount() recovers and changes no block, audited")
     audit.auditForget()
-    status := audit.auditBegin()
-    utils.evaluateSubStatus(status, @"auditBegin()", flash.SUCCESS)
+    audit.auditBegin()
     mountStatus := flash.mount()
     utils.evaluateSubStatus(mountStatus, @"mount()", flash.SUCCESS)
     audit.expectNoChange()

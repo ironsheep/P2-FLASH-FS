@@ -718,7 +718,7 @@ PRI shortRoom(kindIdx) : roomBytes
         KIND_LONG: roomBytes := 3
         other: roomBytes := 3
 
-PRI testAppend() | handle, status, writeCount, writeError, closeStatus, closeError, fitBytes, spanBytes, fileBytes, readCount, mismatchIdx, bFullReported, bShortOfAll
+PRI testAppend() | handle, status, writeCount, writeError, closeStatus, closeError, fitBytes, spanBytes, fileBytes, readCount, mismatchIdx, bFullReported, bShortOfAll, bWriteAsDocumented
 ' Append with exactly one free block: bytes that fit the last block succeed, bytes that need a second block give E_DRIVE_FULL.
 
 ' Local Variables:
@@ -735,6 +735,7 @@ PRI testAppend() | handle, status, writeCount, writeError, closeStatus, closeErr
 ' @local mismatchIdx - offset of the first byte of that file that differs from the file as it was
 ' @local bFullReported - TRUE when write() or close() reported E_DRIVE_FULL
 ' @local bShortOfAll - TRUE when the file holds fewer bytes than the spanning append would have made
+' @local bWriteAsDocumented - TRUE when write() returned one of the results its documentation gives, with the error() that goes with it
 
     utils.startTestGroup(@"append with one free block")
     fitBytes := APPEND_BASE_BYTES + APPEND_FIT_BYTES
@@ -776,8 +777,18 @@ PRI testAppend() | handle, status, writeCount, writeError, closeStatus, closeErr
         writeError := flash.error()
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
-        bFullReported := (writeCount <> APPEND_SPAN_BYTES AND writeError == flash.E_DRIVE_FULL) OR closeStatus == flash.E_DRIVE_FULL
         DEBUG("  write() returned ", sdec_(writeCount), ", error() ", sdec_(writeError), ", close() returned ", sdec_(closeStatus), ", error() ", sdec_(closeError))
+        ' flash_fs.txt leaves open which call finds the drive full. write(): "when the flash has no room for the block the
+        ' next byte needs, the write stops with E_DRIVE_FULL; a full block that is waiting to be written stays in the handle,
+        ' and close() or flush() commits it if a free block is left", and "E_DRIVE_FULL ... (returned when no byte was
+        ' written; otherwise the count written, with E_DRIVE_FULL in error())". close(): "E_DRIVE_FULL if the flash has no
+        ' free block for the commit". So write() takes every byte with SUCCESS, or stops short with E_DRIVE_FULL, or returns
+        ' E_DRIVE_FULL; close() returns SUCCESS or E_DRIVE_FULL and leaves it in error(); and one of the two reports the full drive
+        bWriteAsDocumented := (writeCount == APPEND_SPAN_BYTES AND writeError == flash.SUCCESS) OR (writeCount > NO_BYTES AND writeCount < APPEND_SPAN_BYTES AND writeError == flash.E_DRIVE_FULL) OR (writeCount == flash.E_DRIVE_FULL AND writeError == flash.E_DRIVE_FULL)
+        expectValue(@"write() took every byte with SUCCESS, or stopped short or took none with E_DRIVE_FULL", bWriteAsDocumented, TRUE)
+        expectValue(@"close() returned SUCCESS or E_DRIVE_FULL", closeStatus == flash.SUCCESS OR closeStatus == flash.E_DRIVE_FULL, TRUE)
+        expectStatus(@"error() after close() is what close() returned", closeError, closeStatus)
+        bFullReported := (writeCount <> APPEND_SPAN_BYTES AND writeError == flash.E_DRIVE_FULL) OR closeStatus == flash.E_DRIVE_FULL
         expectValue(@"write() or close() reported E_DRIVE_FULL", bFullReported, TRUE)
     remountChecks()
     stateAudit()                                                                ' the failed append wrote blocks and cancelled them: the flash is checked whole, not exactly-and-only
@@ -1090,18 +1101,19 @@ PRI checkSecondFile(bOtherHandle)
         setModelFill(CREATE_FILL)
     checkFileHolds(@otherFile, NEW_CLOSE_BYTES)
 
-PRI otherCogWrite(handle) | pending, workerCog, waitLimit
+PRI otherCogWrite(handle) | versionNumber, workerCog, waitLimit
 ' From a new cog, write one byte to a handle whose buffered block is full on a full drive, and check what that cog got back.
 
 ' @param handle - handle of the file, whose next byte needs a block the drive does not have
 
 ' Local Variables:
-' @local pending - the code this cog has in error() while the worker runs
+' @local versionNumber - what version() returned
 ' @local workerCog - number of the cog the worker runs in
 ' @local waitLimit - time at which the wait for the worker ends
 
-    flash.version()                                     ' leaves SUCCESS in this cog's error(), a code the worker's write() must not return
-    pending := flash.error()
+    versionNumber := flash.version()                    ' leaves SUCCESS in this cog's error(), a code the worker's write() must not return
+    expectValue(@"version()", versionNumber, utils.RELEASE_VERSION)
+    expectStatus(@"error() of this cog before the worker runs", flash.error(), flash.SUCCESS)
     workHandle := handle
     workDone := FALSE
     workerCog := cogspin(NEWCOG, writeWorker(), @workStack)
@@ -1113,10 +1125,11 @@ PRI otherCogWrite(handle) | pending, workerCog, waitLimit
                 quit
             waitms(WORKER_POLL_MS)
     expectValue(@"worker cog finished", workDone, TRUE)
-    expectValue(@"the worker runs in a cog other than this one", workerCog <> COGID(), TRUE)
+    if workerCog >= 0 AND NOT workDone
+        cogstop(workerCog)                              ' a worker still running would make its call after the checks of the case
     expectStatus(@"write() of one byte from the worker cog", workResult, flash.E_DRIVE_FULL)
     expectStatus(@"error() of the worker cog", workError, flash.E_DRIVE_FULL)
-    expectStatus(@"error() of this cog, left alone by the worker", flash.error(), pending)
+    expectStatus(@"error() of this cog, left alone by the worker", flash.error(), flash.SUCCESS)
 
 PRI writeWorker()
 ' Run in its own cog: write one byte to the handle the first cog holds, and record what write() returned and what error() held.
@@ -1808,11 +1821,11 @@ PRI writeMainFile(byteCount) : status | handle, writtenCount, chunkLen, writeCou
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the main file is the only change, and holds the fill value in every byte", TRUE)
 
 PRI padTo(freeTarget, pPadFile) : status | padBlocks, padBytes
-' Write a file that takes free blocks until exactly freeTarget are left.
+' Write a file that takes free blocks until exactly freeTarget are left, and check, as a sub-check, that exactly that many are free: a workspace that already had fewer free blocks than the target fails here, where no pad file can help.
 
 ' @param freeTarget - free blocks to leave
 ' @param pPadFile - address of zstring with the name of the pad file
-' @returns status - SUCCESS, or the first error of writing the pad file
+' @returns status - SUCCESS, or the first error of writing the pad file; SUCCESS too when no pad file was needed
 
 ' Local Variables:
 ' @local padBlocks - blocks the pad file must take
@@ -1824,6 +1837,7 @@ PRI padTo(freeTarget, pPadFile) : status | padBlocks, padBytes
         padBytes := bytesFor(padBlocks)
         bytefill(@padBuf, PAD_FILL, BODY_BYTES)                                 ' one block of the fill: the file writes it again for each block
         status := writeBufferFile(pPadFile, @padBuf, padBytes, TRUE)
+    expectValue(@"free blocks the pad leaves", freeBlockCount(), freeTarget)
 
 PRI workspaceName(nameIdx) : pName
 ' Give the name of one workspace file.
@@ -1838,14 +1852,14 @@ PRI workspaceName(nameIdx) : pName
         other: pName := @padTwoFile
 
 PRI clearWorkspace() | nameIdx
-' Delete every workspace file, so that the workspace blocks are free again.
+' Delete every workspace file, each delete checked, so that the workspace blocks are free again.
 
 ' Local Variables:
 ' @local nameIdx - number of the workspace file being deleted
 
     repeat NAME_COUNT WITH nameIdx
         if flash.exists(workspaceName(nameIdx))         ' a file that does not exist is not an error here, and changes nothing
-            auditedDelete(workspaceName(nameIdx))
+            expectStatus(@"delete() of a workspace file", auditedDelete(workspaceName(nameIdx)), flash.SUCCESS)
 
 PRI setModelPattern(seed, startOffset)
 ' Set the model the file compare checks against to the pattern of a seed, which the audit regenerates.
@@ -1951,7 +1965,7 @@ PRI compareFile(pFilename, byteCount) : readCount, mismatchIdx | handle, status,
                 mismatchIdx := doneBytes + chunkMismatch
         doneBytes += chunkLen
     if bOpened
-        utils.closeHandle(handle)
+        expectStatus(@"close() of the file compared", utils.closeHandle(handle), flash.SUCCESS)
 
 PRI checkFileHolds(pFilename, byteCount) | readCount, mismatchIdx
 ' Check a file's size and that it reads back the bytes the model holds.

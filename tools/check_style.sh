@@ -26,6 +26,15 @@
 # A second project rule, L2, fails a preprocessor directive, or the name after #pragma, that is
 # not lower case: one casing for every directive, and FlexSpin refuses #PRAGMA EXPORTDEF.
 #
+# Two project rules hold the regression sources (RegresssionTests/*.spin2) to "no result is
+# discarded, and every result is compared with the value the test intends". L3 fails a statement
+# that is only a call of a method declared with a return value: the file's own methods, and the
+# PUB methods of each object its OBJ block declares, their return lists read from the sources.
+# A dropped status lets a failed call pass. L4 fails a call of evaluate*(), expectValue(),
+# expectStatus() or checkStatus() whose first and last value arguments are the same expression,
+# or are both built of constants only: such a check cannot fail. A method whose result has no
+# use declares no return value; there is no allow-list.
+#
 # Usage: tools/check_style.sh [--root DIR]
 #   --root DIR   audit the git repository at DIR instead of this script's parent
 #   STYLE_MAX=N  show at most N findings per rule (default 40, 0 = all)
@@ -61,12 +70,14 @@ DASH=$'\xe2\x80\x94'
 fails=0
 
 # Rules this script checks, with the scope each check covers.
-IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3 L1 L2)
+IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3 L1 L2 L3 L4)
 
 # Project rules: not headings of the central guide, so they are not parsed from it.
 # L1 and L2 are documented here and in the header above.
-LOCAL_RULES=(L1 L2)
+LOCAL_RULES=(L1 L2 L3 L4)
 declare -A SCOPE=(
+    [L3]="in RegresssionTests/*.spin2, a statement that is only a call of a method declared with a return value (the file's own methods, and the PUB methods of each object its OBJ block declares): the value is dropped, so a failed call passes"
+    [L4]="in RegresssionTests/*.spin2, a call of evaluate*(), expectValue(), expectStatus() or checkStatus() whose first and last value arguments are the same expression, or are both built of constants only"
     [L2]="a preprocessor directive (#define, #ifdef, #ifndef, #else, #endif, #pragma and the rest) or a #pragma's name that is not lower case; FlexSpin refuses #PRAGMA EXPORTDEF"
     [L1]="a REPEAT count WITH var whose count is not a constant (numeric literals, UPPERCASE names, object.UPPERCASE names, + - * / ( ) and shifts only); p2kb p2kbSpin2KwWITH: the count must be above zero, and a count of 0 ran the body once on the chip"
     [1.1]="every codepoint above 127 outside U+2500-U+259F, anywhere in a .spin2 file, comments included; in md fences, string literals"
@@ -157,6 +168,8 @@ for id in "${LOCAL_RULES[@]}"; do
 done
 TITLE[L1]="REPEAT WITH needs a constant count above zero"
 TITLE[L2]="preprocessor directives are lower case"
+TITLE[L3]="a regression source discards no result"
+TITLE[L4]="a check compares a result with an intended value"
 
 for id in "${IMPLEMENTED[@]}"; do
     case "${TIER[$id]:-none}" in
@@ -323,6 +336,7 @@ if ($mode eq 'spin2') {
     }
 }
 my %objcache;
+my %retcache;
 
 my $license_norm;
 my $license_present = 0;
@@ -619,6 +633,70 @@ sub check_spin2 {
                 emit('5.3', $f, $i + 1, "return inside a repeat loop in $m->{name}") if @loops;
             }
             push @loops, $ind if $code[$i] =~ /^\s*repeat(?!\w)/i;
+        }
+    }
+
+    # L3 and L4: the regression sources discard no result, and no check compares a value with itself or two constants
+    if ($f =~ m{(?:^|/)RegresssionTests/[^/]+\.spin2$}) {
+        my %retof;                                      # lc "method" or "alias.method" => its return values
+        $retof{lc $_->{name}} = scalar(grep { $_->[0] eq 'return' } @{ $_->{vars} }) for @methods;
+        for my $i (0 .. $last) {
+            next unless $sec[$i] eq 'OBJ';
+            next unless $raw[$i] =~ /^\s*(?:obj\s+)?([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*:\s*"([^"]+)"/i;
+            my ($alias, $objfile) = (lc $1, $2);
+            (my $base = $objfile) =~ s{.*/}{};
+            $base =~ s/\.spin2$//i;
+            my $path = $tracked{lc $base};
+            next unless defined $path;
+            my $rets = $retcache{$path} //= do {
+                my $oa = analyse($path);
+                my %r;
+                for my $j (0 .. $#{ $oa->{code} }) {
+                    next unless defined $oa->{iskw}[$j] && $oa->{iskw}[$j] eq 'PUB';
+                    my ($n, $v) = parse_sig($oa->{code}[$j]);
+                    $r{lc $n} = scalar(grep { $_->[0] eq 'return' } @$v) if defined $n;
+                }
+                \%r;
+            };
+            $retof{"$alias.$_"} = $rets->{$_} for keys %$rets;
+        }
+        for my $m (@methods) {
+            for my $i ($m->{start} + 1 .. $m->{end}) {
+                (my $l = $code[$i]) =~ s/"[^"]*"/""/g;
+                next unless $l =~ /^\s*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)\s*\(/;
+                my $callee = $1;
+                my ($depth, $pos, $arg) = (0, $+[0] - 1, '');
+                my @args;
+                my $closed = -1;
+                for my $k ($pos .. length($l) - 1) {
+                    my $ch = substr($l, $k, 1);
+                    if ($ch eq '(' ) { $depth++; $arg .= $ch if $depth > 1; next }
+                    if ($ch eq ')' ) { $depth--; if ($depth == 0) { push @args, $arg; $closed = $k; last } $arg .= $ch; next }
+                    if ($ch eq ',' && $depth == 1) { push @args, $arg; $arg = ''; next }
+                    $arg .= $ch;
+                }
+                next if $closed < 0;
+                my $rest = substr($l, $closed + 1);
+                if ($rest =~ /^\s*$/ && ($retof{lc $callee} // 0) > 0) {
+                    emit('L3', $f, $i + 1, "the result of $callee() is discarded");
+                }
+                if ($callee =~ /^(?:[A-Za-z_]\w*\.)?(?:evaluate\w*|expectValue|expectStatus|checkStatus)$/i) {
+                    my @vals = grep { !/^\s*\@/ } @args;
+                    s/\s+//g for @vals;
+                    if (@vals >= 2) {
+                        my ($seen, $want) = ($vals[0], $vals[-1]);
+                        my $const = sub {
+                            (my $r = $_[0]) =~ s/[A-Za-z_]\w*\.[A-Z_][A-Z0-9_]*(?![\w(])//g;
+                            $r =~ s/\$[0-9A-Fa-f_]+|%[01_]+|\d[\d_]*//g;
+                            $r =~ s/(?<![\w.])[A-Z_][A-Z0-9_]*(?![\w(])//g;
+                            $r =~ /^[+\-*\/()<>=!&|]*$/;
+                        };
+                        emit('L4', $f, $i + 1, "$callee() compares '$seen' with itself") if lc $seen eq lc $want;
+                        emit('L4', $f, $i + 1, "$callee() compares two constants: '$seen' and '$want'")
+                            if lc $seen ne lc $want && $const->($seen) && $const->($want);
+                    }
+                }
+            }
         }
     }
 

@@ -22,9 +22,10 @@
   The cogs write at once, so the audit is made at the join, once every cog has stopped, never while a
   cog runs: the flash is checked before the first cog starts, and after the last has finished it must
   hold each cog's files as the plan says, exactly and only.  Each cog reads its files back through the
-  API straight after it wrote them, while the other cogs go on writing.  A worker that has not finished in
-  time fails the run's join test, and the audit is not made, because a cog that is stopped inside a call
-  may hold the driver's lock, which would stop the audit's own raw reads.
+  API straight after it wrote them, while the other cogs go on writing.  A worker that has not reported
+  ready or finished in time fails its test; one that has not finished is stopped, so that it cannot run on
+  into the next scenario, and the audit of that join is not made, because a cog stopped inside a call
+  leaves the driver's tables half changed.
 
   Every call of every cog runs with the others, allocations included, and no block is named for an
   allocation.  An allocation picks a block at random, and a pick that lands on a block in use moves that
@@ -83,6 +84,7 @@ CON ' ---- Cogs and Files ----
     DONE_POLL_MS           = 100                                    ' pause between looks at the count of finished workers
     MAIN_COG               = 0                                      ' the cog that runs go(), which shows its own counts at the end
     NO_COUNT               = 0                                      ' a count of none
+    NO_COG                 = -1                                     ' the cog of a worker that no cog was free for
 
     ' The kinds of file a cog can write, one for each call that puts a value in a file:
     '  TYPE_BYTES   - wr_byte() of each byte
@@ -148,8 +150,9 @@ DAT
     doneCount       LONG    0                                       ' workers that have shown their final counts
 
     stack           LONG    0[STACK_SIZE_PER_COG * WORKER_COUNT]
+    workerCogs      LONG    NO_COG[WORKER_COUNT]                    ' the cog each worker of the scenario under way started in, NO_COG when none was free
 
-    fileCountAr     BYTE    0[COG_COUNT]                            ' files each cog wrote
+    fileCountAr     BYTE    0[COG_COUNT]                            ' files each cog wrote and closed
 
 DAT  ' ---- Plan of the Files ----
 
@@ -201,23 +204,27 @@ PUB go() | bReady
     utils.evaluateSingleValue(bReady, @"format()", TRUE)
 
     doneLock := LOCKNEW()                               ' guards doneCount
-    doneCount := 0
-    planFiles()
+    utils.startTest(@"LOCKNEW() gives the lock that guards the counts of the cogs")
+    utils.evaluateSingleValue(doneLock >= 0, @"a lock was free", TRUE)
 
-    ' ---------------------------------------------------------------------
-    ' TEST SCENARIO 1: write tests by all cogs then read by main cog
-    ' ---------------------------------------------------------------------
-    runCogWrites()
+    if doneLock >= 0                                    ' without the lock no worker can count itself ready or done
+        doneCount := 0
+        planFiles()
 
-    ' ---------------------------------------------------------------------
-    ' TEST SCENARIO 2: read/write tests by all cogs individually but at same time
-    ' ---------------------------------------------------------------------
-    runStringStress()
+        ' ---------------------------------------------------------------------
+        ' TEST SCENARIO 1: write tests by all cogs then read by main cog
+        ' ---------------------------------------------------------------------
+        runCogWrites()
 
-    ' ---------------------------------------------------------------------
-    ' TEST SCENARIO 3: two cogs at once open a name and a name under it
-    ' ---------------------------------------------------------------------
-    runNameRace()
+        ' ---------------------------------------------------------------------
+        ' TEST SCENARIO 2: read/write tests by all cogs individually but at same time
+        ' ---------------------------------------------------------------------
+        runStringStress()
+
+        ' ---------------------------------------------------------------------
+        ' TEST SCENARIO 3: two cogs at once open a name and a name under it
+        ' ---------------------------------------------------------------------
+        runNameRace()
 
     DEBUG("TESTs complete")
     utils.ShowTestEndCounts()
@@ -341,6 +348,23 @@ PRI waitForCount(pCount, target, limitMs, pollMs) | waitLimit
             quit
         waitms(pollMs)
 
+PRI stopWorkers(workerSlots) | slotIdx, workerCog
+' Stop every worker of the scenario under way that is still running, once its time limit has passed: a worker left running would go on into the next scenario. A worker that finished has stopped by itself.
+
+' @param workerSlots - entries of workerCogs the scenario filled
+
+' Local Variables:
+' @local slotIdx - the entry of workerCogs looked at
+' @local workerCog - the cog that worker started in, or NO_COG
+
+    slotIdx := -1
+    repeat while ++slotIdx < workerSlots
+        workerCog := workerCogs[slotIdx]
+        if workerCog <> NO_COG
+            if COGCHK(workerCog)
+                DEBUG("* stopping cog ", udec_(workerCog), ", which did not finish in time")
+                COGSTOP(workerCog)
+
 PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined
 ' Start the workers, write the main cog's own files, wait for the workers, then audit the flash at the join, all inside one audit that is open from before the first cog starts to after the last has stopped. Each cog read its files back itself.
 
@@ -357,6 +381,7 @@ PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined
     workersStarted := 0
     repeat cogIdx from 0 TO WORKER_COUNT - 1
         workerCog := cogspin(NEWCOG, genTwoFiles(), @stack[cogIdx * STACK_SIZE_PER_COG])
+        workerCogs[cogIdx] := workerCog >= 0 ? workerCog : NO_COG
         if workerCog >= 0
             workersStarted++
 
@@ -366,6 +391,8 @@ PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined
     DEBUG("  ")
     DEBUG("* ------ waiting for ", udec_(workersStarted), " workers... ------")
     waitForCount(@doneCount, workersStarted, WORKERS_DONE_LIMIT_MS, DONE_POLL_MS)
+    if doneCount < workersStarted
+        stopWorkers(WORKER_COUNT)
     DEBUG("* Let's see what happened")
 
     utils.startTest(@"Workers finished within the time limit")
@@ -380,7 +407,7 @@ PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined
     utils.evaluateSingleValue(totalFiles, @"file written count", FILE_COUNT)
 
     utils.startTest(@"At the join every cog's files are on the flash exactly as written and nothing else changed")
-    utils.evaluateSubValue(bJoined, @"every worker finished, so no cog holds the driver's lock", TRUE)
+    utils.evaluateSubValue(bJoined, @"every worker finished, so no cog was stopped inside a call", TRUE)
     if bJoined
         declareFiles()
         audit.expectMovedAny()                          ' the cogs' allocations pick blocks at random, so the moves are not counted
@@ -399,7 +426,7 @@ PRI declareFiles() | fileIdx
         audit.expectNewFile(@fileNames[fileIdx * NAME_BYTES], fileSeed[fileIdx], fileBytes[fileIdx])
 
 PRI genTwoFiles() | myId, delayMS, slot, status
-' Run in a cog: wait a random time, mount, then write this cog's files and count them.
+' Run in a cog: wait a random time, mount, then write this cog's files and count the ones that were written and closed.
 
 ' Local Variables:
 ' @local myId - cog ID of this cog
@@ -421,8 +448,8 @@ PRI genTwoFiles() | myId, delayMS, slot, status
 
     repeat slot from 0 TO FILES_PER_COG - 1
         utils.startTestGroup(@"Cog writes a file")
-        writeTestFile(myId, slot)
-        BYTE[@fileCountAr][myId]++
+        if writeTestFile(myId, slot)
+            BYTE[@fileCountAr][myId]++
 
     if myId <> MAIN_COG
         utils.ShowTestEndCounts()
@@ -435,24 +462,24 @@ PRI genTwoFiles() | myId, delayMS, slot, status
         doneCount++
         LOCKREL(doneLock)
 
-PRI writeTestFile(cogNumber, slot) | fileIdx, handle, status, bWritten, bFileOk
+PRI writeTestFile(cogNumber, slot) : bFileOk | fileIdx, handle, status, bWritten
 ' Open one file of the plan with "w", write its values and close it, as one test, then read it back with the calls that name its values, as a second; the other cogs go on writing meanwhile.
 
 ' @param cogNumber - the cog writing
 ' @param slot - the number of the file among the cog's files
+' @returns bFileOk - TRUE when the file opened, every value was written and the close returned SUCCESS
 
 ' Local Variables:
 ' @local fileIdx - the file's number among all the files
 ' @local handle - handle of the file
-' @local status - what close() returned
+' @local status - what error() held after the open, then what close() returned
 ' @local bWritten - TRUE when every value was written
-' @local bFileOk - TRUE when the file was written and closed
 
     fileIdx := cogNumber * FILES_PER_COG + slot
     DEBUG("- write ", zstr_(@fileNames[fileIdx * NAME_BYTES]), ": ", udec_(fileBytes[fileIdx]), " bytes of seed ", udec_(fileSeed[fileIdx]))
     utils.startTest(@"Open a file for write, write its values and close it")
     handle, status := utils.openWaitOnHandle(@fileNames[fileIdx * NAME_BYTES], "w")
-    utils.evaluateResultNegError(status, flash.SUCCESS)
+    utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
     bFileOk := FALSE
     if handle >= utils.FIRST_HANDLE
         bWritten := writeValues(handle, fileIdx, cogNumber)
@@ -592,7 +619,7 @@ PRI runStringStress() | cogIdx, bJoined
     audit.auditBegin()
     bJoined := runStressRun()
     utils.startTest(@"At the join every cog's string file is on the flash exactly as written and nothing else changed")
-    utils.evaluateSubValue(bJoined, @"every worker finished, so no cog holds the driver's lock", TRUE)
+    utils.evaluateSubValue(bJoined, @"every worker finished, so no cog was stopped inside a call", TRUE)
     if bJoined
         repeat cogIdx from 0 TO COG_COUNT - 1
             audit.expectNewFile(@stressNames[cogIdx * STRESS_NAME_LEN], STRESS_SEED_BASE + cogIdx, stressBytes[cogIdx])
@@ -602,8 +629,8 @@ PRI runStringStress() | cogIdx, bJoined
         utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
     showWorstWait()
 
-PRI runStressRun() : bJoined | cogIdx, workerCog, workersStarted
-' Run the stress run on every cog at once: start the workers, release every cog together once they are ready, run the main cog's own part, and wait for the workers.
+PRI runStressRun() : bJoined | cogIdx, workerCog, workersStarted, readyCount
+' Run the stress run on every cog at once: start the workers, release every cog together once they are ready, run the main cog's own part, and wait for the workers; a worker that has not finished in time is stopped.
 
 ' @returns bJoined - TRUE when every worker started and finished within the time limits
 
@@ -611,6 +638,7 @@ PRI runStressRun() : bJoined | cogIdx, workerCog, workersStarted
 ' @local cogIdx - number of the worker being started
 ' @local workerCog - cog the worker started in, negative when none was free
 ' @local workersStarted - workers that started
+' @local readyCount - workers that had reported ready when the run was released
 
     DEBUG("  ")
     DEBUG("* starting COGs for the string stress run")
@@ -620,18 +648,24 @@ PRI runStressRun() : bJoined | cogIdx, workerCog, workersStarted
     workersStarted := 0
     repeat cogIdx from 0 TO WORKER_COUNT - 1
         workerCog := cogspin(NEWCOG, stressWorker(), @stressStack[cogIdx * STACK_SIZE_PER_COG])
+        workerCogs[cogIdx] := workerCog >= 0 ? workerCog : NO_COG
         if workerCog >= 0
             workersStarted++
 
     waitForCount(@stressReady, workersStarted, STRESS_START_LIMIT_MS, STRESS_POLL_MS)
+    readyCount := stressReady                           ' a worker not ready by now starts late: the cogs do not begin together
     stressStart := TRUE                                 ' every cog of the run begins together
 
     stressStrings()                                     ' the main cog runs its own part too
 
     waitForCount(@stressDone, workersStarted, STRESS_DONE_LIMIT_MS, STRESS_POLL_MS)
+    if stressDone < workersStarted
+        stopWorkers(WORKER_COUNT)
 
     utils.startTest(@"Every worker of the string stress run started")
     utils.evaluateSingleValue(workersStarted, @"stress workers started", WORKER_COUNT)
+    utils.startTest(@"Every worker was ready within the time limit, so every cog of the run began together")
+    utils.evaluateSingleValue(readyCount, @"stress workers ready at the release", WORKER_COUNT)
     utils.startTest(@"Every worker finished its part of the string stress run within the time limit")
     utils.evaluateSingleValue(stressDone, @"stress workers done", workersStarted)
     bJoined := workersStarted == WORKER_COUNT AND stressDone == workersStarted
@@ -768,12 +802,12 @@ PRI noteWait(myId, elapsedTicks)
 
 CON ' ---- Scenario 3: Name Race ----
 
-PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, bChildFirst, bChildWon, winners, pLoserResult, expectedCode, bJoined
+PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, readyCount, bChildFirst, bChildWon, winners, pLoserResult, expectedCode, bJoined
 ' Race two cogs for a name and a name under it: both cogs open their name for writing together, and neither writes or closes
 ' before both have tried. A name is a file or a folder, never both, so exactly one open succeeds and the other is refused:
 ' E_NOT_A_DIR for the name under the other, E_NOT_A_FILE for the name the other lies under. Each round starts the cogs in
 ' the other order. At the join the main cog writes a file through the handle of the winner and closes it, and the audit of
-' the round shows that file, and nothing else, on the flash.
+' the round shows that file, and nothing else, on the flash. A cog that has not made its open in time is stopped.
 
 ' Local Variables:
 ' @local roundIdx - number of the round
@@ -781,6 +815,7 @@ PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, bChildF
 ' @local slot - which of the two names the cog being started opens
 ' @local workerCog - cog the worker started in, negative when none was free
 ' @local workersStarted - workers that started in the round
+' @local readyCount - cogs that had reported ready when the two were released
 ' @local bChildFirst - TRUE when the cog of the name under the other starts first
 ' @local bChildWon - TRUE when the cog of the name under the other opened its name
 ' @local winners - cogs whose open returned a handle
@@ -801,13 +836,17 @@ PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, bChildF
         repeat RACE_SLOTS with startIdx
             slot := bChildFirst ? startIdx : SLOT_PARENT - startIdx
             workerCog := cogspin(NEWCOG, raceWorker(slot), @raceStack[slot * STACK_SIZE_PER_COG])
+            workerCogs[startIdx] := workerCog >= 0 ? workerCog : NO_COG
             if workerCog >= 0
                 workersStarted++
 
         waitForCount(@raceReady, workersStarted, RACE_START_LIMIT_MS, RACE_POLL_MS)
+        readyCount := raceReady                         ' a cog not ready by now opens late: the two do not open together
         raceStart := TRUE                               ' both cogs open together
 
         waitForCount(@raceDone, workersStarted, RACE_DONE_LIMIT_MS, RACE_POLL_MS)
+        if raceDone < workersStarted
+            stopWorkers(RACE_SLOTS)
         bJoined := workersStarted == RACE_SLOTS AND raceDone == workersStarted
 
         if bChildFirst
@@ -826,15 +865,16 @@ PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, bChildF
             pLoserResult := @raceResult[SLOT_CHILD]
             expectedCode := flash.E_NOT_A_DIR
         utils.evaluateSubValue(workersStarted, @"cogs that started", RACE_SLOTS)
+        utils.evaluateSubValue(readyCount, @"cogs ready when the two were released", RACE_SLOTS)
         utils.evaluateSubValue(winners, @"cogs whose open returned a handle", 1)
         utils.evaluateSubStatus(LONG[pLoserResult], @"the open of the other cog", expectedCode)
         if bJoined AND winners == 1
             raceJoin(roundIdx, bChildWon)
         else
-            utils.evaluateSubValue(bJoined, @"both cogs finished their open, so no cog holds the driver's lock", TRUE)
+            utils.evaluateSubValue(bJoined, @"both cogs finished their open, so no cog was stopped inside a call", TRUE)
             repeat RACE_SLOTS with slot                 ' the round is not audited: give back what the cogs opened
                 if raceResult[slot] >= utils.FIRST_HANDLE
-                    flash.close(raceResult[slot])
+                    utils.evaluateSubStatus(flash.close(raceResult[slot]), @"close() of a handle a cog of the round opened", flash.SUCCESS)
 
 PRI raceJoin(roundIdx, bChildWon) | winnerSlot, pWinnerName, pLoserName, bWritten, status
 ' At the join of a round: the main cog writes a file through the handle the winner got and closes it, in the audit that began before the cogs started; then the loser's name has no file, the winner's file reads back, and its delete is audited.
@@ -864,16 +904,17 @@ PRI raceJoin(roundIdx, bChildWon) | winnerSlot, pWinnerName, pLoserName, bWritte
     audit.expectFileRemoved(pWinnerName)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): every block of the winner's file is cancelled", TRUE)
 
-PRI raceFileHolds(pName, seed) : bMatches | handle, readCount, pRead, pWant
+PRI raceFileHolds(pName, seed) : bMatches | handle, readCount, closeStatus, pRead, pWant
 ' Read the file the winner of a round wrote and tell whether it holds the pattern of its seed and nothing more.
 
 ' @param pName - address of zstring with the file name
 ' @param seed - the seed of its bytes
-' @returns bMatches - TRUE when the size and every byte match
+' @returns bMatches - TRUE when the size and every byte match and the close returned SUCCESS
 
 ' Local Variables:
 ' @local handle - handle of the file
 ' @local readCount - what read() returned
+' @local closeStatus - what close() returned
 ' @local pRead - address of the buffer read into
 ' @local pWant - address of the buffer the pattern is regenerated into
 
@@ -885,7 +926,8 @@ PRI raceFileHolds(pName, seed) : bMatches | handle, readCount, pRead, pWant
         readCount := flash.read(handle, pRead, RACE_BYTES)
         audit.patternFill(pWant, FILE_START, RACE_BYTES, seed)
         bMatches := bMatches AND readCount == RACE_BYTES AND audit.firstMismatch(pRead, pWant, RACE_BYTES) == audit.AUDIT_NO_MISMATCH
-        flash.close(handle)
+        closeStatus := flash.close(handle)
+        bMatches := bMatches AND closeStatus == flash.SUCCESS
     else
         bMatches := FALSE
 

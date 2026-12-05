@@ -517,6 +517,7 @@ DAT ' ---- Audit State ----
     runTaken            LONG    0                                   ' runs an expectation has taken: the runs from here on are pending
     faultCount          LONG    0                                   ' violations auditBeginFaulted() found, those held and any beyond
     steerAddr           LONG    flash.BLOCKS - 1                    ' the block steer() named last; the next is at or below it
+    steerStatus         LONG    flash.SUCCESS                       ' the first code TEST_setTargetBlock() returned to a steer() or an unsteer() that it refused, since the last verdict
     runShift            LONG    0                                   ' pattern offsets of the runs from the file offsets of the bytes they give: 0 but while an expectTrimmed() is checked
     trimShift           LONG    0                                   ' expectTrimmed(): the blocks of the close's chain the trim drops after the head
     trimOldBlocks       LONG    0                                   ' expectTrimmed(): the blocks of the file at auditBegin(), 0 for none
@@ -580,23 +581,21 @@ PUB null()
 '' This is not an application
 ''  (a test program declares this object and calls auditBegin() and auditEnd() around an operation)
 
-PUB auditBegin() : status
+PUB auditBegin()
 '' Start an audit and forget every expectation and run: with a chain (see the header) keep the
 '' snapshot the last passing end took and scan nothing; otherwise check the flash with check() and
-'' snapshot the checker's tables. A flash that breaks a rule here is shown now, and makes auditEnd() fail
-''
-'' @returns status - SUCCESS, or what check() or snapshot() returned when it failed (auditEnd() then fails)
+'' snapshot the checker's tables. A flash that breaks a rule here is shown now, and makes auditEnd() fail.
+'' It returns nothing: a check() or snapshot() that fails here is held, and auditEnd() fails on it
 
-    status := beginAudit(FALSE)
+    beginAudit(FALSE)
 
-PUB auditBeginFaulted() : status
+PUB auditBeginFaulted()
 '' Start an audit of a flash planted with faults, across the mount() that repairs it: as
 '' auditBegin(), but each violation check() finds is shown and recorded, for an expectRepair() to
-'' declare, instead of failing the audit. Called with the filesystem not mounted
-''
-'' @returns status - SUCCESS, or what check() or snapshot() returned when it failed (auditEnd() then fails)
+'' declare, instead of failing the audit. Called with the filesystem not mounted.
+'' It returns nothing: a check() or snapshot() that fails here is held, and auditEnd() fails on it
 
-    status := beginAudit(TRUE)
+    beginAudit(TRUE)
 
 PUB expectRun(offset, length, seed)
 '' Declare a run of a file's bytes: the pattern of a seed at file offsets offset to offset + length - 1.
@@ -837,6 +836,7 @@ PUB auditEnd() : bPassed | status
     retakenAddr := AUDIT_NO_BLOCK
     bMapsNow := FALSE
     contextText := @"auditEnd()"
+    reportSteer()
     if bAuditOpen == FALSE
         noteFinding(@"auditEnd() with no auditBegin() before it", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
     elseif beginStatus <> flash.SUCCESS
@@ -888,6 +888,7 @@ PUB auditGroupEnd() : bPassed | status, digestBefore, bCanMount
     findingCount := 0
     bChainValid := FALSE
     contextText := @"auditGroupEnd()"
+    reportSteer()
     if bAuditOpen
         noteFinding(@"called with an audit open: auditEnd() comes first", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
     else
@@ -899,7 +900,9 @@ PUB auditGroupEnd() : bPassed | status, digestBefore, bCanMount
             if flash.mounted()                                                          ' the tables as the calls of the group left them, before a mount() rebuilds them
                 compareDriverTables(@"the driver's tables before unmount(), against the checker's block table")
             digestBefore := fsck.flash_digest()
-            fsck.snapshot(@snapshotImage)
+            status := fsck.snapshot(@snapshotImage)
+            if status <> flash.SUCCESS                                                  ' with no snapshot, the blocks a mount() changed cannot be named
+                noteValue(@"snapshot() before unmount()", AUDIT_NO_BLOCK, AUDIT_NO_NAME, status, flash.SUCCESS)
             status := flash.unmount()
             if status <> flash.SUCCESS and status <> flash.E_NOT_MOUNTED                ' a filesystem not mounted has nothing to unmount
                 noteValue(@"unmount()", AUDIT_NO_BLOCK, AUDIT_NO_NAME, status, flash.SUCCESS)
@@ -936,6 +939,7 @@ PUB auditTables() : bPassed
 
     findingCount := 0
     contextText := @"auditTables()"
+    reportSteer()
     if bAuditOpen or bChainValid == FALSE
         noteFinding(@"called with no audit just passed: the checker's block table is not known to be the flash", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
     elseif flash.mounted() == FALSE
@@ -1098,10 +1102,11 @@ PUB steerReset()
 
 PUB steer()
 '' Name for the next allocation the highest free block at or below the block named last, so that
-'' the allocation moves no block; with no free block the name is cleared
+'' the allocation moves no block; with no free block the name is cleared. It returns nothing: a
+'' name the driver refuses is held, and the next auditEnd(), auditGroupEnd() or auditTables() fails on it
 
     steerAddr := pickSteerAddr(steerAddr)
-    flash.TEST_setTargetBlock(steerAddr == AUDIT_NO_BLOCK ? flash.NOT_ENABLED : steerAddr)
+    holdSteerStatus(flash.TEST_setTargetBlock(steerAddr == AUDIT_NO_BLOCK ? flash.NOT_ENABLED : steerAddr))
 
 PUB steerTo(blockAddr) : status
 '' Name one block for the next allocation: a block that holds a file's block is then moved by it, as
@@ -1114,9 +1119,10 @@ PUB steerTo(blockAddr) : status
 
 PUB unsteer()
 '' Clear the name, so that no later allocation moves the block it named once that block holds a
-'' file's block
+'' file's block. It returns nothing: a clear the driver refuses is held, and the next auditEnd(),
+'' auditGroupEnd() or auditTables() fails on it
 
-    flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+    holdSteerStatus(flash.TEST_setTargetBlock(flash.NOT_ENABLED))
 
 PUB writePattern(handle, startOffset, byteCount, seed, bSteer) : bWritten | doneCnt, chunkCnt, writeCount
 '' Write the bytes patternByte() gives at their file offsets to an open file, a chunk at a time,
@@ -1659,8 +1665,8 @@ PUB damageDataByte(blockAddr, fromOffset) : status | pBlock, byteOffset, dataByt
         status := flash.raw_clear_bits(blockAddr, byteOffset, dataByte & -dataByte)
     auditForget()                                       ' the damage changed the flash outside any audit
 
-PRI auditedNew(pName, byteCount, seed, bCircular) : bWritten | status, handle, bBytes, bEnd
-' Write a new file of pattern bytes, steered, inside an audit that expects it, and show each part that failed: the begin, the write, the end.
+PRI auditedNew(pName, byteCount, seed, bCircular) : bWritten | handle, bBytes, bEnd
+' Write a new file of pattern bytes, steered, inside an audit that expects it, and show each part that failed: the write, the end. A begin that fails makes the end fail.
 
 ' @param pName - address of zstring with the file name
 ' @param byteCount - bytes to write; for a circular file, its limit too
@@ -1669,12 +1675,11 @@ PRI auditedNew(pName, byteCount, seed, bCircular) : bWritten | status, handle, b
 ' @returns bWritten - TRUE when it was written and the audit passed
 
 ' Local Variables:
-' @local status - what auditBegin() returned
 ' @local handle - what open_circular() returned
 ' @local bBytes - TRUE when the bytes were written and the file closed
 ' @local bEnd - what auditEnd() returned
 
-    status := auditBegin()
+    auditBegin()
     if bCircular
         handle := flash.open_circular(pName, flash.FILEMODE_APPEND, byteCount)
         bBytes := writeAndClose(handle, 0, byteCount, seed, TRUE)
@@ -1682,9 +1687,7 @@ PRI auditedNew(pName, byteCount, seed, bCircular) : bWritten | status, handle, b
         bBytes := writeFile(pName, byteCount, seed, TRUE)
     expectNewFile(pName, seed, byteCount)
     bEnd := auditEnd()
-    bWritten := bEnd and bBytes and status == flash.SUCCESS
-    if status <> flash.SUCCESS
-        showMismatch(@"auditBegin() before the write", pName, status, flash.SUCCESS)
+    bWritten := bEnd and bBytes
     if bBytes == FALSE
         showMismatch(@"the bytes written and the file closed", pName, bBytes, TRUE)
     if bEnd == FALSE
@@ -1701,11 +1704,13 @@ PRI showMismatch(pWhat, pName, gotValue, expectedValue)
     DEBUG("  audit helper [", zstr_(pWhat), "] file ", zstr_(shownNameOf(pName)))
     DEBUG("    found ", sdec_(gotValue), " ($", uhex_long_(gotValue), "), expected ", sdec_(expectedValue), " ($", uhex_long_(expectedValue), ")")
 
-PRI beginAudit(bFaultedMode) : status
-' Start an audit, forgetting every expectation, run and fault: a chained begin keeps the snapshot of the last passing end and scans nothing; any other begin runs check() and snapshot(), and a faulted begin records each violation found.
+PRI beginAudit(bFaultedMode) | status
+' Start an audit, forgetting every expectation, run and fault: a chained begin keeps the snapshot of the last passing end and scans nothing; any other begin runs check() and snapshot(), and a faulted begin records each violation found. What check() or snapshot() returned is held in beginStatus, which auditEnd() fails on.
 
 ' @param bFaultedMode - TRUE for auditBeginFaulted()
-' @returns status - SUCCESS, or what check() or snapshot() returned
+
+' Local Variables:
+' @local status - SUCCESS, or what check() or snapshot() returned
 
     expectCount := 0
     bDamageDeclared := FALSE
@@ -2970,8 +2975,8 @@ PRI newBlock(pName, blockAddr, place, story) | firstLong, oldAddr
     elseif story == STORY_BAD
         noteChange(@"the block changed where it stood, or its old copy is neither cancelled as it was nor moved", blockAddr)
 
-PRI replacedHead(pName, blockAddr, story) | firstLong, oldAddr
-' Check the head of a replacement: REWRITTEN from the committed head of the name, with R2, and the committed chain all cancelled as it was.
+PRI replacedHead(pName, blockAddr, story) | firstLong, oldAddr, walkedCnt, snapBlocks
+' Check the head of a replacement: REWRITTEN from the committed head of the name, with R2, and the committed chain all cancelled as it was, every block the snapshot counts for it walked.
 
 ' @param pName - address of zstring with the file's name
 ' @param blockAddr - the head, in blockImage
@@ -2980,6 +2985,8 @@ PRI replacedHead(pName, blockAddr, story) | firstLong, oldAddr
 ' Local Variables:
 ' @local firstLong - its first long
 ' @local oldAddr - the committed head of its ID
+' @local walkedCnt - blocks of the committed chain walked
+' @local snapBlocks - blocks the snapshot counts for the file of that head
 
     firstLong := blockImage[0]
     if story <> STORY_REWRITTEN
@@ -2991,7 +2998,10 @@ PRI replacedHead(pName, blockAddr, story) | firstLong, oldAddr
         elseifnot rawHeadHasName(oldAddr, pName)
             noteFinding(@"the head it replaces held another name", oldAddr, pName)
         accountWritten(pName, blockAddr, oldAddr, AUDIT_ONE_COPY)
-        proveChainCancelled(pName, oldAddr, TRUE)
+        walkedCnt := proveChainCancelled(pName, oldAddr, TRUE)
+        _, snapBlocks, _ := snapshotFileAt(oldAddr)
+        if walkedCnt <> snapBlocks
+            noteValue(@"the blocks of the replaced chain of the begin walked, against the snapshot's count", oldAddr, pName, walkedCnt, snapBlocks)
 
 PRI rewrittenBlock(pName, blockAddr, story, bLastBlock) | firstLong, oldAddr
 ' Check a block rewritten from a committed block: REWRITTEN, or RETAKEN under R4, free before, with R2; for an append, from the committed file's last block.
@@ -4002,6 +4012,21 @@ PRI pickSteerAddr(fromAddr) : blockAddr | scanAddr
             if flash.TEST_blockStateOf(scanAddr) == flash.B_FREE
                 blockAddr := scanAddr
                 quit
+
+PRI holdSteerStatus(status)
+' Hold what a TEST_setTargetBlock() of steer() or unsteer() returned when it is the first refusal since the last verdict.
+
+' @param status - what TEST_setTargetBlock() returned
+
+    if steerStatus == flash.SUCCESS
+        steerStatus := status
+
+PRI reportSteer()
+' Count as a finding a block name that steer() or unsteer() set since the last verdict and the driver refused, and forget it.
+
+    if steerStatus <> flash.SUCCESS
+        noteValue(@"TEST_setTargetBlock() of a steer() or an unsteer() since the last verdict", AUDIT_NO_BLOCK, AUDIT_NO_NAME, steerStatus, flash.SUCCESS)
+        steerStatus := flash.SUCCESS
 
 
 CON ' ---- License ----
