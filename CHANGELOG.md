@@ -19,6 +19,10 @@ Folders over the flash, `sync()`, the rule that a name is a file or a folder, ne
 - `flash_fs_folders_demo.spin2`: an interactive terminal demo of folders, with Jon McPhalen's demo commands made folder-aware, plus `cd`, `pwd` and `tree`
 - `examples/flash_fs_folders_example.spin2`: a short program that builds a folder tree, lists it, and moves, copies and renames files
 
+### Improvements
+
+- The driver's and the folder object's method descriptions now say what a caller needs before the first call: `mount()` reads every block, about 5.4 s for a full flash on a P2 Edge at 320 MHz, and the points where a call differs from its POSIX namesake are named (`seek()` never extends a file, `rename()` never replaces a file, `delete()` refuses an open file). No behavior changed
+
 ### Breaking Changes
 
 - **BREAKING**: `open()` in "w", "a" or "w+", `open_circular()`, `create_file()` and `rename()` refuse a name that is both a file and a folder, such as `a/b` beside the file `a`, with `E_NOT_A_DIR` or `E_NOT_A_FILE`. Names without `/` are unaffected; files on the flash stay readable.

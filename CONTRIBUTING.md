@@ -81,6 +81,8 @@ tools/run_tests.sh --judge RegresssionTests/RT_rmw_extended_tests.log
 | `--set NAME=VALUE` | replace the default value of the CON constant NAME in a copy of the driver, written to `RegresssionTests/build/set/` |
 | `--define SYMBOL` | define a preprocessor symbol for every program (for example `FULL_FLASH_GUARD_ONLY`) |
 | `--timeout SECONDS` | per-program run timeout (default 600) |
+| `--add-variant` | with `--compile-only` and one or more of `--set`, `--define` and `--driver`: build that variant of the named programs and add its images to the manifest beside the plain ones, so that `--prebuilt` with the same options runs them without compiling. A variant the manifest already lists is refused |
+| `--new-manifest` | with `--compile-only`: replace a manifest that holds variant images. Without it, a plain build refuses to drop them |
 | `--driver FILE` | test this driver file instead of the repository's `flash_fs.spin2`, from a copy written to `RegresssionTests/build/driver/` |
 | `--judge LOGFILE` | judge an existing log and compile nothing |
 

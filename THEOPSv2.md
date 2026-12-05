@@ -142,7 +142,7 @@ This is an overview of the possible values of the three bits:
 
 **NOTE1:** *A life cycle field transitions from Inactive/formatted (no zero bits) to Active (1 zero bit) to canceled (2 or more 0 bits).*
 
-**NOTE2:** *When blocks are duplicated with the intent of the newer replacing the older then the active life cycle value transitions from 3 (011) -> 5 (101) -> 6 (110) -> 3 (011) -> ... forever. A rewritten or moved block takes the next value of the block it replaces; a new file's blocks start at 3 (011).*
+**NOTE2:** *When blocks are duplicated with the intent of the newer replacing the older then the active life cycle value transitions from 3 (011) -> 5 (101) -> 6 (110) -> 3 (011) -> ... forever. A rewritten or moved block takes the next value of the block it replaces; a new file's blocks start at 3 (011). There is one exception: the first block that "w" or "a" commits over a file that exists takes the next value of the old block as it was when the file was opened or last flushed. If that old block was moved in between, the two copies carry one value until the commit cancels the old one (rule V4 below says which copy a mount() keeps after a power loss there).*
 
 This is how we determine age of two blocks with identical Block IDs but the life-cycle bits are different. When we find these we want to finish the transaction by cancelling the older of the two blocks having these matching IDs. The driver assumes no ID is held by more than two blocks.
 
@@ -676,7 +676,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-04*
+*Last Updated: 2026-12-05*
 
 ---
 
