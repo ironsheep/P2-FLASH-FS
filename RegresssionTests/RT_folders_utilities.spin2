@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 29 NOV 2026
+''   Updated.... 04 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -326,15 +326,14 @@ PUB createFile(pPath, fillValue, byteCount) : status | bNamed, blockCnt
     bNamed := resolvePath(pPath, @nameA, FALSE)
     audit.auditBegin()
     blockCnt := byteCount > 0 ? audit.formatBlockCount(byteCount) : 0
-    if blockCnt == 1
-        audit.steer()                                   ' one allocation: the block named is the block taken
+    if blockCnt > 0
+        audit.steer()                                   ' the first allocation takes the block named; any later one picks at random
     status := dfs.create_file(pPath, fillValue, byteCount)
     audit.unsteer()
     if status == dfs.SUCCESS
         audit.expectRunFill(0, byteCount, fillValue)
         audit.expectNewFile(namedOrNone(bNamed, @nameA), 0, byteCount)
-        if blockCnt > 1
-            audit.expectMovedAny()                      ' a call that allocates more than once picks blocks at random
+        declareMoves(blockCnt)
     else
         audit.expectNoChange()
     auditEndOp(@"create_file()")
@@ -433,8 +432,11 @@ PUB moveFile(pPath, pDestFolder) : status | bNamed, bDestFits, bMovedNamed
     auditEndOp(@"moveFile()")
 
 PUB copyFile(pSrcPath, pDstPath, source, value, byteCount) : status | bSrcNamed, bDstNamed, bReplaced, blockCnt
-'' Copy a file with copyFile() inside an audit: a new file of the bytes of the source, a file replaced by them when the destination
-'' held one, or no change when the call fails. The test names the bytes the source holds.
+'' Copy a file with copyFile() inside an audit: a new file of the bytes of the source, or a file replaced by them when the destination
+'' held one. A copy that fails is declared from the code it returned: no change for a code only the opens of the source and of the
+'' destination return, which write no block, and for E_DRIVE_FULL or E_BAD_BLOCK from a source of one block, whose copy writes no
+'' block before its close; for any other failure the destination as it was and every block of the copy cancelled.
+'' The test names the bytes the source holds.
 ''
 '' @param pSrcPath - address of the path of the source
 '' @param pDstPath - address of the path of the copy
@@ -454,8 +456,8 @@ PUB copyFile(pSrcPath, pDstPath, source, value, byteCount) : status | bSrcNamed,
     audit.auditBegin()
     bReplaced := bDstNamed and audit.fileBlock(@nameB, 0) <> NO_BLOCK_FOUND
     blockCnt := byteCount > 0 ? audit.formatBlockCount(byteCount) : 0
-    if blockCnt == 1
-        audit.steer()                                   ' one allocation: the block named is the block taken
+    if blockCnt > 0
+        audit.steer()                                   ' the first allocation takes the block named; any later one picks at random
     status := dfs.copyFile(pSrcPath, pDstPath)
     audit.unsteer()
     if status == dfs.SUCCESS
@@ -464,14 +466,12 @@ PUB copyFile(pSrcPath, pDstPath, source, value, byteCount) : status | bSrcNamed,
             audit.expectFileReplaced(namedOrNone(bDstNamed, @nameB), value, byteCount)
         else
             audit.expectNewFile(namedOrNone(bDstNamed, @nameB), value, byteCount)
-        if blockCnt > 1
-            audit.expectMovedAny()                      ' a call that allocates more than once picks blocks at random
-    elseif bDstNamed
-        audit.expectForkCancelled(@nameB)               ' a copy that fails is backed out: the destination as it was, and no block of the copy left active
-        if blockCnt > 1
-            audit.expectMovedAny()
+        declareMoves(blockCnt)
+    elseif bDstNamed and copyWroteNothing(status, blockCnt) == FALSE
+        audit.expectForkCancelled(@nameB)               ' a copy that fails part way is backed out: the destination as it was, and no block of the copy left active
+        declareMoves(blockCnt)
     else
-        audit.expectNoChange()
+        audit.expectNoChange()                          ' a copy that failed before any block of it could be written
     auditEndOp(@"copyFile()")
 
 PUB auditedWrite(pPath, mode, source, value, startOffset, byteCount) : status | bNamed, handle, bExisted, doneCnt, chunkCnt, writeCount, pChunk
@@ -638,14 +638,13 @@ PUB keepFirst(pStatus, newStatus)
     if LONG[pStatus] == dfs.SUCCESS
         LONG[pStatus] := newStatus
 
-PUB formatFlash() : status
-'' Format the flash, which mounts it, and tell the audit that every block changed outside any audit.
+PUB formatFlash() : bReady
+'' Format the flash, which mounts it, and prove from the flash read raw that the format left it formatted: no file, no active block,
+'' no violation, and the driver's tables all free. The audit shows what format() returned when it failed, and each finding of the proof.
 ''
-'' @returns status - what format() returned, for the caller to compare with the status it intends
+'' @returns bReady - TRUE when format() returned SUCCESS and the proof passed, for the caller to compare with TRUE
 
-    status := flash.format()
-    audit.auditForget()
-    audit.steerReset()
+    bReady := audit.freshFlash()
 
 PUB auditRefresh() : bChecked
 '' Read the flash with the checker, so that the next lookup of a name finds the files that are there.
@@ -764,6 +763,36 @@ PRI declareRun(source, value, fileOffset, byteCount)
             audit.expectRunFill(fileOffset, byteCount, value)
         SOURCE_BYTES:
             audit.expectRunBytes(value, fileOffset, byteCount)
+
+PRI declareMoves(blockCnt)
+' Declare the most blocks wear leveling can move while a call writes a file of blockCnt blocks with one block named. The call
+' allocates once for each block. The first allocation takes the block named, which is free, and moves none; that block holds the
+' file's first block, not yet active, until the call commits, so no later allocation takes it again. Each later allocation picks at
+' random and moves at most the one block it picks: blockCnt - 1 moves at most, a block picked and moved a second time counting twice.
+' A file of one block moves none, and nothing is declared for it.
+'
+' @param blockCnt - the blocks the file takes
+
+    if blockCnt > 1
+        audit.expectMovedUpTo(blockCnt - 1)
+
+PRI copyWroteNothing(status, blockCnt) : bNothing
+' Tell from the code copyFile() returned, and the blocks its source holds, whether the copy failed before it could write a block.
+' copyFile() opens the source to read, then the destination to write, and neither open writes a block. Each code of the first list is
+' returned only by those opens: the flash not mounted, a path that names no file, a name the file-or-folder rule refuses, no source of
+' the name, no handle left, and a file that is open. E_DRIVE_FULL and E_BAD_BLOCK are returned by an open and also by a read, a write
+' or the close. For a source of one block they still mean nothing was written: a writer programs a block only when a byte for the
+' next block arrives, so a copy of one block holds every byte in its buffer until the close, and a close that finds no free block
+' writes none; and the one block of the source is the one its open reads and checks. For a source of more blocks, those two codes and
+' every other code can follow blocks of the copy already written, which the failed copy then cancels.
+'
+' @param status - what copyFile() returned, not SUCCESS
+' @param blockCnt - the blocks the source holds, 0 when the test gives it no bytes
+' @returns bNothing - TRUE when no block of the copy can have been written
+
+    bNothing := lookdown(status : dfs.E_NOT_MOUNTED, dfs.E_BAD_FILENAME, dfs.E_NOT_A_DIR, dfs.E_NOT_A_FILE, dfs.E_FILE_NOT_FOUND, dfs.E_NO_HANDLE, dfs.E_FILE_OPEN) <> 0
+    if blockCnt <= 1 and (status == dfs.E_DRIVE_FULL or status == dfs.E_BAD_BLOCK)
+        bNothing := TRUE
 
 PRI namedOrNone(bNamed, pName) : pUsed
 ' Give the stored name of a path, or an empty name when the path resolved to none, which no audit expectation can be met with.

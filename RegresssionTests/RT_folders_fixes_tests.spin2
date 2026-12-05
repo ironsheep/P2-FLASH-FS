@@ -269,7 +269,8 @@ PUB go() | status
     if status == flash.SUCCESS
         DEBUG(" ")
         DEBUG("* Flash mounted OK")
-        audit.auditForget()                             ' format() changed every block outside any audit
+        utils.startTest(@"format() leaves a formatted flash")
+        utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
         audit.steerReset()
         run_tests()
     else
@@ -1020,15 +1021,11 @@ PRI test_short_reads() | handle, longValue, wordValue
         expect_status(@"error() after rd_word() of one byte", flash.error(), flash.E_END_OF_FILE)
         expect_status(@"close()", flash.close(handle), dfs.SUCCESS)
 
-PRI test_format_mounts() | status
+PRI test_format_mounts()
 ' format() leaves the flash mounted, so the next call is served and not refused with E_NOT_MOUNTED.
 
-' Local Variables:
-' @local status - what format() returned
-
     utils.startTest(@"format() leaves the flash mounted and the next calls are served")
-    status := utils.formatFlash()
-    expect_status(@"format()", status, dfs.SUCCESS)
+    expect_bool(@"format() returns SUCCESS and leaves a formatted flash", utils.formatFlash(), TRUE)
     expect_bool(@"mounted() after format()", flash.mounted(), TRUE)
     expect_bool(@"exists() after format()", dfs.exists(@nameWrite), FALSE)
     expect_status(@"error() after exists(): not E_NOT_MOUNTED", dfs.error(), dfs.SUCCESS)
@@ -1047,15 +1044,15 @@ PRI test_unmount_commits() | status, newHandle, editHandle, editByte
     utils.startTest(@"unmount() commits a new file and an r+ edit that are still open, and frees their handles")
     expect_status(@"write of the file to edit", write_file(@nameEdited, BIG_FILE_BYTES), dfs.SUCCESS)
     editByte := audit.patternByte(MID_EDIT_OFFSET, SEED_FILE) ^ BYTE_MASK
+    editHandle := dfs.open(@nameEdited, dfs.FILEMODE_READ_EXTENDED)     ' opened first, so the unmount commits it first, and outside an audit: the open changes no block
+    utils.evaluateSubHandle(editHandle, @"open() of the file to edit")
     newHandle := utils.auditedOpen(@namePending, dfs.FILEMODE_WRITE)
     utils.evaluateSubHandle(newHandle, @"open() of the new file")
-    editHandle := utils.auditedOpen(@nameEdited, dfs.FILEMODE_READ_EXTENDED)
-    utils.evaluateSubHandle(editHandle, @"open() of the file to edit")
     if newHandle >= 0 AND editHandle >= 0
         expect_value(@"bytes written to the new file", flash.write(newHandle, @patternBuf, SHORT_FILE_BYTES), SHORT_FILE_BYTES)
         expect_value(@"seek() to the edit", flash.seek(editHandle, MID_EDIT_OFFSET, flash.SK_FILE_START), MID_EDIT_OFFSET)
         expect_status(@"wr_byte() of the edit", flash.wr_byte(editHandle, editByte), dfs.SUCCESS)
-        audit.steer()                                   ' the unmount commits both handles: the first block it takes is named
+        audit.steer()                                   ' the unmount commits both handles, and each allocation takes the block named: the rewrite of the edited block first, then the new file's block
         status := flash.unmount()
         audit.unsteer()
         expect_status(@"unmount()", status, dfs.SUCCESS)
@@ -1064,7 +1061,7 @@ PRI test_unmount_commits() | status, newHandle, editHandle, editByte
         audit.expectRun(0, BIG_FILE_BYTES, SEED_FILE)                   ' the edited file as it was, and the byte over the byte at the edit offset
         audit.expectRunFill(MID_EDIT_OFFSET, ONE_BYTE, editByte)
         audit.expectBlocksRewritten(@nameEdited, ONE_BLOCK)
-        audit.expectMovedAny()                          ' the unmount takes a block for each handle, and only the first is named
+        audit.expectMoved(ONE_BLOCK)                    ' the block named holds the rewritten block when the new file's allocation takes it again, which moves that block: one move
         utils.auditWriterCommitted(utils.SOURCE_PATTERN, SEED_FILE, 0, SHORT_FILE_BYTES)
         expect_value(@"file_size() of the new file", dfs.file_size(@namePending), SHORT_FILE_BYTES)
         expect_value(@"the new file holds what was written", read_back(@namePending, SHORT_FILE_BYTES), SHORT_FILE_BYTES)
@@ -1264,8 +1261,7 @@ PRI test_close_full() | handle, status, closeStatus
         expect_status(@"pad of the workspace", status, dfs.SUCCESS)
         audit.auditBegin()
         closeStatus := flash.close(handle)
-        audit.expectForkCancelled(@nameCase)            ' no block was free for the last block: the file stays as it was and nothing of the write is left
-        utils.auditEndOp(@"close() with no free block")
+        utils.auditEndNoChange(@"close() with no free block")       ' no block was free for the last block, so the close wrote none; the writer had written none before it, so none is cancelled
         expect_status(@"close()", closeStatus, dfs.E_DRIVE_FULL)
         expect_status(@"error() after close()", flash.error(), dfs.E_DRIVE_FULL)
         expect_value(@"file_size() of the file the close did not replace", dfs.file_size(@nameCase), CASE_BYTES)
@@ -1311,10 +1307,11 @@ PRI test_flush_full() | handle, status, closeStatus
         audit.auditBegin()
         expect_status(@"flush()", flash.flush(handle), dfs.E_DRIVE_FULL)
         expect_status(@"error() after flush()", flash.error(), dfs.E_DRIVE_FULL)
+        utils.auditEndNoChange(@"flush() with no free block")       ' the flush found no block for the last block: it wrote none, and the handle keeps its bytes
+        audit.auditBegin()
         expect_status(@"sync()", flash.sync(), dfs.E_DRIVE_FULL)
         expect_status(@"error() after sync()", flash.error(), dfs.E_DRIVE_FULL)
-        audit.expectForkCancelled(@nameCase)            ' neither call found a block: the file as it was, and no block of the write left
-        utils.auditEndOp(@"flush() and sync() with no free block")
+        utils.auditEndNoChange(@"sync() with no free block")        ' the sync flushes the one writer, and finds no block as the flush did
         expect_value(@"file_size() of the file the flush did not replace", dfs.file_size(@nameCase), CASE_BYTES)
         expect_status(@"deleteFile() of the pad file frees its blocks", utils.deleteFile(@namePad), dfs.SUCCESS)
         audit.auditBegin()
@@ -1406,12 +1403,15 @@ PRI test_unmount_full() | writeHandle, readHandle, status
         expect_status(@"unmount()", flash.unmount(), dfs.E_DRIVE_FULL)
         expect_status(@"error() after unmount()", flash.error(), dfs.E_DRIVE_FULL)
         expect_bool(@"mounted() after unmount()", flash.mounted(), FALSE)
+        utils.auditEndNoChange(@"unmount() with no free block")     ' the commit found no block for the last block: it wrote none, and the writer had written none to cancel
+        audit.auditBegin()
         expect_status(@"mount()", flash.mount(), dfs.SUCCESS)
-        audit.expectForkCancelled(@nameCase)            ' the commit found no block: the file as it was, and no block of the write left
-        utils.auditEndOp(@"unmount() with no free block, and mount()")
+        utils.auditEndNoChange(@"mount() after the refused unmount")    ' the unmount left a whole flash, which a mount does not change
         expect_value(@"file_size() of the file the close did not replace", dfs.file_size(@nameCase), CASE_BYTES)
+        audit.auditBegin()
         expect_status(@"close() of the write handle: it was freed", flash.close(writeHandle), dfs.E_BAD_HANDLE)
         expect_status(@"close() of the read handle: it was freed", flash.close(readHandle), dfs.E_BAD_HANDLE)
+        utils.auditEndNoChange(@"close() of the two handles the unmount freed")
 
 ' ======================================================================
 ' Helpers
@@ -1425,14 +1425,10 @@ PRI fresh_flash()
     expect_bool(@"mounted()", flash.mounted(), TRUE)
     expect_text(@"the current folder", cwd_stored(), @pathEmpty)
 
-PRI fresh_flash_quiet() | status
-' Format the flash and put the calling cog in the root folder, counting the format() as a check of the current test.
+PRI fresh_flash_quiet()
+' Format the flash and put the calling cog in the root folder, counting the format() and the proof of the flash it leaves as a check of the current test.
 
-' Local Variables:
-' @local status - what format() returned
-
-    status := utils.formatFlash()
-    expect_status(@"format()", status, dfs.SUCCESS)
+    expect_bool(@"format() returns SUCCESS and leaves a formatted flash", utils.formatFlash(), TRUE)
     enter_folder(@pathRoot)
 
 PRI enter_folder(pFolder)

@@ -365,10 +365,12 @@ PRI stopWorkers(workerSlots) | slotIdx, workerCog
                 DEBUG("* stopping cog ", udec_(workerCog), ", which did not finish in time")
                 COGSTOP(workerCog)
 
-PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined
-' Start the workers, write the main cog's own files, wait for the workers, then audit the flash at the join, all inside one audit that is open from before the first cog starts to after the last has stopped. Each cog read its files back itself.
+PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined, fileIdx, badFiles
+' Start the workers, write the main cog's own files, wait for the workers, then audit the flash at the join, all inside one audit that is open from before the first cog starts to after the last has stopped. Each cog read its files back itself while the others wrote; after the audit the main cog reads every file back.
 
 ' Local Variables:
+' @local fileIdx - the file the main cog reads back
+' @local badFiles - files that did not read back as planned
 ' @local cogIdx - number of the worker being started
 ' @local workerCog - cog the worker started in, negative when none was free
 ' @local workersStarted - workers that started
@@ -414,6 +416,15 @@ PRI runCogWrites() | cogIdx, workerCog, workersStarted, totalFiles, bJoined
         utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the files of the cogs and the moves their allocations made, exactly and only", TRUE)
         utils.startTest(@"the flash is whole and an unmount() and a mount() change no byte: auditGroupEnd()")
         utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+        ' the files the audit has shown on the flash, read by one cog with no other cog calling the driver
+        utils.startTest(@"Every cog's file reads back on the main cog as its plan says")
+        badFiles := NO_COUNT
+        fileIdx := -1
+        repeat while ++fileIdx < FILE_COUNT
+            if verifyFile(fileIdx) == FALSE
+                badFiles++
+                DEBUG("  file ", zstr_(@fileNames[fileIdx * NAME_BYTES]), " does not read back as planned")
+        utils.evaluateSubValue(badFiles, @"files that do not read back as planned", NO_COUNT)
 
 PRI declareFiles() | fileIdx
 ' Declare to the audit every file the plan says the cogs wrote: new, with its seed and its length.
@@ -603,10 +614,11 @@ PRI verifyFile(fileIdx) : bGood | handle, position, valueIdx, badCount, valueByt
 
 CON ' ---- Scenario 2: String Stress Run ----
 
-PRI runStringStress() | cogIdx, bJoined
-' Run the string stress run: every cog writes its file with wr_str() and reads it back with rd_str(), all eight at once, and the flash is audited once at the join. Then show the longest call any cog made, the worst lock wait observed.
+PRI runStringStress() | cogIdx, bJoined, badFiles
+' Run the string stress run: every cog writes its file with wr_str() and reads it back with rd_str(), all eight at once, and the flash is audited once at the join; the main cog then reads every file back. Then show the longest call any cog made, the worst lock wait observed.
 
 ' Local Variables:
+' @local badFiles - string files that did not read back as written
 ' @local cogIdx - number of the cog whose file is declared
 ' @local bJoined - TRUE when every cog finished
 
@@ -627,7 +639,51 @@ PRI runStringStress() | cogIdx, bJoined
         utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the string files of the cogs and the moves their allocations made, exactly and only", TRUE)
         utils.startTest(@"the flash is whole and an unmount() and a mount() change no byte: auditGroupEnd()")
         utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+        ' the files the audit has shown on the flash, read by one cog with no other cog calling the driver
+        utils.startTest(@"Every cog's string file reads back on the main cog")
+        badFiles := NO_COUNT
+        repeat cogIdx from 0 TO COG_COUNT - 1
+            if stressFileHolds(cogIdx) == FALSE
+                badFiles++
+                DEBUG("  the string file of cog ", udec_(cogIdx), " does not read back as written")
+        utils.evaluateSubValue(badFiles, @"string files that do not read back as written", NO_COUNT)
     showWorstWait()
+
+PRI stressFileHolds(cogIdx) : bGood | pName, pWrite, pRead, handle, strIdx, position, stringBytes, readLength, closeStatus
+' Read the string file of a cog back on the calling cog with rd_str() and compare its length and every string with the pattern it was written from.
+
+' @param cogIdx - the cog whose file is read
+' @returns bGood - TRUE when its length, every string and the close are right
+
+' Local Variables:
+' @local pName - address of the name of the file
+' @local pWrite - address of the string expected back
+' @local pRead - address of the string read
+' @local handle - handle of the file
+' @local strIdx - number of the string
+' @local position - the file offset the string is read from
+' @local stringBytes - bytes of the string expected, with its terminator
+' @local readLength - what rd_str() returned
+' @local closeStatus - what close() returned
+
+    pName := @stressNames[cogIdx * STRESS_NAME_LEN]
+    pWrite := @stringBuf[COGID() * STRING_BUF]
+    pRead := @readStrBuf[COGID() * STRING_BUF]
+    bGood := flash.file_size(pName) == stressBytes[cogIdx]
+    handle := flash.open(pName, flash.FILEMODE_READ)
+    if audit.isUsableHandle(handle)
+        position := FILE_START
+        strIdx := -1
+        repeat while ++strIdx < STRESS_STRINGS
+            stringBytes := buildString(pWrite, position, STRESS_SEED_BASE + cogIdx)
+            readLength := flash.rd_str(handle, pRead, STRING_BUF)
+            if readLength <> stringBytes - 1 OR NOT strcomp(pRead, pWrite)
+                bGood := FALSE
+            position += stringBytes
+        closeStatus := flash.close(handle)
+        bGood := bGood AND closeStatus == flash.SUCCESS
+    else
+        bGood := FALSE
 
 PRI runStressRun() : bJoined | cogIdx, workerCog, workersStarted, readyCount
 ' Run the stress run on every cog at once: start the workers, release every cog together once they are ready, run the main cog's own part, and wait for the workers; a worker that has not finished in time is stopped.
@@ -875,6 +931,8 @@ PRI runNameRace() | roundIdx, startIdx, slot, workerCog, workersStarted, readyCo
             repeat RACE_SLOTS with slot                 ' the round is not audited: give back what the cogs opened
                 if raceResult[slot] >= utils.FIRST_HANDLE
                     utils.evaluateSubStatus(flash.close(raceResult[slot]), @"close() of a handle a cog of the round opened", flash.SUCCESS)
+    utils.startTest(@"the flash is whole and an unmount() and a mount() change no byte: auditGroupEnd()")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
 
 PRI raceJoin(roundIdx, bChildWon) | winnerSlot, pWinnerName, pLoserName, bWritten, status
 ' At the join of a round: the main cog writes a file through the handle the winner got and closes it, in the audit that began before the cogs started; then the loser's name has no file, the winner's file reads back, and its delete is audited.

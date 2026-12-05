@@ -54,13 +54,23 @@
     the raw flash and never through read().  A case holds a read handle open in each slot before the last,
     so that the open after the drop takes the last slot, the slot the dropped handle held.  The dropped
     handle holds an 'r+' write of one byte, or an 'r' open after seek(), or an open_circular() 'r' open
-    with a limit.  A flash fault is armed on the last page program of that handle's flush(), which
-    unmounts the filesystem and frees every handle, and mount() follows; or format() runs with the handle
-    open.  The open that reuses the slot then writes a new file of three blocks with 'w', appends to a
-    file with 'a', opens a new name with 'w' and closes it with nothing written, or rewrites bytes past
-    the dropped handle's limit with 'r+'; each is declared to the audit.  Two other drops are not made:
-    mount() of a mounted filesystem runs nothing, and can_mount() runs only on an unmounted filesystem,
-    whose handles are all free already.
+    with a limit.  The opens of a case, and the write or the seek of the handle to drop, are audited as
+    changing no block: the one byte the 'r+' handle wrote waits in its buffer.  A flash fault is armed
+    on the last page program of that handle's flush(), which unmounts the filesystem and frees every
+    handle, and mount() follows; or format() runs with the handle open.  The faulted flush() has sent
+    every page of the copy of the head block and activated nothing, so it leaves that copy whole and
+    inactive in the block named for it, the old head block still the file's: an inactive leftover, which
+    is free and breaks no rule (THEOPSv2.md "What a correct flash holds").  No expectation of the audit
+    describes a new inactive block, so the flush() is proved in this program with the checker: the
+    tables of the check before it are kept, and after it exactly one block differs, the block named,
+    whose first long is the head block's with the lifecycle not yet set, whose CRC is computed for the
+    head block's next lifecycle, and whose bytes after the first long and before the CRC are the head
+    block's.  The mount() that follows is audited from a faulted begin that finds no violation, and
+    changes no block: there is nothing for it to repair.  The open that reuses the slot then writes a
+    new file of three blocks with 'w', appends to a file with 'a', opens a new name with 'w' and closes
+    it with nothing written, or rewrites bytes past the dropped handle's limit with 'r+'; each is
+    declared to the audit.  Two other drops are not made: mount() of a mounted filesystem runs nothing,
+    and can_mount() runs only on an unmounted filesystem, whose handles are all free already.
   - Before an unmount every entry of the lock election is given the lowest count an earlier mount can
     leave in it.  A mount() from another cog after the unmount must still return.  This case runs last;
     after it the election entries are put back as they are at power-up, and no lock is held.
@@ -72,9 +82,20 @@
     own raw reads; that case fails on the worker, and the run goes on.  Each file a case needs is written
     inside an audit, the commit of an unmount with a writer open is audited, and each group that changed
     the flash, and the run, end with the full audit; a group whose calls change no block ends with the
-    audit that proves it.  The first group runs before any format, on whatever the flash holds, and its
-    mount() calls are not audited.  The writes of the format group are not audited, because the opener
-    runs while they are made; the flash its last format leaves is checked at the join to hold a whole
+    audit that proves it.  An unmount() that sets a case up is audited as changing no block.
+  - The can_mount() case damages a block with a raw clear of one bit, outside any audit and read back.
+    can_mount() on the damaged flash and the mount() that repairs it run inside one audit begun on the
+    damage: can_mount() must answer FALSE with E_BAD_BLOCKS_REMOVED in error(), and the mount() must
+    still find the block to remove, return E_BAD_BLOCKS_REMOVED and leave that block cancelled as it
+    was and every other block unchanged.  So a can_mount() that had changed a block fails the audit: the
+    damaged block cancelled early makes the mount() return SUCCESS, and any other block is one no
+    expectation accounts for.  The unmount(), can_mount() and mount() after the repair are audited as
+    changing no block.
+  - Three kinds of call are made outside an audit of the harness, each for the reason given where it is
+    made.  The first group runs before any format, on whatever the flash holds, and its mount() calls
+    are not audited.  The faulted flush() of the handle reuse group is proved with the checker, as said
+    above.  The writes and the formats of the format group are not audited, because the opener runs
+    while they are made; the flash its last format leaves is checked at the join to hold a whole
     filesystem with no file.
 }
 
@@ -189,8 +210,10 @@ CON ' ---- Handle Reuse ----
     REUSE_ONE_BYTE        = 1                                           ' bytes of the write the dropped handle holds
     REUSE_ONE_BLOCK       = 1                                           ' blocks the rewrite replaces
     REUSE_FILE_START      = 0                                           ' file offset of the first byte of a file
-    REUSE_NO_BLOCK        = -1                                          ' block address of a search that found no free block
-    REUSE_FAULT_ERASE     = 1                                           ' the flash waits of a block program, counted from 1: the erase..
+    REUSE_FAULT_BLOCKS    = 1                                           ' blocks the faulted flush() leaves changed: the block named, which holds the copy it programmed
+    REUSE_FIRST_LONG_BYTES = 4                                          ' bytes of a block's first long, which holds its lifecycle
+    REUSE_NO_ERRORS       = 0                                           ' raw reads refused while the head block is copied for the compare
+    REUSE_FAULT_ERASE     = 1                                          ' the flash waits of a block program, counted from 1: the erase..
     REUSE_FAULT_PAGES     = 16                                          ' ..then one for each page
     REUSE_FAULT_LAST_PAGE = REUSE_FAULT_ERASE + REUSE_FAULT_PAGES       ' the wait of the last page, which the chip has been sent
     REUSE_FAULT_DISARM    = 0                                           ' TEST_armFlashFault() value that disarms the countdown
@@ -295,7 +318,8 @@ PUB go() | status, pFailedCall
         status := flash.MOUNT()
 
     if status == flash.SUCCESS
-        audit.auditForget()                             ' format() changed every block outside any audit
+        utils.startTest(@"format() leaves a formatted flash")
+        utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
         audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
@@ -544,6 +568,7 @@ PRI testCanMount() | bCanMount, status
     setUpCrcBlock()
     corruptCrcBlock()
     repairCrcBlock()
+    stableAfterRepair()
     groupEnd()
 
 PRI setUpCrcBlock() | bWritten
@@ -559,17 +584,19 @@ PRI setUpCrcBlock() | bWritten
     utils.evaluateSubValue(bWritten, @"the file is written and the audit passed", TRUE)
     utils.evaluateSubValue(bCrcSetUp, @"the file has one block", TRUE)
 
-PRI corruptCrcBlock() | status, pBlock, bCanMount
-' Unmount, clear a reserved bit of the one-block file's block and read it back, then check can_mount() is FALSE, as one test.
+PRI corruptCrcBlock() | status, pBlock
+' Unmount inside an audit that expects no change, then clear a reserved bit of the one-block file's block, outside any audit, and read it back, as one test.
 
 ' Local Variables:
 ' @local status - what unmount() and the raw clear returned
 ' @local pBlock - address of the block as read back, or an error code
-' @local bCanMount - what can_mount() returned
 
-    utils.startTest(@"can_mount() is FALSE once a block's CRC no longer matches")
-    status := flash.UNMOUNT()
+    utils.startTest(@"set up: unmount(), audited, then break the CRC of the file's block")
+    audit.auditBegin()
+    status := flash.UNMOUNT()                           ' no writer is open, so the unmount has nothing to commit
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): unmount() changed no block", TRUE)
     utils.evaluateSubValue(bCrcSetUp, @"the file was set up", TRUE)
     if bCrcSetUp
         status := flash.raw_clear_bits(crcHeadAddr, CORRUPT_OFFSET, flash.TEST_CORRUPT_BIT)    ' a reserved bit of the first byte, which the block CRC covers
@@ -579,35 +606,52 @@ PRI corruptCrcBlock() | status, pBlock, bCanMount
         utils.evaluateSubValue(pBlock > 0, @"the block was read back", TRUE)
         if pBlock > 0
             utils.evaluateSubValue((BYTE[pBlock] & flash.TEST_CORRUPT_BIT) == 0, @"the reserved bit of the block is clear", TRUE)
-        bCanMount := flash.can_mount()
-        utils.evaluateSubValue(bCanMount, @"can_mount() with the CRC broken", FALSE)
-        utils.evaluateSubValue(flash.mounted(), @"the filesystem is still not mounted", FALSE)
 
-PRI repairCrcBlock() | status, bCanMount
-' mount() cancels the block whose CRC does not match and reports it, audited across it, then a further can_mount() is TRUE, as one test.
+PRI repairCrcBlock() | bCanMount, errCode
+' can_mount() on the flash with the block whose CRC does not match, then the mount() that cancels the block and reports it, inside one audit begun on the damage, as one test.
 
 ' Local Variables:
-' @local status - what unmount() returned
 ' @local bCanMount - what can_mount() returned
+' @local errCode - error() after can_mount()
 
-    utils.startTest(@"mount() removes the block, audited across it, then can_mount() is TRUE")
+    utils.startTest(@"can_mount() is FALSE once a block's CRC no longer matches and changes no block; mount() then removes the block: one audit across both")
     utils.evaluateSubValue(bCrcSetUp, @"the file was set up", TRUE)
     if bCrcSetUp
         audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
         audit.addExpect(fsck.V2_BLOCK_CRC, crcHeadAddr)             ' the one violation: the block of the one-block file, whose head it is
         audit.auditBeginFaulted()
         utils.evaluateSubValue(audit.expectViolations(), @"check() finds exactly the damage", TRUE)
+        ' can_mount() reports the damage and changes nothing, so the mount() after it still finds the block to remove: a can_mount() that had cancelled the
+        ' block leaves the mount() nothing to report, and one that had changed any other block leaves a block the audit's one repair does not account for
+        bCanMount := flash.can_mount()
+        errCode := flash.error()
+        utils.evaluateSubValue(bCanMount, @"can_mount() with the CRC broken", FALSE)
+        utils.evaluateSubStatus(errCode, @"error() after can_mount()", flash.E_BAD_BLOCKS_REMOVED)
+        utils.evaluateSubValue(flash.mounted(), @"the filesystem is still not mounted", FALSE)
         audit.expectStateRepairs()
         mountAndCheck(flash.E_BAD_BLOCKS_REMOVED)       ' a block whose CRC does not match is cancelled and reported
-        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): exactly that block cancelled, nothing else changed", TRUE)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): exactly that block cancelled, by the mount(), and nothing else changed", TRUE)
     else
         mountAndCheck(flash.E_BAD_BLOCKS_REMOVED)
     utils.evaluateSubValue(flash.exists(@crcFile), @"the file of the removed block is gone", FALSE)
+
+PRI stableAfterRepair() | status, bCanMount
+' After the repair, unmount(), can_mount() and mount() change no block, as one test inside an audit that expects no change.
+
+' Local Variables:
+' @local status - what unmount() returned
+' @local bCanMount - what can_mount() returned
+
+    utils.startTest(@"after the repair can_mount() is TRUE, and unmount(), can_mount() and mount() change no block")
+    audit.auditBegin()
     status := flash.UNMOUNT()
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
     bCanMount := flash.can_mount()
     utils.evaluateSubValue(bCanMount, @"can_mount() after the repair", TRUE)
+    utils.evaluateSubValue(flash.mounted(), @"the filesystem is still not mounted", FALSE)
     mountAndCheck(flash.SUCCESS)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): unmount(), can_mount() and mount() after the repair changed no block", TRUE)
 
 PRI testHandlePool() | modeIdx
 ' Open every handle and close it again in every open mode, then check the pool holds every handle.
@@ -800,7 +844,7 @@ PRI testHandleReuse()
     reuseGroupEnd()
 
 PRI reuseCase(pTitle, dropKind, staleKind, reuseKind) | bReady, staleHandle, bDropped
-' One case, as one test: format, write the existing and filler files, open the handle that is dropped, drop it, then reuse its slot inside an audit.
+' One case, as one test: format, write the existing and filler files, each audited, open the handle that is dropped inside an audit that expects no change, drop it, then reuse its slot inside an audit.
 
 ' @param pTitle - address of zstring naming the test
 ' @param dropKind - how the handle is dropped, one of the DROP_ values
@@ -835,20 +879,20 @@ PRI prepareFlash() : bReady | status
     audit.unsteer()                                     ' no block is named for an allocation
     status := flash.format()
     utils.evaluateSubStatus(status, @"format() before the case", flash.SUCCESS)
-    audit.auditForget()                                 ' format() changed every block outside any audit
+    utils.evaluateSubValue(audit.auditFormatted(), @"auditFormatted(): the flash format() left holds no file and no active block", TRUE)
     audit.steerReset()                                  ' the blocks named inside the audit start at the top
     bReady := FALSE
     if status == flash.SUCCESS
         bReady := writeReuseFiles()
 
 PRI writeReuseFiles() : bWritten
-' Write the existing file and the filler file, each by an open() that takes the first slot and frees it again.
+' Write the existing file and the filler file, each inside an audit that expects it new, by an open() that takes the first slot and frees it again.
 
-' @returns bWritten - TRUE when both files were written and closed
+' @returns bWritten - TRUE when both files were written and closed and the audit of each passed
 
-    bWritten := audit.writeFile(@reuseTargetName, REUSE_TARGET_BYTES, REUSE_TARGET_SEED, FALSE)
-    bWritten := audit.writeFile(@reuseFillerName, REUSE_FILLER_BYTES, REUSE_FILLER_SEED, FALSE) AND bWritten
-    utils.evaluateSubValue(bWritten, @"the existing file and the filler file are written", TRUE)
+    bWritten := audit.auditedWrite(@reuseTargetName, REUSE_TARGET_BYTES, REUSE_TARGET_SEED)
+    bWritten := audit.auditedWrite(@reuseFillerName, REUSE_FILLER_BYTES, REUSE_FILLER_SEED) AND bWritten
+    utils.evaluateSubValue(bWritten, @"the existing file and the filler file are written and the audit of each passed", TRUE)
 
 PRI slotHandle() : handle
 ' Return the handle value of the slot the dropped handle holds.
@@ -890,7 +934,7 @@ PRI closeFillers(expectedStatus) : bAsExpected | fillIdx, status
             bAsExpected := FALSE
 
 PRI openStaleHandle(staleKind) : handle | bFillers, writeCount, seekPos
-' Open the filler handles, then open the existing file in the last slot and give the handle the state of its kind.
+' Open the filler handles, then open the existing file in the last slot and give the handle the state of its kind, inside an audit that expects no change: an open for reading and a seek write nothing, and the one byte an "r+" handle writes waits in its buffer (THEOPSv2.md "Treating a file as Modifiable").
 
 ' @param staleKind - what the handle holds, one of the STALE_ values
 ' @returns handle - handle of the file, or a negative error code
@@ -900,6 +944,7 @@ PRI openStaleHandle(staleKind) : handle | bFillers, writeCount, seekPos
 ' @local writeCount - what write() returned
 ' @local seekPos - what seek() returned
 
+    audit.auditBegin()
     bFillers := openFillers()
     utils.evaluateSubValue(bFillers, @"the filler files are open in the slots before the last", TRUE)
     case staleKind
@@ -917,22 +962,36 @@ PRI openStaleHandle(staleKind) : handle | bFillers, writeCount, seekPos
         other:
             handle := flash.open_circular(@reuseTargetName, flash.FILEMODE_READ, CIRC_LIMIT_BYTES)
     utils.evaluateSubValue(handle, @"the handle to drop is the one of the last slot", slotHandle())
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the opens, and the write or the seek of the handle to drop, changed no block", TRUE)
 
-PRI dropByFault(staleHandle) : bDropped | targetBlock, nameStatus, flushStatus, clearStatus, closeStatus, mountStatus
-' Make the last page program of the handle's flush() report a timeout, which unmounts the filesystem and frees every handle, then mount again.
+PRI dropByFault(staleHandle) : bDropped | targetBlock, headAddr, headLong, pBefore, snapStatus, nameStatus, flushStatus, clearStatus, closeStatus, mountStatus
+' Make the last page program of the handle's flush() report a timeout, which unmounts the filesystem and frees every handle; check what the flush() left on the flash against the tables of the check before it; then mount again inside an audit that expects no change.
 
 ' @param staleHandle - handle of the "r+" file that holds a write
 ' @returns bDropped - TRUE when the flush() reported the timeout and mount() succeeded
 
 ' Local Variables:
 ' @local targetBlock - the free block named for the copy the flush() writes
+' @local headAddr - the head block of the existing file before the fault, the block the flush() copies
+' @local headLong - that block's first long
+' @local pBefore - the snapshot buffer, holding the checker's tables as they were before the fault
+' @local snapStatus - what snapshot() returned
 ' @local nameStatus - what naming the block returned
 ' @local flushStatus - what flush() returned
 ' @local clearStatus - what clearing the name returned
 ' @local closeStatus - what close() of the dropped handle returned
 ' @local mountStatus - what mount() returned
 
-    targetBlock := firstFreeBlock()
+    ' the checker's tables are those of the audit that ended with the handle open, which changed no block: the flash as it is before the fault
+    targetBlock := audit.pickTableFree()
+    headAddr := audit.fileBlock(@reuseTargetName, audit.AUDIT_HEAD_PLACE)
+    headLong := fsck.block_first_long(headAddr)
+    pBefore := audit.snapshotBuffer()
+    snapStatus := fsck.snapshot(pBefore)
+    utils.evaluateSubValue(targetBlock <> NO_BLOCK, @"the driver holds a free block to name", TRUE)
+    utils.evaluateSubValue(headAddr <> NO_BLOCK, @"the head block of the existing file is found before the fault", TRUE)
+    utils.evaluateSubStatus(snapStatus, @"snapshot() before the fault", flash.SUCCESS)
     nameStatus := flash.TEST_setTargetBlock(targetBlock)
     ' this program runs this group on one cog, so no other cog calls the filesystem while the countdown is armed
     flash.TEST_armFlashFault(REUSE_FAULT_LAST_PAGE)
@@ -947,10 +1006,46 @@ PRI dropByFault(staleHandle) : bDropped | targetBlock, nameStatus, flushStatus, 
     utils.evaluateSubStatus(closeStatus, @"close() of the dropped handle", flash.E_NOT_MOUNTED)
     utils.evaluateSubValue(closeFillers(flash.E_NOT_MOUNTED), @"close() of each filler handle", TRUE)
     utils.evaluateSubValue(flash.mounted(), @"the filesystem is not mounted", FALSE)
-    mountStatus := flash.mount()                        ' the next mount() recovers the flash as it would after a power loss
+    checkFaultCopy(pBefore, targetBlock, headAddr, headLong)
+    ' the copy the fault left is an inactive leftover, which is free and no violation: the faulted begin finds nothing to repair, and the mount() that
+    ' follows a fault, as it follows a power loss, changes no block (THEOPSv2.md "What a correct flash holds" and "What mount() repairs")
+    audit.auditBeginFaulted()                           ' it checks the flash again and takes the snapshot buffer
+    mountStatus := flash.mount()
     utils.evaluateSubStatus(mountStatus, @"mount() after the fault", flash.SUCCESS)
-    audit.auditForget()                                 ' the fault and the mount changed blocks outside any audit
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the begin after the fault found no violation, and mount() changed no block", TRUE)
     bDropped := flushStatus == flash.E_FLASH_TIMEOUT AND mountStatus == flash.SUCCESS
+
+PRI checkFaultCopy(pBefore, targetBlock, headAddr, headLong) | bChecked, pBlock
+' Check, as checks of the running test, the flash the faulted flush() left against the checker's tables as they were before it: no rule is broken, exactly one block differs, the block named, and it holds the copy of the head block whole and not activated.
+
+' @param pBefore - address of the snapshot of the checker's tables taken before the fault
+' @param targetBlock - the block named for the copy the flush() writes
+' @param headAddr - the head block the flush() copies
+' @param headLong - that block's first long before the fault
+
+' Local Variables:
+' @local bChecked - TRUE when the check read every block
+' @local pBlock - the driver's raw buffer holding the block named, or its code
+
+    bChecked := audit.runCheck(FALSE)
+    utils.evaluateSubValue(bChecked, @"check() after the fault read every block", TRUE)
+    if bChecked
+        utils.evaluateSubValue(fsck.violation_count(), @"violations of the flash the fault left", audit.AUDIT_NO_VIOLATIONS)
+        utils.evaluateSubValue(fsck.diff(pBefore), @"blocks the faulted flush() changed", REUSE_FAULT_BLOCKS)
+        utils.evaluateSubValue(fsck.block_differs(pBefore, targetBlock), @"the block that changed is the block named", TRUE)
+        utils.evaluateSubValue(fsck.block_class(targetBlock), @"the block named is inactive and whole", fsck.CLASS_INACTIVE_WHOLE)
+        ' every page was sent and the activation was refused: the copy holds the head block's first long with the lifecycle bits as an erase leaves them
+        utils.evaluateSubValue(fsck.block_first_long(targetBlock), @"its first long is the head block's, not activated", headLong | audit.FORMAT_LIFE_BYTE_MASK)
+        utils.evaluateSubValue((fsck.block_flags(targetBlock) & fsck.FLAG_MATCHED_MASK) >> fsck.FLAG_MATCHED_SHIFT, @"its CRC is computed for the head block's next lifecycle", audit.formatNextLife(audit.formatLife(headLong)))
+        ' the one byte the handle wrote is the byte the file held, so the copy's bytes between its first long and its CRC are the head block's
+        audit.clearPlantErrors()
+        audit.copyBlock(headAddr)
+        utils.evaluateSubValue(audit.plantErrorCount(), @"raw reads refused while the head block was copied", REUSE_NO_ERRORS)
+        pBlock := flash.raw_read_block(targetBlock)
+        utils.evaluateSubValue(pBlock > 0, @"the block named was read", TRUE)
+        if pBlock > 0
+            utils.evaluateSubValue(audit.firstMismatch(audit.plantBuffer() + REUSE_FIRST_LONG_BYTES, pBlock + REUSE_FIRST_LONG_BYTES, audit.FORMAT_CRC_OFFSET - REUSE_FIRST_LONG_BYTES), @"first byte of the copy, after its first long and before its CRC, that differs from the head block", audit.AUDIT_NO_MISMATCH)
 
 PRI dropByFormat(staleHandle) : bDropped | status, closeStatus
 ' Format with the handle open, then write the existing file and the filler file again; each is written by an open() that takes the first slot and frees it again.
@@ -964,7 +1059,7 @@ PRI dropByFormat(staleHandle) : bDropped | status, closeStatus
 
     status := flash.format()
     utils.evaluateSubStatus(status, @"format() with the handle open", flash.SUCCESS)
-    audit.auditForget()                                 ' format() changed every block outside any audit
+    utils.evaluateSubValue(audit.auditFormatted(), @"auditFormatted(): the flash format() left holds no file and no active block", TRUE)
     audit.steerReset()
     closeStatus := flash.close(staleHandle)             ' format() freed every handle
     utils.evaluateSubStatus(closeStatus, @"close() of the dropped handle", flash.E_BAD_HANDLE)
@@ -972,21 +1067,6 @@ PRI dropByFormat(staleHandle) : bDropped | status, closeStatus
     bDropped := FALSE
     if status == flash.SUCCESS
         bDropped := writeReuseFiles()
-
-PRI firstFreeBlock() : blockAddr | scanAddr
-' Find the highest block the driver's table holds free.
-
-' @returns blockAddr - the block, or REUSE_NO_BLOCK when there is none
-
-' Local Variables:
-' @local scanAddr - the block looked at
-
-    blockAddr := REUSE_NO_BLOCK
-    scanAddr := flash.BLOCKS
-    repeat while --scanAddr >= 0
-        if flash.TEST_blockStateOf(scanAddr) == flash.B_FREE
-            blockAddr := scanAddr
-            quit
 
 PRI reuseSlot(reuseKind) | bFillers, handle, bDone, closeStatus
 ' Inside an audit, hold the filler handles open, take the dropped handle's slot with the open of one kind, use it and close it, and declare the one change the use makes.
@@ -1050,23 +1130,26 @@ PRI testConcurrentMount()
     groupEnd()
 
 PRI setUpRace() | bWritten, stateBits, status
-' Write the one-block file the sampler watches inside an audit, find its head block and its table state, then unmount, as one test.
+' Write the one-block file the sampler watches inside an audit, find its head block and its table state, then unmount inside an audit that expects no change, as one test.
 
 ' Local Variables:
 ' @local bWritten - TRUE when the file was written and the audit passed
 ' @local stateBits - table state of the head block while mounted
 ' @local status - what unmount() returned
 
-    utils.startTest(@"set up: write a one-block file, audited, find its head block, then unmount")
+    utils.startTest(@"set up: write a one-block file, audited, find its head block, then unmount, audited")
     bWritten := audit.auditedWrite(@raceFile, FILE_BYTES, BASE_SEED)
     raceHeadAddr := audit.fileBlock(@raceFile, audit.AUDIT_HEAD_PLACE)
     stateBits := flash.TEST_blockStateOf(raceHeadAddr)                          ' the sampler reads this very table entry
     utils.evaluateSubValue(bWritten, @"the file is written and the audit passed", TRUE)
     utils.evaluateSubValue(raceHeadAddr <> NO_BLOCK AND audit.fileBlock(@raceFile, audit.AUDIT_FIRST_BODY_PLACE) == NO_BLOCK, @"the file has one block", TRUE)
     utils.evaluateSubValue(stateBits, @"table state of its head block while mounted", flash.B_HEAD)
-    status := flash.UNMOUNT()
+    audit.auditBegin()
+    status := flash.UNMOUNT()                           ' no writer is open, so the unmount has nothing to commit
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
     utils.evaluateSubValue(flash.mounted(), @"mounted() after the unmount", FALSE)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): unmount() changed no block", TRUE)
 
 PRI soloMountCase() | startedCount, readyCount, doneCount, bLeftAny
 ' One other cog calls mount() while the main cog samples the table: the sampler sees the build, as one test.

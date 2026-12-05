@@ -29,6 +29,14 @@
   the next lifecycle of the head it replaces and cancels the old chain.  So a "w+" file is audited
   open, with expectOpenWriter(), and again at the commit, with the file it makes or replaces.
 
+  A read that follows a call which can change the flash is made after the audit of that call has
+  ended, against the flash the audit has proved: a read back after a seek that rewrites a block or
+  after a write, and exists() and file_size() after an open that is refused.
+
+  flash_fs.txt gives E_FILE_SEEK for a seek past the end of a file and does not say where the handle
+  is afterwards.  The seek-past-the-end case follows the driver where the document is silent: the
+  refused seek leaves the position where it was, so the write after it is audited at that position.
+
   The last two cases read and seek inside a new w+ file whose head block is not yet on the flash,
   and write past a full last block.  Each runs on its own formatted filesystem, after every other
   case, so a driver that mishandles them cannot disturb the other cases.
@@ -152,7 +160,8 @@ PUB go() | status, pFailedCall
         status := flash.mount()
 
     if status == flash.SUCCESS
-        audit.auditForget()                             ' format() changed every block outside any audit
+        utils.startTest(@"format() leaves a formatted flash")
+        utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
         audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
@@ -283,8 +292,8 @@ PRI refusedMissingOpen(mode, pTitle, pResultMsg, pErrorMsg) | handle, status
     utils.evaluateSubStatus(status, pErrorMsg, flash.E_FILE_NOT_FOUND)
     if audit.isUsableHandle(handle)                     ' an open that was not refused: give its handle back
         utils.evaluateSubStatus(utils.closeHandle(handle), @"close() of the handle the missing name gave", flash.SUCCESS)
-    checkFileAbsent(@missingFile)
     endNoChange(@"auditEnd(): the refused open changed no block")
+    checkFileAbsent(@missingFile)                       ' asked of the flash the audit has proved
 
 PRI testReadRows() | handle, readCount, writeCount
 ' The "r" rows of the mode table: an existing file is read and cannot be written, a missing file is refused.
@@ -355,9 +364,10 @@ PRI testReadWriteSeekCycle() | handle
     utils.startTest(@"return to the first block: the body block is rewritten, and the earlier overwrite reads back")
     if requireHandle(handle)
         seekAndCheck(handle, FILE_START)
-        readAndCheck(handle, FILE_START, EDIT_BYTES * 2)
     flashHoldsAll()
     endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the first body block was rewritten, exactly and only")
+    if audit.isUsableHandle(handle)                     ' the read back follows the audit of the seek that rewrote the block
+        readAndCheck(handle, FILE_START, EDIT_BYTES * 2)
 
     audit.auditBegin()
     utils.startTest(@"read in the third block, then close")
@@ -417,6 +427,7 @@ PRI testFlushRemount() | handle, roundIdx, status
 
     audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_READ_EXTENDED, @"open(,r+) for repeated flushes")
+    utils.startTest(@"open(,r+) alone changes no block")
     endNoChange(@"auditEnd(): the open changed no block")
     repeat FLUSH_ROUNDS with roundIdx
         audit.auditBegin()
@@ -503,12 +514,11 @@ PRI testSeekAfterWrite()
     seekAfterWriteCase(@"open(,r+) for a seek to the previous block", OFFSET_IN_BODY, OFFSET_IN_HEAD, TRUE, TRUE)
     groupEnd()
 
-PRI testSeekPastEnd() | handle, writeCount
-' Seek past the end of an r+ file: the seek is refused and the file gains no gap.
+PRI testSeekPastEnd() | handle
+' Seek past the end of an r+ file: the seek is refused, the file gains no gap, and the write that follows goes where the handle was before the seek.
 
 ' Local Variables:
 ' @local handle - handle of the file being tested
-' @local writeCount - result of the write that follows the refused seek
 
     utils.startTestGroup(@"seek past the end")
     freshFilesystem()
@@ -525,16 +535,22 @@ PRI testSeekPastEnd() | handle, writeCount
         utils.evaluateSubStatus(flash.error(), @"error() after the refused seek", flash.E_FILE_SEEK)
     endNoChange(@"auditEnd(): the refused seek changed no block")
 
-    ' where the handle is after a refused seek is not stated, so the write that follows is not audited: the file's length is what is checked.
-    ' Wherever it is, the handle is open for writing and the flash has room, so the write returns the count it was given and leaves SUCCESS
-    utils.startTest(@"a write after the refused seek, and the close, leave the file no longer")
+    ' flash_fs.txt does not say where the handle is after seek() returns E_FILE_SEEK, so the two audits below follow the driver where the document is silent: the refused seek
+    ' leaves the position where it was, here the start of the file, where the open put it. The write then replaces the first bytes of the file in the handle's buffer and changes
+    ' no block (THEOPSv2.md "Treating a file as Modifiable"), and the close rewrites the one block with them: the file keeps its length
+    audit.auditBegin()
+    utils.startTest(@"a write after the refused seek goes where the handle was, the start of the file, and waits in the buffer")
     if requireHandle(handle)
-        writeCount := flash.write(handle, @editBuf, SMALL_EDIT_BYTES)
-        utils.evaluateSubValue(writeCount, @"write() after the refused seek", SMALL_EDIT_BYTES)
-        utils.evaluateSubStatus(flash.error(), @"error() after that write()", flash.SUCCESS)
-        utils.evaluateSubStatus(utils.closeHandle(handle), @"close()", flash.SUCCESS)
-        audit.auditForget()                             ' the write and the close may have changed the flash outside any audit
-        utils.evaluateSubValue(flash.file_size(@modelFile), @"file_size() after the write", SMALL_BYTES)
+        editWithSeed(handle, FILE_START, SMALL_EDIT_BYTES, SEED_REPLACEMENT)
+    endNoChange(@"auditEnd(): the write after the refused seek changed no block")
+
+    audit.auditBegin()
+    utils.startTest(@"close(): the block is rewritten with the bytes written at the start of the file, and the file is no longer")
+    if requireHandle(handle)
+        closeAndCheck(handle)
+    flashHoldsAll()
+    endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the one block was rewritten with the write at the start of the file, exactly and only")
+    checkFileContent(@modelFile, @modelBuf, SMALL_BYTES)
     groupEnd()
 
 PRI testExtendInBlock()
@@ -585,18 +601,26 @@ PRI testNewFileReadSeekRewrite() | handle
     freshFilesystem()
     fillModel(SMALL_BYTES, SEED_ORIGINAL)
 
+    ' each read back is made after the audit of the write and the seek before it has ended
     audit.auditBegin()
     handle := openChecked(@modelFile, flash.FILEMODE_WRITE_EXTENDED, @"open(,w+) on a new file to rewrite within it")
-    utils.startTest(@"w+ new file: read back, rewrite and read back what was written")
+    utils.startTest(@"w+ new file: write, seek to the start, then read back what was written")
     if requireHandle(handle)
         writePending(handle, FILE_START, SMALL_BYTES, SEED_ORIGINAL)
         seekAndCheck(handle, FILE_START)
+    endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_ORIGINAL, NO_BYTES, SMALL_BYTES, @"auditEnd(): after the write and the seek the name has no file yet and no block changed")
+    if audit.isUsableHandle(handle)
         readAndCheck(handle, FILE_START, SMALL_BYTES)
+
+    audit.auditBegin()
+    utils.startTest(@"w+ new file: rewrite in the middle, seek to the start, then read back the file with the rewrite in it")
+    if requireHandle(handle)
         seekAndCheck(handle, SMALL_MIDDLE)
         editAndWrite(handle, SMALL_MIDDLE, EDIT_BYTES)
         seekAndCheck(handle, FILE_START)
+    endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_ORIGINAL, NO_BYTES, SMALL_BYTES, @"auditEnd(): after the rewrite and the seek the name has no file yet and no block changed")
+    if audit.isUsableHandle(handle)
         readAndCheck(handle, FILE_START, SMALL_BYTES)
-    endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_ORIGINAL, NO_BYTES, SMALL_BYTES, @"auditEnd(): the name has no file yet and no block changed")
 
     audit.auditBegin()
     utils.startTest(@"w+ new file: close() makes the file with the rewrite in it")

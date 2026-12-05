@@ -259,7 +259,7 @@ DAT ' ---- Buffers ----
 
     chunkBuf        BYTE    0[GROW_WRITE_BYTES]                     ' the bytes an "r+" growth writes
 
-PUB go() | status, pFailedCall, caseIdx
+PUB go() | status, pFailedCall, caseIdx, bFormatted
 '' Run every power-loss test, then show the result.
 ''
 
@@ -267,11 +267,13 @@ PUB go() | status, pFailedCall, caseIdx
 ' @local status - status of the calls that start the run
 ' @local pFailedCall - address of the name of the call that failed
 ' @local caseIdx - the planted state run
+' @local bFormatted - TRUE when the proof of the format that starts the run passed
 
     pPlant := audit.plantBuffer()
     pFailedCall := @"format()"
     status := flash.format()                            ' Comment out this line to not erase all files
     if status == flash.SUCCESS
+        bFormatted := audit.auditFormatted()            ' straight after the format: the erase below changes the flash raw
         pFailedCall := @"unmount()"
         status := flash.unmount()
     if status == flash.SUCCESS
@@ -282,9 +284,12 @@ PUB go() | status, pFailedCall, caseIdx
         status := flash.mount()
 
     if status == flash.SUCCESS
+        audit.auditForget()                             ' the erase changed blocks outside any audit
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
         utils.showChipAndDriverVersion()
         utils.setCheckCountPerTest(1)                   ' each check of a case is shown on its own
+        utils.startTest(@"the format() that starts the run leaves a formatted flash")
+        utils.evaluateSubValue(bFormatted, @"auditFormatted()", TRUE)
 
         caseIdx := -1
         repeat while ++caseIdx < PLANT_COUNT
@@ -771,7 +776,7 @@ PRI setLengths(lastLength, lastSeed, faultedLength, faultedSeed)
     newSeed := faultedSeed
 
 PRI openWriter(path) : bReady | status, bWritten, position
-' Open the writer of a path and leave bytes not yet committed; each change to the flash on the way is audited.
+' Open the writer of a path and leave bytes not yet committed; each change to the flash on the way is audited, and the open and each write that stays in the buffer are audited as changing no block.
 
 ' @param path - the writer path: one of the PATH_ values
 ' @returns bReady - TRUE when the writer is open as the path needs
@@ -784,10 +789,10 @@ PRI openWriter(path) : bReady | status, bWritten, position
     bReady := FALSE
     case path
         PATH_W_NEW, PATH_W_MOVE:
+            audit.auditBegin()
             writerHndl := flash.open(@writerName, flash.FILEMODE_WRITE)
             if audit.isUsableHandle(writerHndl)
                 forkHead := audit.pickTableFree()
-                audit.auditBegin()
                 status := audit.steerTo(forkHead)
                 ' the head is programmed inactive when the first byte of the body arrives; the body stays in the buffer
                 bWritten := audit.writePattern(writerHndl, FILE_START, TWO_BLOCK_BYTES, WRITER_SEED, FALSE)
@@ -795,20 +800,23 @@ PRI openWriter(path) : bReady | status, bWritten, position
                 audit.expectOpenWriter(@writerName, flash.FILEMODE_WRITE, WRITER_SEED, NO_BYTES, TWO_BLOCK_BYTES)
                 bReady := audit.auditEnd() and bWritten and status == flash.SUCCESS
         PATH_APPEND, PATH_APPEND_OLD:
+            audit.auditBegin()
             writerHndl := flash.open(@writerName, flash.FILEMODE_APPEND)
             if audit.isUsableHandle(writerHndl)
-                audit.auditBegin()
                 bWritten := audit.writePattern(writerHndl, oldLength - APPEND_STEP_BYTES, APPEND_STEP_BYTES, WRITER_SEED, FALSE)
                 audit.steer()
                 status := flash.flush(writerHndl)                           ' the flush commits the first bytes appended
                 audit.unsteer()
                 audit.expectAppended(@writerName, WRITER_SEED, oldLength - APPEND_STEP_BYTES, APPEND_STEP_BYTES)
                 bReady := audit.auditEnd() and bWritten and status == flash.SUCCESS
-                bReady := audit.writePattern(writerHndl, oldLength, APPEND_STEP_BYTES, WRITER_SEED, FALSE) and bReady
+                audit.auditBegin()                                          ' the bytes the faulted close will commit stay in the buffer
+                bWritten := audit.writePattern(writerHndl, oldLength, APPEND_STEP_BYTES, WRITER_SEED, FALSE)
+                audit.expectNoChange()
+                bReady := audit.auditEnd() and bWritten and bReady
         PATH_R_PLUS:
+            audit.auditBegin()
             writerHndl := flash.open(@writerName, flash.FILEMODE_READ_EXTENDED)
             if audit.isUsableHandle(writerHndl)
-                audit.auditBegin()
                 bWritten := audit.writePattern(writerHndl, FILE_START, REWRITE_BYTES, RP_FLUSH_SEED, FALSE)
                 audit.steer()
                 status := flash.flush(writerHndl)                           ' the flush commits the first rewrite
@@ -816,22 +824,33 @@ PRI openWriter(path) : bReady | status, bWritten, position
                 audit.expectRun(FILE_START, REWRITE_BYTES, RP_FLUSH_SEED)
                 audit.expectBlocksRewritten(@writerName, ONE_BLOCK)
                 bReady := audit.auditEnd() and bWritten and status == flash.SUCCESS
+                audit.auditBegin()                                          ' the rewrite the faulted flush will commit stays in the buffer
                 position := flash.seek(writerHndl, FILE_START, flash.SK_FILE_START)
-                bReady := audit.writePattern(writerHndl, FILE_START, REWRITE_BYTES, RP_FAULT_SEED, FALSE) and bReady and position == FILE_START
+                bWritten := audit.writePattern(writerHndl, FILE_START, REWRITE_BYTES, RP_FAULT_SEED, FALSE)
+                audit.expectNoChange()
+                bReady := audit.auditEnd() and bWritten and bReady and position == FILE_START
         PATH_W_PLUS, PATH_W_PLUS_OLD, PATH_W_PLUS_NEW:
+            audit.auditBegin()
             writerHndl := flash.open(@writerName, flash.FILEMODE_WRITE_EXTENDED)
             if audit.isUsableHandle(writerHndl)
-                bReady := audit.writePattern(writerHndl, FILE_START, WP_NEW_BYTES, WP_NEW_SEED, FALSE)   ' one block, in the buffer
+                bWritten := audit.writePattern(writerHndl, FILE_START, WP_NEW_BYTES, WP_NEW_SEED, FALSE)   ' one block, in the buffer
+                audit.expectNoChange()
+                bReady := audit.auditEnd() and bWritten
         PATH_CIRCULAR:
+            audit.auditBegin()
             writerHndl := flash.open_circular(@writerName, flash.FILEMODE_APPEND, CIRC_LIMIT)
             if audit.isUsableHandle(writerHndl)
-                bReady := audit.writePattern(writerHndl, CIRC_LIMIT, CIRC_APPEND_BYTES, CIRC_SEED, FALSE)   ' fits the last block, in the buffer
+                bWritten := audit.writePattern(writerHndl, CIRC_LIMIT, CIRC_APPEND_BYTES, CIRC_SEED, FALSE)   ' fits the last block, in the buffer
+                audit.expectNoChange()
+                bReady := audit.auditEnd() and bWritten
         other:
+            audit.auditBegin()
             writerHndl := flash.open(@writerName, flash.FILEMODE_READ_EXTENDED)
             if audit.isUsableHandle(writerHndl)
                 position := flash.seek(writerHndl, GROW_BASE_BYTES, flash.SK_FILE_START)
                 audit.patternFill(@chunkBuf, GROW_BASE_BYTES, GROW_WRITE_BYTES, WRITER_SEED)
-                bReady := position == GROW_BASE_BYTES
+                audit.expectNoChange()                                      ' the open and the seek read the file and write nothing
+                bReady := audit.auditEnd() and position == GROW_BASE_BYTES
 
 PRI injectStep(waitNumber) | nameStatus, faultStatus, errCode, nextStatus
 ' Record the flash, name the block the faulted call allocates, arm the countdown, make the call, disarm, let the chip settle, and check the call and the next one, as one test.
@@ -1232,6 +1251,8 @@ PRI testUnmountedFault() | status, digestBefore, bAnswer, errCode, refusedBefore
         utils.evaluateSubValue(flash.TEST_refusedBlockCount(), @"refused block programs: the fault refused it before the range check", refusedBefore)
         utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem after the program", flash.SUCCESS)
         utils.evaluateSubValue(crcNow, @"the sector below the filesystem is unchanged", crcBefore)
+        if countedCheck(TRUE)
+            utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after the refused program: flash_digest() unchanged, so no block of the filesystem changed", digestBefore)
     mountStep()                                                             ' mount() waits for the chip, clears the fault and mounts
     groupEndStep()
 
@@ -1279,8 +1300,8 @@ PRI testRawRefusals() | status, freeAddr, digestBefore
     mountStep()
     groupEndStep()
 
-PRI guardGroup(blockOp, pTitle) | crcStatus, crcBefore, refusedBefore, status, errCode, nextStatus, crcNow
-' Refuse a block program below the filesystem while it is mounted, as a test group: the fault exit, the sector below unchanged, and an audited mount() that recovers.
+PRI guardGroup(blockOp, pTitle) | crcStatus, crcBefore, refusedBefore, status, errCode, nextStatus, crcNow, digestBefore
+' Refuse a block program below the filesystem while it is mounted, as a test group: the fault exit, the sector below and every block of the filesystem unchanged, and an audited mount() that recovers.
 
 ' @param blockOp - the primitive TEST_programBelowFs() calls: flash.TEST_BLK_PROGRAM or flash.TEST_BLK_CORRUPT
 ' @param pTitle - address of zstring naming the test
@@ -1293,6 +1314,7 @@ PRI guardGroup(blockOp, pTitle) | crcStatus, crcBefore, refusedBefore, status, e
 ' @local errCode - error() after the refused call
 ' @local nextStatus - what the call after the refusal returned
 ' @local crcNow - CRC of that sector after the refused call
+' @local digestBefore - flash_digest() before the refused call
 
     utils.startTestGroup(@"a block program refused below the filesystem while it is mounted")
     utils.startTest(@"set up: write the second file, audited, and open it for reading")
@@ -1304,7 +1326,8 @@ PRI guardGroup(blockOp, pTitle) | crcStatus, crcBefore, refusedBefore, status, e
 
     utils.startTest(pTitle)
     utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
-    if bSetUp
+    if bSetUp and countedCheck(TRUE)
+        digestBefore := fsck.flash_digest()
         crcStatus, crcBefore := flash.TEST_readBelowFsCrc()
         utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem before the call", flash.SUCCESS)
         refusedBefore := flash.TEST_refusedBlockCount()
@@ -1320,6 +1343,8 @@ PRI guardGroup(blockOp, pTitle) | crcStatus, crcBefore, refusedBefore, status, e
         crcStatus, crcNow := flash.TEST_readBelowFsCrc()
         utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem after the call", flash.SUCCESS)
         utils.evaluateSubValue(crcNow, @"the sector below the filesystem is unchanged", crcBefore)
+        if countedCheck(TRUE)
+            utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after the refused call: flash_digest() unchanged, so no block of the filesystem changed", digestBefore)
     mountStep()                                                             ' mount() clears the fault and mounts
     groupEndStep()
 
