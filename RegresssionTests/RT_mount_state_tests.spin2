@@ -12,7 +12,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 05 DEC 2026
 ''
 '' =================================================================================================
 
@@ -28,10 +28,13 @@
   Several groups start other cogs that call the driver.  Every wait for them is bounded by this
   program's own time limit: a worker that has not returned by then is recorded as a failure and stopped,
   and the run goes on.  The main cog makes every check, because the harness counts tests per cog.
-  - The first group runs before any mount(), so no cog has created the driver's lock yet.  The main cog
-    first takes every hub lock LOCKNEW still gives (the harness and, in a DEBUG build, the debugger hold
-    one each already).  Cogs released together then call mount(): each must return E_NO_LOCK_AVAIL.
-    One lock is then given back, and mount() from a cog none of them ran on must create the lock.
+  - The run starts with format(), proved with auditFormatted(), then unmount() and the reset of the lock
+    election, which gives the driver's lock back to the hub.  So the first group meets an empty flash,
+    whatever the program run before this one left, and its mount() is quick; and no cog has created the
+    driver's lock, as before the first mount() of a run.  The main cog first takes every hub lock
+    LOCKNEW still gives (the harness and, in a DEBUG build, the debugger hold one each already).  Cogs
+    released together then call mount(): each must return E_NO_LOCK_AVAIL.  One lock is then given
+    back, and mount() from a cog none of them ran on must create the lock.
   - The lock created by the first mount() is kept for the rest of the run, so a later mount() from any
     cog needs no election.  mount(), unmount() and mount() again run from the main cog, then the second
     mount() runs from another cog.
@@ -92,11 +95,13 @@
     expectation accounts for.  The unmount(), can_mount() and mount() after the repair are audited as
     changing no block.
   - Three kinds of call are made outside an audit of the harness, each for the reason given where it is
-    made.  The first group runs before any format, on whatever the flash holds, and its mount() calls
-    are not audited.  The faulted flush() of the handle reuse group is proved with the checker, as said
-    above.  The writes and the formats of the format group are not audited, because the opener runs
-    while they are made; the flash its last format leaves is checked at the join to hold a whole
-    filesystem with no file.
+    made.  The mount() calls of the first group are made with no audit open: a raw read of the audit
+    would create the driver's lock, which the group needs absent.  In the full build the format() after
+    the group is proved exactly and only against the proof of the format() that starts the run, so
+    those calls changed no block.  The faulted flush() of the handle reuse group is proved with the
+    checker, as said above.  The writes and the formats of the format group are not audited, because
+    the opener runs while they are made; the flash its last format leaves is checked at the join to
+    hold a whole filesystem with no file.
 }
 
 CON
@@ -153,6 +158,8 @@ CON ' ---- Worker Cogs ----
     FORMAT_ROUNDS       = 3                                         ' formats made while the opener loops on open()
     NO_STATUS           = 1                                         ' a status no call returns, held until a worker records one
     NO_COG              = -1                                        ' cog number of a worker that did not start
+    NO_DRIVER_LOCK      = -1                                        ' the driver's lock, as TEST_electionState() gives it, while no cog has created it
+    NO_ENTRIES          = 0                                         ' election entries a cog holds once the election is as at power-up
     ELECTION_ROUND_COUNT = 200                                      ' rounds of the first group a build with ELECTION_ROUNDS defined runs
 
     ' The locked method each lock waiter calls, one for each waiter:
@@ -306,10 +313,11 @@ PUB go() | status, pFailedCall
 ' @local pFailedCall - address of the name of the call that failed
 
     utils.setCheckCountPerTest(1)                       ' each check of a case is shown on its own
+    startFromEmptyFlash()                               ' both builds: the first group meets an empty flash, and no driver lock
 #ifdef ELECTION_ROUNDS
     repeatNoFreeLock()                                  ' this build runs only the first group, ELECTION_ROUND_COUNT times
 #else
-    testNoFreeLock()                                   ' runs before any other mount(), while no cog has created the driver's lock
+    testNoFreeLock()                                   ' runs straight after the election reset, while no cog has created the driver's lock
 
     pFailedCall := @"format()"
     status := flash.FORMAT()                            ' Comment out this line to not erase all files
@@ -345,8 +353,37 @@ PUB go() | status, pFailedCall
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_mount_state_tests")
 
+PRI startFromEmptyFlash() | status, bFormatted, entryIdx, heldCount
+' Format the flash and prove the format, unmount, and put the lock election back as it is at power-up, which gives the driver's lock back to the hub, as one test: the first group then meets an empty flash, whatever the program run before this one left, and no cog has created the driver's lock.
+
+' Local Variables:
+' @local status - what format(), unmount() and the election reset returned
+' @local bFormatted - TRUE when the proof of the format passed
+' @local entryIdx - number of the election entry being read, its cog
+' @local heldCount - election entries that still hold a cog's count
+
+    utils.startTestGroup(@"the run starts from an empty flash, not mounted, with no driver lock")
+    utils.startTest(@"format(), unmount() and the election reset: a formatted flash, not mounted, and the election as at power-up")
+    status := flash.format()
+    utils.evaluateSubStatus(status, @"format()", flash.SUCCESS)
+    bFormatted := audit.auditFormatted()                ' made before the reset: a raw read creates the driver's lock when there is none
+    utils.evaluateSubValue(bFormatted, @"auditFormatted(): the flash format() left holds no file and no active block", TRUE)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    status := flash.TEST_resetElection()                ' the lock format() created goes back to the hub
+    utils.evaluateSubStatus(status, @"TEST_resetElection() after the unmount", flash.SUCCESS)
+    flash.TEST_electionState(@electionState)            ' read without the lock, so it creates none
+    heldCount := 0
+    repeat flash.TEST_ELECTION_ENTRIES with entryIdx
+        if electionState[flash.TEST_STATE_ENTRIES + entryIdx] <> flash.TEST_COUNT_UNSET
+            heldCount++
+    utils.evaluateSubValue(electionState[flash.TEST_STATE_LOCK], @"the driver's lock after the reset: none", NO_DRIVER_LOCK)
+    utils.evaluateSubValue(electionState[flash.TEST_STATE_ELECTION], @"the election state after the reset", flash.ELECT_NONE)
+    utils.evaluateSubValue(heldCount, @"election entries a cog still holds after the reset", NO_ENTRIES)
+    utils.evaluateSubValue(flash.mounted(), @"mounted() after the reset", FALSE)
+
 PRI testNoFreeLock() | takenCount, startedCount, readyCount, doneCount, workerIdx, retryCog, lockIdx
-' The first mount() of the run, from cogs released together while no hub lock is free, then from another cog once one is free.
+' The first mount() after the election reset, from cogs released together while no hub lock is free, then from another cog once one is free.
 
 ' Local Variables:
 ' @local takenCount - hub locks the main cog holds
@@ -357,7 +394,7 @@ PRI testNoFreeLock() | takenCount, startedCount, readyCount, doneCount, workerId
 ' @local retryCog - the cog of the retry, one none of the first workers ran on
 ' @local lockIdx - number of the held hub lock being given back
 
-    utils.startTestGroup(@"the first mount() with no free hub lock")            ' the harness creates its own lock here, on its first use
+    utils.startTestGroup(@"the first mount() with no free hub lock")            ' the harness created its own lock on its first use, before this group
     takenCount := takeFreeLocks()
 
     utils.startTest(@"mount() from cogs released together with no free hub lock: each returns E_NO_LOCK_AVAIL")
@@ -996,10 +1033,10 @@ PRI dropByFault(staleHandle) : bDropped | targetBlock, headAddr, headLong, pBefo
     ' this program runs this group on one cog, so no other cog calls the filesystem while the countdown is armed
     flash.TEST_armFlashFault(REUSE_FAULT_LAST_PAGE)
     flushStatus := flash.flush(staleHandle)             ' the last page was sent before its wait reports a timeout
-    flash.TEST_armFlashFault(REUSE_FAULT_DISARM)
+    flash.TEST_armFlashFault(REUSE_FAULT_DISARM)        ' ends the page program the failed wait left open and waits for the chip
     clearStatus := flash.TEST_setTargetBlock(flash.NOT_ENABLED)
     closeStatus := flash.close(staleHandle)             ' the fault unmounted the filesystem and freed every handle
-    waitms(REUSE_SETTLE_MS)                             ' the chip finishes the page program the reported timeout did not wait for
+    waitms(REUSE_SETTLE_MS)                             ' margin: the disarm has waited for the page program the reported timeout did not wait for
     utils.evaluateSubStatus(nameStatus, @"name the block", flash.SUCCESS)
     utils.evaluateSubStatus(flushStatus, @"the flush() of the handle", flash.E_FLASH_TIMEOUT)
     utils.evaluateSubStatus(clearStatus, @"clear the name", flash.SUCCESS)

@@ -10,7 +10,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 05 DEC 2026
 ''
 '' =================================================================================================
 
@@ -36,8 +36,9 @@
   A fault group: format, write the second file and the writer's file, open the second for reading and
   open the writer with bytes not yet committed, each change audited.  Then the countdown of
   TEST_armFlashFault() makes the Nth flash wait of the commit report a timeout: the command of that wait
-  was already sent, so the chip carries it out, and nothing after it is sent.  A block program is one
-  erase wait and one wait for each of its sixteen pages; an activate and a cancel are one wait each.
+  was already sent, and the disarm that follows the faulted call ends it and waits for the chip, so the
+  chip carries it out, and nothing after it is sent.  A block program is one erase wait and one wait
+  for each of its sixteen pages; an activate and a cancel are one wait each.
   The block the commit takes is named with TEST_setTargetBlock(), so no allocation moves a block the
   test did not name; the trim of a circular file and the growth of an "r+" file make two allocations
   in one call, and the second always moves the block the first took to a free block the driver picks,
@@ -49,10 +50,11 @@
   exactly as its last commit left it or exactly as the faulted commit made it, never a mix.
 
   Further groups put the fault inside the recovering mount() and inside can_mount() while the filesystem
-  is not mounted, refuse a block program below the filesystem while it is mounted, give the raw block
-  methods addresses just outside the filesystem, and make a file with create_file() while one free
-  block is named.  Every group runs on this one cog, so no other cog calls the filesystem while a
-  countdown is armed.
+  is not mounted, where a block program below the filesystem is then refused and counted and a block
+  program of a free block inside it is refused by the fault and leaves the block as it was, refuse a
+  block program below the filesystem while it is mounted, give the raw block methods addresses just
+  outside the filesystem, and make a file with create_file() while one free block is named.  Every
+  group runs on this one cog, so no other cog calls the filesystem while a countdown is armed.
 }
 
 CON
@@ -181,8 +183,8 @@ CON ' ---- Fault Injection ----
     #0, AT_NONE, AT_NAMED, AT_HEAD, AT_BODY, AT_SECOND, AT_LAST
 
     ' The state a block reads raw in after the fault, which shows which flash wait failed. The wait that fails is
-    ' the poll after a command that was sent, so the chip carries that command out (the settle time covers it) and
-    ' no later command is sent:
+    ' the poll after a command that was sent, so the chip carries that command out (the disarm ends the command and
+    ' waits for the chip) and no later command is sent:
     '  RAW_NONE     - no block is compared
     '  RAW_ERASED   - its first long and its CRC long erased: the erase was the last command, no page programmed
     '  RAW_PART     - its first long programmed, its CRC long erased: a page program after the first and before the last failed
@@ -876,9 +878,9 @@ PRI injectStep(waitNumber) | nameStatus, faultStatus, errCode, nextStatus
         flash.TEST_armFlashFault(waitNumber)
         faultStatus := faultedCall()                    ' the armed wait reports a timeout and the call stops there, as a power loss there would
         errCode := flash.error()
-        flash.TEST_armFlashFault(FAULT_DISARM)          ' a countdown left armed would fire inside the recovering mount()
+        flash.TEST_armFlashFault(FAULT_DISARM)          ' ends the command the failed wait left open and waits for the chip; a countdown left armed would fire inside the recovering mount()
         audit.unsteer()
-        waitms(FAULT_SETTLE_MS)                         ' the chip finishes the erase, program or lifecycle program the reported timeout did not wait for
+        waitms(FAULT_SETTLE_MS)                         ' margin: the disarm has waited for the erase, program or lifecycle program the reported timeout did not wait for
         nextStatus := flash.close(writerHndl)           ' the fault unmounted the filesystem and freed every handle
         DEBUG("  block ", uhex_word_(namedAddr), " named, flash wait ", udec_(waitNumber), " fails")
         utils.evaluateSubValue(namedAddr <> NO_BLOCK, @"a block is named for the allocation", TRUE)
@@ -1207,8 +1209,8 @@ PRI addKept(pName, byteCount, seed, startOffset)
         keptStarts[keptCnt] := startOffset
         keptCnt++
 
-PRI testUnmountedFault() | status, digestBefore, bAnswer, errCode, refusedBefore, crcStatus, crcBefore, crcNow
-' A flash wait that fails in can_mount() while the filesystem is not mounted: can_mount() is FALSE with E_FLASH_TIMEOUT and changes no block, block programs stay refused, and mount() recovers.
+PRI testUnmountedFault() | status, digestBefore, bAnswer, errCode, refusedBefore, crcStatus, crcBefore, crcNow, bRaised
+' A flash wait that fails in can_mount() while the filesystem is not mounted: can_mount() is FALSE with E_FLASH_TIMEOUT and changes no block, a block program below the filesystem is refused and counted, a block program inside it stays refused, and mount() recovers.
 
 ' Local Variables:
 ' @local status - what the set-up calls and the refused program returned
@@ -1219,6 +1221,7 @@ PRI testUnmountedFault() | status, digestBefore, bAnswer, errCode, refusedBefore
 ' @local crcStatus - what the read of the sector below the filesystem returned
 ' @local crcBefore - CRC of that sector before the program
 ' @local crcNow - CRC of that sector after it
+' @local bRaised - TRUE when the faulted can_mount() reported the timeout, which raises the device fault
 
     utils.startTestGroup(@"a flash wait that fails in can_mount() while the filesystem is not mounted")
     utils.startTest(@"set up: write the second file, audited, and unmount")
@@ -1228,14 +1231,16 @@ PRI testUnmountedFault() | status, digestBefore, bAnswer, errCode, refusedBefore
     utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
     bSetUp := bSetUp and status == flash.SUCCESS
 
-    utils.startTest(@"can_mount() whose flash wait fails returns FALSE with E_FLASH_TIMEOUT and changes no block; block programs stay refused until mount()")
+    utils.startTest(@"can_mount() whose flash wait fails returns FALSE with E_FLASH_TIMEOUT and changes no block; a block program below the filesystem is then refused for its address and counted")
     utils.evaluateSubValue(bSetUp, @"the files were set up", TRUE)
+    bRaised := FALSE
     if bSetUp and countedCheck(TRUE)
         digestBefore := fsck.flash_digest()
         flash.TEST_armFlashFault(WAIT_READY_CHECK)
         bAnswer := flash.can_mount()                    ' the armed wait reports a timeout, so no block is checked
         errCode := flash.error()
-        flash.TEST_armFlashFault(FAULT_DISARM)
+        flash.TEST_armFlashFault(FAULT_DISARM)          ' no command is open after a ready check: the disarm finds the chip ready
+        bRaised := errCode == flash.E_FLASH_TIMEOUT
         utils.evaluateSubValue(bAnswer, @"can_mount()", FALSE)
         utils.evaluateSubStatus(errCode, @"error() after can_mount()", flash.E_FLASH_TIMEOUT)
         utils.evaluateSubValue(flash.mounted(), @"the filesystem is not mounted", FALSE)
@@ -1244,17 +1249,55 @@ PRI testUnmountedFault() | status, digestBefore, bAnswer, errCode, refusedBefore
         refusedBefore := flash.TEST_refusedBlockCount()
         crcStatus, crcBefore := flash.TEST_readBelowFsCrc()
         utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem before the program", flash.SUCCESS)
-        ' the device fault stays raised until mount() or format(): the program is refused without being counted
+        ' a block outside the filesystem is refused before the fault is looked at, so it is counted with the fault raised as without it
         status := flash.TEST_programBelowFs(flash.TEST_BLK_PROGRAM)
         crcStatus, crcNow := flash.TEST_readBelowFsCrc()
-        utils.evaluateSubStatus(status, @"a block program while the fault is raised and the filesystem is not mounted", flash.SUCCESS)
-        utils.evaluateSubValue(flash.TEST_refusedBlockCount(), @"refused block programs: the fault refused it before the range check", refusedBefore)
+        utils.evaluateSubStatus(status, @"a block program below the filesystem while the fault is raised and the filesystem is not mounted", flash.SUCCESS)
+        utils.evaluateSubValue(flash.TEST_refusedBlockCount(), @"refused block programs: the block below the filesystem is refused for its address and counted, with the fault raised", refusedBefore + ONE_REFUSAL)
         utils.evaluateSubStatus(crcStatus, @"read the sector below the filesystem after the program", flash.SUCCESS)
         utils.evaluateSubValue(crcNow, @"the sector below the filesystem is unchanged", crcBefore)
         if countedCheck(TRUE)
             utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after the refused program: flash_digest() unchanged, so no block of the filesystem changed", digestBefore)
+    namedProgramStep(bRaised, refusedBefore + ONE_REFUSAL, digestBefore)
     mountStep()                                                             ' mount() waits for the chip, clears the fault and mounts
     groupEndStep()
+
+PRI namedProgramStep(bRaised, refusedWant, digestBefore) | freeAddr, nameStatus, status, clearStatus, pBlock
+' Hand a free block inside the filesystem to the block program while the device fault is raised and the filesystem is not mounted, as one test: the program is refused without being counted, and the block, read raw, and the whole flash are as before.
+
+' @param bRaised - TRUE when the faulted can_mount() reported the timeout, which raises the device fault
+' @param refusedWant - the refused block programs the count must still show: those before the fault and the one refused below the filesystem
+' @param digestBefore - flash_digest() before the fault
+
+' Local Variables:
+' @local freeAddr - a block no file uses
+' @local nameStatus - what naming the block returned
+' @local status - what the refused program returned
+' @local clearStatus - what clearing the name returned
+' @local pBlock - the driver's raw buffer holding the block after the program, or its code
+
+    utils.startTest(@"a block program of a free block inside the filesystem is refused while the fault is raised: it is not counted, and the block reads as before")
+    utils.evaluateSubValue(bRaised, @"the fault was raised", TRUE)
+    if bRaised
+        freeAddr := audit.pickFreeAddr(TOP_ADDR)
+        audit.clearPlantErrors()
+        audit.copyBlock(freeAddr)                       ' the block as it reads before the program, kept in the plant image
+        nameStatus := flash.TEST_setTargetBlock(freeAddr)
+        ' the fault is raised, so the primitive must send nothing: a program carried out would erase the block and leave a test image in it
+        status := flash.TEST_programBelowFs(flash.TEST_BLK_PROGRAM_NAMED)
+        clearStatus := flash.TEST_setTargetBlock(flash.NOT_ENABLED)
+        pBlock := flash.raw_read_block(freeAddr)
+        utils.evaluateSubValue(freeAddr <> NO_BLOCK, @"a block no file uses is found", TRUE)
+        utils.evaluateSubValue(audit.plantErrorCount(), @"raw reads refused while the block was copied before the program", NO_ERRORS)
+        utils.evaluateSubStatus(nameStatus, @"name the block", flash.SUCCESS)
+        utils.evaluateSubStatus(status, @"a program of the named block while the fault is raised and the filesystem is not mounted", flash.SUCCESS)
+        utils.evaluateSubStatus(clearStatus, @"clear the name", flash.SUCCESS)
+        utils.evaluateSubValue(flash.TEST_refusedBlockCount(), @"refused block programs: a block inside the filesystem that the fault refuses is not counted", refusedWant)
+        utils.evaluateSubValue(pBlock >= 0, @"the block was read raw after the program", TRUE)
+        if pBlock >= 0
+            utils.evaluateSubValue(audit.firstMismatch(pPlant, pBlock, audit.FORMAT_BLOCK_BYTES), @"first byte of the block that differs from before the program", audit.AUDIT_NO_MISMATCH)
+        if countedCheck(TRUE)
+            utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after the refused program: flash_digest() unchanged, so no block of the filesystem changed", digestBefore)
 
 PRI testRawRefusals() | status, freeAddr, digestBefore
 ' The raw block methods refuse the block addresses just outside the filesystem, the programming test control refuses an operation it does not have, and the raw methods accept the first and last addresses.

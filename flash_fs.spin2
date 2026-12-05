@@ -4997,9 +4997,11 @@ CON { constants exposed for regression testing }
     E_TEST_MOUNTED             = -98
 
     ' The operations TEST_programBelowFs() takes:
-    '  TEST_BLK_PROGRAM  - program a block from an image, as flash_program_block() does
-    '  TEST_BLK_CORRUPT  - clear one bit of the first byte of a block, as flash_program_bit() does
+    '  TEST_BLK_PROGRAM       - program the block below the file system from an image, as flash_program_block() does
+    '  TEST_BLK_PROGRAM_NAMED - program the block TEST_setTargetBlock() named, inside the file system, the same way
+    '  TEST_BLK_CORRUPT       - clear one bit of the first byte of the block below the file system, as flash_program_bit() does
     TEST_BLK_PROGRAM           = 1
+    TEST_BLK_PROGRAM_NAMED     = 2
     TEST_BLK_CORRUPT           = 4
 
     TEST_CORRUPT_BIT           = %0000_0100                         ' a reserved bit of the first byte of a block, covered by the block CRC
@@ -5292,52 +5294,98 @@ PUB TEST_readBelowFsCrc() : status, crc
 
     LONG[@errorCode][COGID()] := status
 
-PUB TEST_programBelowFs(blockOp) : status
-'' TEST METHOD: hand relative block TEST_BLOCK_BELOW_FS to a flash programming primitive, which must refuse it
+PUB TEST_programBelowFs(blockOp) : status | block_address
+'' TEST METHOD: hand a block to a flash programming primitive, which must refuse it
 ''
-'' This exists to prove the range check of flash_program_block() and flash_program_bit(): it calls the primitive
-'' directly with a block address outside 0..BLOCKS-1, which the file system's own calls never pass. Each call that is
-'' refused raises TEST_refusedBlockCount() by one.
+'' TEST_BLK_PROGRAM and TEST_BLK_CORRUPT prove the range check of flash_program_block() and flash_program_bit(): each
+'' calls the primitive directly with relative block TEST_BLOCK_BELOW_FS, a block address outside 0..BLOCKS-1, which
+'' the file system's own calls never pass. Each call that is refused raises TEST_refusedBlockCount() by one, whether
+'' or not the device fault is raised: the primitive checks the range first.
 ''
-'' A refusal also raises the device fault, as a flash wait that times out does: every block program is then
+'' A refusal for range also raises the device fault, as a flash wait that times out does: every block program is then
 '' refused until the next mount() or format() clears it. Called while the file system is NOT mounted, the call
 '' returns SUCCESS and the fault waits for that mount(). Called while it is mounted, the call takes the fault exit:
 '' it returns E_FLASH_TIMEOUT with the file system unmounted, every later call returns E_NOT_MOUNTED, and mount()
 '' recovers it.
 ''
-'' @param blockOp - the primitive: TEST_BLK_PROGRAM calls flash_program_block(), TEST_BLK_CORRUPT calls flash_program_bit()
-'' @returns status - SUCCESS (0) if the primitive was called with the file system not mounted, E_FLASH_TIMEOUT if
-'' .. it was called with the file system mounted, E_TEST_BAD_BLOCK_ARG if blockOp is neither of those, or
+'' TEST_BLK_PROGRAM_NAMED proves that a raised device fault refuses a block inside the file system: it calls
+'' flash_program_block() with the block TEST_setTargetBlock() named, and leaves the name for the caller to clear.
+'' While the device fault is raised the primitive sends nothing to the flash, the block stays as it was and
+'' TEST_refusedBlockCount() does not rise. With no fault raised the primitive erases the block and programs it,
+'' inactive, from a test image: so name a block no file uses, and call this only while the fault is raised.
+''
+'' @param blockOp - the primitive and its block: TEST_BLK_PROGRAM and TEST_BLK_PROGRAM_NAMED call
+'' .. flash_program_block(), TEST_BLK_CORRUPT calls flash_program_bit()
+'' @returns status - SUCCESS (0) if the primitive was called and the call did not take the fault exit,
+'' .. E_FLASH_TIMEOUT if it took the fault exit, E_TEST_BAD_BLOCK_ARG if blockOp is none of those, or is
+'' .. TEST_BLK_PROGRAM_NAMED while no block inside 0..BLOCKS-1 is named (the primitive is not called), or
 '' .. E_NO_LOCK_AVAIL if the lock could not be created
 
+' Local Variables:
+' @local block_address - the block handed to the primitive
+
     status := SUCCESS
-    if NOT lookdown(blockOp : TEST_BLK_PROGRAM, TEST_BLK_CORRUPT)
+    block_address := TEST_BLOCK_BELOW_FS
+    if blockOp == TEST_BLK_PROGRAM_NAMED
+        block_address := fsTargetBlock
+    if NOT lookdown(blockOp : TEST_BLK_PROGRAM, TEST_BLK_PROGRAM_NAMED, TEST_BLK_CORRUPT)
         status := E_TEST_BAD_BLOCK_ARG                  ' refuse an operation this method does not have
+    elseif blockOp == TEST_BLK_PROGRAM_NAMED AND (block_address < 0 OR block_address > BLOCKS - 1)
+        status := E_TEST_BAD_BLOCK_ARG                  ' refuse when no block inside the file system is named
     elseif fsLock == -1                                 ' don't acquire lock if already have it
         status := setup_semaphore()
 
     if status == SUCCESS
         repeat while LOCKTRY(fsLock) == 0               ' lock for exlusive use
 
-        if blockOp == TEST_BLK_PROGRAM
-            flash_program_block(TEST_BLOCK_BELOW_FS, @block2ForUser, 0)
+        if blockOp == TEST_BLK_CORRUPT
+            flash_program_bit(block_address, 0)
         else
-            flash_program_bit(TEST_BLOCK_BELOW_FS, 0)
+            flash_program_block(block_address, @block2ForUser, 0)
         status := release_lock(status)                  ' release the lock, we're done with it
 
     LONG[@errorCode][COGID()] := status
 
-PUB TEST_armFlashFault(waitCount)
+PUB TEST_armFlashFault(waitCount) | heldLock
 '' TEST METHOD: make a later flash wait report a timeout, or disarm one that is armed
 ''
 '' Armed at waitCount, each flash wait counts the countdown down by one, and the waitCount-th wait from now (1 is
 '' the next one) reports a timeout without polling the chip: it raises the device fault, as a chip still busy at
 '' the bound would, and disarms the countdown. Every flash erase, page program and lifecycle-bit program has one
-'' wait. A waitCount of 0, or below, disarms it. The countdown is shared by every cog. The lock is not taken.
+'' wait. A waitCount of 0, or below, disarms it. The countdown is shared by every cog.
+''
+'' The wait that reports the timeout sends nothing to the chip, so the command sent before it is left open: chip
+'' select is still low, and the chip starts an erase or a program only when chip select rises. A disarm made while
+'' the device fault is raised therefore makes one flash wait of its own: its first status read raises chip select,
+'' which ends the open command so the chip carries it out, and it polls until the chip is ready, within the bound of
+'' every flash wait. The flash is then as a wait that really timed out leaves it once the chip has finished: that
+'' command carried out and nothing after it sent. The device fault is left raised, so every block program stays
+'' refused until mount() or format() clears it; a chip still busy at the bound leaves it raised too. error() is not
+'' changed.
+''
+'' A disarm with no device fault raised, as when the armed wait was never reached, sends nothing to the chip, and
+'' arming sends nothing.
+''
+'' The caller's part: no other cog may call the driver from the arming until the disarm has returned, and the disarm
+'' follows the faulted call at once, before any call that reads the flash. The faulted call has released the lock
+'' with the command still open, so a read made first would end the command itself and be answered by a busy chip.
+'' The disarm's wait is made holding the driver's lock, which it takes and releases; when TEST_resetElection() has
+'' returned the lock to the hub since the fault, the wait is made with no lock.
 ''
 '' @param waitCount - the flash wait, counted from 1, that reports the timeout, or 0 to disarm
 
+' Local Variables:
+' @local heldLock - the driver's lock as the disarm found it, -1 when there is none
+
     fsFaultCountdown := waitCount #> FAULT_OFF
+    if fsFaultCountdown == FAULT_OFF AND fsDeviceFault  ' a disarm after a fault: end the open command
+        heldLock := fsLock
+        if heldLock <> -1
+            repeat while LOCKTRY(heldLock) == 0         ' lock for exlusive use
+
+        flash_wait()                                    ' the status read raises chip select; the fault stays
+        if heldLock <> -1
+            LOCKREL(heldLock)                           ' release the lock, we're done with it
 
 PUB TEST_setElectionCounts(countValue)
 '' TEST METHOD: place one count in every entry of the election that decides which cog creates the lock
