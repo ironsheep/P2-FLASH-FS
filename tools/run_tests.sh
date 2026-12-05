@@ -44,6 +44,11 @@
 #   --define SYMBOL   define preprocessor SYMBOL for every program compiled (pnut-ts -D;
 #                      repeatable; e.g. --define FULL_FLASH_GUARD_ONLY)
 #   --timeout SECONDS  per-program run timeout passed to pnut-term-ts (default 600)
+#   --plug DEVICE      the PropPlug to download through, passed to pnut-term-ts as -p DEVICE
+#                      (`pnut-term-ts -n` lists the devices). Give it on every run when more than
+#                      one P2 is attached. With it, pnut-term-ts runs in build/plug-DEVICE/, so two
+#                      runners on two boards never take each other's session log
+#                      (--run and --prebuilt only)
 #   --driver FILE      driver to compile against instead of the repository's flash_fs.spin2; a copy
 #                      (with any --set overrides) is written to build/driver/. A driver without the
 #                      FLASH_FS_INCLUDE_TEST region but with a REMOVE BEFORE FLIGHT line gets
@@ -156,6 +161,7 @@ ROOT_UTILS=("flash_fs_audit.spin2" "flash_fs_fsck.spin2")
 
 MODE=""
 TIMEOUT=600
+PLUG=""
 JUDGE=""
 DRIVERTAG=""
 SETS=()
@@ -230,6 +236,9 @@ while [[ $# -gt 0 ]]; do
         --timeout)
             [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || die 2 "--timeout needs whole seconds"
             TIMEOUT="$2"; shift 2 ;;
+        --plug)
+            [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_.-]+$ ]] || die 2 "--plug needs a device name (pnut-term-ts -n lists them)"
+            PLUG="$2"; shift 2 ;;
         --driver)
             [[ $# -ge 2 ]] || die 2 "--driver needs a file"
             DRIVER="$2"
@@ -275,6 +284,7 @@ else
 fi
 
 if [[ "$MODE" == compile ]]; then
+    [[ -z "$PLUG" ]] || die 2 "--plug goes with --run or --prebuilt: compile-only downloads nothing"
     echo "compile-only mode: nothing is downloaded or run"
 else
     command -v pnut-term-ts >/dev/null 2>&1 || die 2 "$MODE mode needs pnut-term-ts on PATH (use --compile-only)"
@@ -613,24 +623,34 @@ compile_one() {
 
 # run_image BIN LOG - download and run an image; sets VERDICT and DETAIL from the captured log.
 run_image() {
-    local bin="$1" log="$2" rc newest stamp
+    local bin="$1" log="$2" rc newest stamp rundir rel
+    local -a plugargs=()
     # pnut-term-ts writes its session log to logs/ under its working directory, so it runs
     # inside the gitignored build tree; the newest log written during this run becomes the
-    # program's log, and its standard output is the fallback when it wrote none.
-    mkdir -p "$BUILDDIR/logs"
-    stamp="$BUILDDIR/logs/.run-start"
+    # program's log, and its standard output is the fallback when it wrote none. A run through
+    # a named plug has a working directory of its own, so a runner on another board, writing
+    # logs at the same time, never supplies this run's log.
+    rundir="$BUILDDIR"
+    rel="RegresssionTests/build/"
+    if [[ -n "$PLUG" ]]; then
+        rundir="$BUILDDIR/plug-$PLUG"
+        rel="RegresssionTests/build/plug-$PLUG/"
+        plugargs=(-p "$PLUG")
+    fi
+    mkdir -p "$rundir/logs"
+    stamp="$rundir/logs/.run-start"
     : > "$stamp"
-    echo "+ (in RegresssionTests/build/) pnut-term-ts --headless -r $bin --end-marker --timeout $TIMEOUT"
-    (cd "$BUILDDIR" && pnut-term-ts --headless -r "$bin" --end-marker --timeout "$TIMEOUT") > "$TMPOUT" 2>&1
+    echo "+ (in $rel) pnut-term-ts ${plugargs[*]:+${plugargs[*]} }--headless -r $bin --end-marker --timeout $TIMEOUT"
+    (cd "$rundir" && pnut-term-ts ${plugargs[@]+"${plugargs[@]}"} --headless -r "$bin" --end-marker --timeout "$TIMEOUT") > "$TMPOUT" 2>&1
     rc=$?
     cat "$TMPOUT"
-    newest=$(find "$BUILDDIR/logs" -type f -name '*.log' -newer "$stamp" -exec ls -t {} + 2>/dev/null | head -n 1)
+    newest=$(find "$rundir/logs" -type f -name '*.log' -newer "$stamp" -exec ls -t {} + 2>/dev/null | head -n 1)
     if [[ -n "$newest" ]]; then
         cp "$newest" "$log"
         echo "log: $newest -> $log"
     else
         cp "$TMPOUT" "$log"
-        echo "log: no session log in $BUILDDIR/logs; standard output -> $log"
+        echo "log: no session log in $rundir/logs; standard output -> $log"
     fi
     rm -f "$stamp"
     case $rc in
