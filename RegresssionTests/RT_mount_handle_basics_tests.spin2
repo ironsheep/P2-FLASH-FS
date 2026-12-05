@@ -5,7 +5,9 @@
 ''               call made before the first mount() is refused and changes no byte of the flash, the
 ''               three raw block methods refuse a block or an offset outside the filesystem and send
 ''               nothing to the flash, and every call made with no handle left or with a handle that
-''               is no handle is refused and changes no block on the audited flash
+''               is no handle is refused and changes no block on the audited flash, and a directory()
+''               walk made while a writer's next block ID has no block on the flash yet lists a
+''               committed file once
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
@@ -26,6 +28,14 @@
   The later groups run on the audited flash: after a format() the opens and the closes with nothing
   written change no block, and the calls made with a handle that is no handle are audited together as
   calls that change no block.  The group that formats ends with the full audit, and so does the run.
+
+  The last group walks directory() while a writer holds a block ID whose block is not on the flash yet.
+  The head of a committed file is forced to block address 0 with a named block, and proved to be there;
+  after an unmount() and a mount() every free block ID holds no block, as the driver's table clears them
+  to 0.  A second file is opened with "w" and written past its first block, so that its next block ID is
+  taken while that block exists only in the buffer.  The walk must list the committed file once, with
+  its size, and the uncommitted file not at all.  The writer is then abandoned and the committed file
+  deleted, each audited.
 }
 
 CON
@@ -63,9 +73,15 @@ CON ' ---- Test Geometry ----
     CLEAR_ONE_BIT     = $01                                         ' the mask the raw_clear_bits() refusals are given
     DIGEST_SEED       = $FFFF_FFFF                                  ' start of the digest of the flash
     DIGEST_UNREAD     = 0                                           ' the digest of a flash a block of which could not be read
+    DIR_A_BYTES       = 37                                          ' bytes of the committed file the directory walk must list once
+    DIR_A_SEED        = $5A17                                       ' seed of its pattern
+    DIR_B_BYTES       = audit.FORMAT_HEAD_BYTES + 100               ' bytes of the writer: a full head block and 100 bytes of a second block
+    DIR_B_SEED        = $3C61                                       ' seed of its pattern
 
 DAT
 
+    dirFileA        BYTE    "dirCommitted.bin", 0
+    dirFileB        BYTE    "dirWriter.bin", 0
     testfile        BYTE    "miscTest.bin", 0
     testfile2       BYTE    "otherTest.bin", 0
     testfile3       BYTE    "yetAnotherTest.bin", 0
@@ -85,6 +101,7 @@ PUB go()
     testUnmounted()
     testNoHandles()
     testBadHandle()
+    testDirectoryWithPendingId()
 
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_mount_handle_basics_tests")
@@ -485,6 +502,116 @@ PRI testBadHandle() | status, endPosition, writeLength, rdValue, rdCount, badHan
     utils.showSubTestResults()
 
     groupEnd()
+
+PRI testDirectoryWithPendingId() | handle, status, bWritten, listedCnt, otherCnt, failCnt
+' Walk directory() while a writer holds a body block ID whose block is not on the flash yet, on a flash whose block address 0 holds the head of a committed file: the committed file is listed once, and the uncommitted file is not listed.
+
+' Local Variables:
+' @local handle - what open() returned
+' @local status - what the call returned
+' @local bWritten - TRUE when the bytes were written
+' @local listedCnt - how many times directory() listed the committed file, with its size
+' @local otherCnt - how many other names directory() listed
+' @local failCnt - how many directory() calls failed or listed the committed file with another size
+
+    utils.startTestGroup(@"directory() with a writer's body block ID pending, and a committed head at block address 0")
+    utils.setCheckCountPerTest(1)
+
+    utils.startTest(@"a formatted, mounted flash")
+    utils.evaluateSubValue(audit.freshFlash(), @"freshFlash()", TRUE)
+
+    utils.startTest(@"a committed file whose head block is forced to block address 0")
+    audit.auditBegin()
+    handle := flash.open(@dirFileA, "w")
+    utils.evaluateSubValue(audit.isUsableHandle(handle), @"open() 'w' returns a handle", TRUE)
+    if audit.isUsableHandle(handle)
+        bWritten := audit.writePattern(handle, 0, DIR_A_BYTES, DIR_A_SEED, FALSE)
+        utils.evaluateSubValue(bWritten, @"the bytes are written", TRUE)
+        utils.evaluateSubStatus(audit.steerTo(FIRST_BLOCK_ADDR), @"the close() is given block address 0", flash.SUCCESS)
+        status := flash.close(handle)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+        audit.unsteer()
+    audit.expectNewFile(@dirFileA, DIR_A_SEED, DIR_A_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file is the only change", TRUE)
+
+    utils.startTest(@"the head of the committed file is at block address 0")
+    utils.evaluateSubValue(audit.fileBlock(@dirFileA, audit.AUDIT_HEAD_PLACE), @"the block address of its head", FIRST_BLOCK_ADDR)
+
+    utils.startTest(@"unmount() and mount() change no block, and leave every free block ID with no block")
+    audit.auditBegin()
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    status := flash.mount()
+    utils.evaluateSubStatus(status, @"mount()", flash.SUCCESS)
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): no block changed", TRUE)
+
+    utils.startTest(@"a writer of a second file writes more than one block and stays open")
+    audit.auditBegin()
+    handle := flash.open(@dirFileB, "w")
+    utils.evaluateSubValue(audit.isUsableHandle(handle), @"open() 'w' returns a handle", TRUE)
+    if audit.isUsableHandle(handle)
+        bWritten := audit.writePattern(handle, 0, DIR_B_BYTES, DIR_B_SEED, TRUE)
+        audit.unsteer()
+        utils.evaluateSubValue(bWritten, @"the bytes are written", TRUE)
+        audit.expectOpenWriter(@dirFileB, flash.FILEMODE_WRITE, DIR_B_SEED, 0, DIR_B_BYTES)
+        audit.expectFileUnchanged(@dirFileA)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the writer's first block is on the flash uncommitted, the committed file is as it was", TRUE)
+
+        utils.startTest(@"directory() lists the committed file once and no other name")
+        utils.setCheckCountPerTest(3)
+        listedCnt, otherCnt, failCnt := listFiles(@dirFileA, DIR_A_BYTES)
+        utils.evaluateSubValue(listedCnt, @"times the committed file is listed", 1)
+        utils.evaluateSubValue(otherCnt, @"other names listed", 0)
+        utils.evaluateSubValue(failCnt, @"directory() calls that failed or gave the committed file another size", 0)
+        utils.setCheckCountPerTest(1)
+
+        utils.startTest(@"abandon() cancels the writer's blocks and leaves the committed file as it was")
+        audit.auditBegin()
+        status := flash.abandon(handle)
+        utils.evaluateSubStatus(status, @"abandon()", flash.SUCCESS)
+        audit.expectForkCancelled(@dirFileB)
+        audit.expectFileUnchanged(@dirFileA)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the fork is cancelled, nothing else changed", TRUE)
+
+    utils.startTest(@"delete() removes the committed file")
+    audit.auditBegin()
+    status := flash.delete(@dirFileA)
+    utils.evaluateSubStatus(status, @"delete()", flash.SUCCESS)
+    audit.expectFileRemoved(@dirFileA)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file is removed, nothing else changed", TRUE)
+
+    groupEnd()
+
+PRI listFiles(pExpectedName, expectedSize) : namedCnt, otherCnt, failCnt | status
+' Walk directory() from block ID 0 to the end of the list and count the names it gives.
+
+' @param pExpectedName - address of zstring with the name that is counted apart from the rest
+' @param expectedSize - the size that name has
+' @returns namedCnt - how many times the name was listed
+' @returns otherCnt - how many other names were listed
+' @returns failCnt - how many calls failed, and how many listings of the name gave another size
+
+' Local Variables:
+' @local status - what directory() returned
+
+    namedCnt := 0
+    otherCnt := 0
+    failCnt := 0
+    desiredId := 0
+    repeat flash.BLOCKS + 1                             ' each call that lists a name moves past one block ID, so the list ends within that many
+        status := flash.directory(@desiredId, @filename, @fileSize)
+        if status <> flash.SUCCESS
+            failCnt++
+            quit
+        if strsize(@filename) == 0
+            quit
+        if strcomp(@filename, pExpectedName)
+            namedCnt++
+            if fileSize <> expectedSize
+                failCnt++
+        else
+            otherCnt++
 
 PRI groupEnd()
 ' End a test group with the full audit: the flash is whole, an unmount and a mount change nothing, and the filesystem holds no file.

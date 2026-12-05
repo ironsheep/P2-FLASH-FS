@@ -67,7 +67,7 @@ This table says which test programs call each public method, and for the open mo
 | PUB rd\_byte(handle) : value | "r", "r+"; across block ends | `RT_read_write_tests`, `RT_typed_boundary_tests`, `RT_rmw_extended_tests`, `RT_error_paths_tests` |
 | PUB rd\_word(), rd\_long() : value | "r", "r+"; across block ends; fewer bytes left than asked | `RT_read_write_tests` (typed helpers in `RT_utilities`), `RT_typed_boundary_tests`, `RT_read_write_8cog_tests`, `RT_rmw_extended_tests`, `RT_error_paths_tests`, `RT_mount_handle_basics_tests` |
 | PUB rd\_str(handle, p\_str, buf\_size) : result | buffer edges; truncated and incomplete strings; "r+" | `RT_rd_str_boundary_tests`, `RT_read_write_tests`, `RT_rmw_extended_tests`, `RT_error_paths_tests` |
-| PUB directory(p\_block\_id, p\_filename, p\_file\_size) | end of list; a 127-character name | `RT_filename_tests`, `RT_mount_handle_basics_tests`, `RT_seek_edge_tests`, `RT_mount_state_tests`, `RT_error_paths_tests` |
+| PUB directory(p\_block\_id, p\_filename, p\_file\_size) | end of list; a 127-character name; a writer's next block ID with no block on the flash yet, beside a committed head at block address 0 | `RT_filename_tests`, `RT_mount_handle_basics_tests`, `RT_seek_edge_tests`, `RT_mount_state_tests`, `RT_error_paths_tests` |
 | PUB stats() : used\_blocks, free\_blocks, file\_count | | `RT_rename_delete_tests`, `RT_mount_handle_basics_tests`, `RT_boundary_size_tests`, `RT_filename_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_mount_state_tests`, `RT_power_loss_tests` |
 | PUB string\_for\_error(error\_code) : p\_interpretation | every code, an unknown code | `RT_error_paths_tests` | the harness uses it for every failure line |
 | PUB raw\_read\_block(), raw\_read\_longs() | a block read as the chip holds it; an address, an offset or a count outside the filesystem or the block (refused, nothing sent to the flash) | `RT_mount_handle_basics_tests`, and every program through `RT_audit_utilities` | only in a build with `FLASH_FS_INCLUDE_TEST` |
@@ -108,7 +108,7 @@ Each program below audits every call it makes that changes the flash, as [Regres
 
 | Program | What it certifies on the flash |
 | --- | --- |
-| `RT_mount_handle_basics_tests` | a call made before the first `mount()`, out of handles, or with an illegal handle changes no byte; the raw methods refuse an address outside the filesystem |
+| `RT_mount_handle_basics_tests` | a call made before the first `mount()`, out of handles, or with an illegal handle changes no byte; the raw methods refuse an address outside the filesystem; a `directory()` walk made while a writer's next block ID has no block on the flash lists a committed file, whose head is at block address 0, once and lists no uncommitted file |
 | `RT_read_write_tests`, `RT_read_write_block_tests`, `RT_read_seek_tests`, `RT_rd_str_boundary_tests`, `RT_typed_boundary_tests`, `RT_boundary_size_tests`, `RT_seek_edge_tests` | each write produces the head and body blocks its length needs, each block's lifecycle, CRC and links by the format rules, and each byte of the file regenerated from its seed; the 1 MB file is audited once whole |
 | `RT_write_append_tests` | an append rewrites the fork block, adds the new blocks, and cancels the old tail; a `flush()` commits exactly what was written |
 | `RT_read_write_circular_tests` | each trim drops blocks from the front and writes the new head with its data offset |
