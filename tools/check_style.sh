@@ -35,6 +35,15 @@
 # or are both built of constants only: such a check cannot fail. A method whose result has no
 # use declares no return value; there is no allow-list.
 #
+# L5 holds the same sources to "no ternary picks between calls". The compiler evaluates both arms
+# of `x ? a : b` and then selects, so a call in an arm runs whichever way the condition falls.
+# L5 fails a ternary with `name(` or `object.name(` inside an arm: between ? and its :, or after
+# the : to the end of the ternary's expression (the bracket that closes around it, a comma at its
+# own level, or the end of the statement). Built-in functions written with brackets count as
+# calls; the word operators AND, OR, XOR and NOT before a bracket do not. A call in the condition
+# or elsewhere in the statement is not a finding, and `??` is not a ternary. Write if/else; there
+# is no allow-list.
+#
 # Usage: tools/check_style.sh [--root DIR]
 #   --root DIR   audit the git repository at DIR instead of this script's parent
 #   STYLE_MAX=N  show at most N findings per rule (default 40, 0 = all)
@@ -70,12 +79,13 @@ DASH=$'\xe2\x80\x94'
 fails=0
 
 # Rules this script checks, with the scope each check covers.
-IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3 L1 L2 L3 L4)
+IMPLEMENTED=(1.1 1.4 1.8 1.9 2.1 2.1.4 2.4 3.1 3.2 4.1 4.2 4.2.1 4.5 4.9 4.11 5.0 5.1 5.2 5.3 L1 L2 L3 L4 L5)
 
 # Project rules: not headings of the central guide, so they are not parsed from it.
-# L1 and L2 are documented here and in the header above.
-LOCAL_RULES=(L1 L2 L3 L4)
+# They are documented here and in the header above.
+LOCAL_RULES=(L1 L2 L3 L4 L5)
 declare -A SCOPE=(
+    [L5]="in RegresssionTests/*.spin2, a ternary with a call (name( or object.name(, built-in functions included) inside an arm: between ? and its :, or after the : to the end of the ternary's expression; both arms are evaluated, so the call runs whichever arm is chosen"
     [L3]="in RegresssionTests/*.spin2, a statement that is only a call of a method declared with a return value (the file's own methods, and the PUB methods of each object its OBJ block declares): the value is dropped, so a failed call passes"
     [L4]="in RegresssionTests/*.spin2, a call of evaluate*(), expectValue(), expectStatus() or checkStatus() whose first and last value arguments are the same expression, or are both built of constants only"
     [L2]="a preprocessor directive (#define, #ifdef, #ifndef, #else, #endif, #pragma and the rest) or a #pragma's name that is not lower case; FlexSpin refuses #PRAGMA EXPORTDEF"
@@ -170,6 +180,7 @@ TITLE[L1]="REPEAT WITH needs a constant count above zero"
 TITLE[L2]="preprocessor directives are lower case"
 TITLE[L3]="a regression source discards no result"
 TITLE[L4]="a check compares a result with an intended value"
+TITLE[L5]="no ternary picks between calls"
 
 for id in "${IMPLEMENTED[@]}"; do
     case "${TIER[$id]:-none}" in
@@ -694,6 +705,61 @@ sub check_spin2 {
                         emit('L4', $f, $i + 1, "$callee() compares '$seen' with itself") if lc $seen eq lc $want;
                         emit('L4', $f, $i + 1, "$callee() compares two constants: '$seen' and '$want'")
                             if lc $seen ne lc $want && $const->($seen) && $const->($want);
+                    }
+                }
+            }
+        }
+
+        # L5: no arm of a ternary holds a call. Both arms are evaluated, so the call of the arm not chosen runs too
+        for my $m (@methods) {
+            for (my $i = $m->{start} + 1; $i <= $m->{end}; $i++) {
+                my ($l, $j) = ($code[$i], $i);
+                while ($l =~ s/\.\.\.\s*$// && $j < $m->{end}) { $j++; $l .= ' ' . $code[$j] }
+                my $first = $i;
+                $i = $j;
+                $l =~ s/\?\?/  /g;                              # the random operator is not a ternary
+                my $n = length $l;
+                my %told;
+                my $from = 0;
+                while ((my $q = index($l, '?', $from)) >= 0) {
+                    $from = $q + 1;
+                    # the arm between ? and its own : (a nested ternary's : is not it)
+                    my ($depth, $nest, $colon) = (0, 0, -1);
+                    for (my $k = $q + 1; $k < $n; $k++) {
+                        my $ch = substr($l, $k, 1);
+                        if ($ch eq '(' || $ch eq '[') { $depth++; next }
+                        if ($ch eq ')' || $ch eq ']') { last if --$depth < 0; next }
+                        next if $depth > 0;
+                        if ($ch eq '?') { $nest++; next }
+                        next unless $ch eq ':' && substr($l, $k + 1, 1) ne '=';
+                        if ($nest == 0) { $colon = $k; last }
+                        $nest--;
+                    }
+                    next if $colon < 0;
+                    # the arm after : runs to the end of the ternary's expression: the bracket that
+                    # closes around it, a comma or an outer ternary's : at its own level, or the line's end
+                    my $stop = $n;
+                    ($depth, $nest) = (0, 0);
+                    for (my $k = $colon + 1; $k < $n; $k++) {
+                        my $ch = substr($l, $k, 1);
+                        if ($ch eq '(' || $ch eq '[') { $depth++; next }
+                        if ($ch eq ')' || $ch eq ']') { if (--$depth < 0) { $stop = $k; last } next }
+                        next if $depth > 0;
+                        if ($ch eq ',') { $stop = $k; last }
+                        if ($ch eq '?') { $nest++; next }
+                        next unless $ch eq ':' && substr($l, $k + 1, 1) ne '=';
+                        if ($nest == 0) { $stop = $k; last }
+                        $nest--;
+                    }
+                    my @arms = (['? and :', substr($l, $q + 1, $colon - $q - 1)],
+                                ['after :', substr($l, $colon + 1, $stop - $colon - 1)]);
+                    for my $arm (@arms) {
+                        while ($arm->[1] =~ /((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)\s*\(/g) {
+                            my $callee = $1;
+                            next if $callee =~ /^(?:and|or|xor|not)$/i;     # a word operator before a bracket
+                            next if $told{lc $callee}++;
+                            emit('L5', $f, $first + 1, "$callee() is called in an arm of a ternary ($arm->[0]): both arms run, so write if/else");
+                        }
                     }
                 }
             }
