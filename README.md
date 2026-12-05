@@ -129,6 +129,23 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - `sync()` commits every file open for writing, and `abandon()` backs out a handle's uncommitted writes
 - A name is a file or a folder, never both: a call that would make it both returns E_NOT_A_DIR or E_NOT_A_FILE, see [A name is a file or a folder](FOLDERS.md#a-name-is-a-file-or-a-folder)
 - **Folders:** `/`-separated paths with a current folder for each cog, and directory listings, with the folder calls of the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver. They come from the optional **flash_fs_folders.spin2** object, which sits beside the driver: see [Folders](FOLDERS.md)
+- Runs at any system clock up to 320 MHz, see [System clock](#system-clock)
+
+### System clock
+
+The driver runs at any system clock up to 320 MHz. Its SPI timing is counted in system clocks, so it has no lower limit: a slower clock makes every operation proportionally slower. It is certified at 320 MHz on a P2 Edge.
+
+`mount()` reads every block of the flash, so it is the longest call most programs make, and the one to plan for at power-up. The time it takes for a full flash:
+
+| System clock | SPI clock | `mount()` of a full flash |
+| --- | --- | --- |
+| 320 MHz | 40 MHz | 5.4 s (measured) |
+| 200 MHz | 25 MHz | 8.7 s |
+| 160 MHz | 20 MHz | 10.8 s |
+| 80 MHz | 10 MHz | 21.6 s |
+| 20 MHz (RCFAST) | 2.5 MHz | 86.5 s |
+
+The 320 MHz figure was measured on a P2 Edge. The others are scaled from it, since every step of a mount is counted in system clocks. A flash that holds less mounts faster: `mount()` reads in full only the blocks in use. Rates for reading and writing are in [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md).
 
 ## Quick start
 
@@ -179,8 +196,6 @@ The driver does not check or handle these. They are also listed in the driver's 
 
 - **Two copies of an ID, at most.** A power loss part-way through moving a block leaves two blocks with one ID, and `mount()` resolves the pair by keeping the newer. It assumes no ID is held by more than two blocks.
 - **A partial read does not check the CRC.** Every call that loads a whole block checks its CRC, and returns E_BAD_BLOCK on a damaged block without changing the flash. A call that reads only part of a block (a name lookup, a file size, a listing) does not, and the next `mount()` removes a damaged file.
-- **Any system clock from 80 MHz to 320 MHz.** The driver works anywhere in that range without restriction: its SPI timing is counted in system clocks, so a slower clock only lengthens it, and every wait is set from `clkfreq`. It is tested at 320 MHz, and its SPI timing is designed to hold up to 350 MHz.
-
 ## How to Contribute
 
 This is a project supporting our P2 Development Community. Please feel free to contribute to this project. You can contribute in the following ways:

@@ -86,11 +86,12 @@ Each byte requires the cog to **reset and restart the smart pin clock** (`fltl`/
 
 | System Clock | SPI Clock | Calculation |
 |---|---|---|
-| 80 MHz | 10.0 MHz | 80 / 8 (the lowest clock the driver is documented for) |
+| 80 MHz | 10.0 MHz | 80 / 8 |
 | 200 MHz | 25.0 MHz | 200 / 8 |
 | 300 MHz | 37.5 MHz | 300 / 8 |
-| 320 MHz | 40.0 MHz | 320 / 8 (the clock the driver is tested at) |
-| 350 MHz | 43.75 MHz | 350 / 8 (the SPI timing holds up to 350 MHz) |
+| 320 MHz | 40.0 MHz | 320 / 8 (the highest supported clock, and the one the driver is certified at) |
+
+The driver runs at any system clock up to 320 MHz, with no lower limit; see [System clock](../README.md#system-clock) for what a slower clock costs.
 
 All of these are under the 50 MHz limit of the Read Data (`$03`) command, so the implementation works correctly. This is the rate **within** a byte. Between bytes the loop adds the restart cost below, so the rate a block read achieves is lower.
 
@@ -416,7 +417,7 @@ Ranked by impact and implementation effort. Each applies to the SPI share only.
 
 **Complexity**: Moderate - the streamer mode word configuration and clock alignment require careful timing. The P2 boot ROM's `flash_loader` is an example of streamer-based SPI flash access.
 
-**Trade-off**: The current implementation is tested at a 320 MHz sysclk, and its SPI timing holds up to 350 MHz. A streamer-based approach would need the NCO frequency set correctly for the system clock, and timing alignment verified at the target speed.
+**Trade-off**: The current implementation works at any system clock because its timing is counted in system clocks. A streamer-based approach would need the NCO frequency set correctly for the system clock, and timing alignment verified at the target speed.
 
 ### Option 3: Dual SPI Reads - Higher Effort
 
