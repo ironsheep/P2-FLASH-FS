@@ -13,7 +13,9 @@ recorder's names are the SD ones: MOSI is the flash's DI, MISO its DO, SCK its C
 WHAT IT DECODES
 ---------------
 SPI mode 3, as the driver runs the chip: CLK idles high, a byte is 8 rising edges with CS low,
-DI and DO are read at the sample where CLK is first seen high, most significant bit first. A
+most significant bit first. DI and DO are read at the last sample before CLK is seen high: the
+driver changes DI about two sysclks after a rising edge, so at one sample per two sysclks the
+first high sample can already hold the next bit. A
 transaction is one CS-low period. Its first byte is the opcode; $02, $03, $20 and $4B carry three
 address bytes after it.
 
@@ -89,6 +91,7 @@ def decode_segment(samples, layout):
     edges_cs_high = 0
     prev_cs = (samples[0] >> cs_bit) & 1
     prev_sck = (samples[0] >> sck_bit) & 1
+    prev_s = samples[0]
     current = None if prev_cs else Txn(None)
     for k in range(1, len(samples)):
         s = samples[k]
@@ -108,9 +111,9 @@ def decode_segment(samples, layout):
                     current.first_edge = k
                 if sck:
                     current.rises.append(k)
-                    current.di_bits.append((s >> di_bit) & 1)
-                    current.do_bits.append((s >> do_bit) & 1)
-        prev_cs, prev_sck = cs, sck
+                    current.di_bits.append((prev_s >> di_bit) & 1)
+                    current.do_bits.append((prev_s >> do_bit) & 1)
+        prev_cs, prev_sck, prev_s = cs, sck, s
     if current is not None:
         txns.append(current)
     return txns, edges_cs_high
@@ -138,8 +141,8 @@ def describe(txn, show_bytes):
     if show_bytes:
         words.append("DI=" + " ".join("%02X" % b for b in out_bytes))
         words.append("DO=" + " ".join("%02X" % b for b in in_bytes))
-    elif op in (0x05,) and in_bytes:
-        words.append("status=$%02X" % in_bytes[0])
+    elif op == 0x05 and len(in_bytes) >= 2:
+        words.append("status=$%02X" % in_bytes[1])     # the chip drives DO from the byte after the opcode
     return " ".join(words)
 
 
