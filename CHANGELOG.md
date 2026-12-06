@@ -31,6 +31,7 @@ Folders over the flash, `sync()`, the rule that a name is a file or a folder, ne
 
 - `rename()` of a file written by v1.4 keeps every byte of the file. It could drop up to 4,095 leading bytes, or leave a file the next `mount()` removed. Files written by v2.0.0 or later were unaffected
 - Growing a v1.4 circular file past its limit with `open_circular()` in append mode keeps the file findable by name. Files written by v2.0.0 or later were unaffected
+- `directory()` lists each file once while another file is open for writing past its first block. Before, it could list a file two or three times
 - A block damaged after `mount()` is never copied or rewritten with a fresh CRC. The call returns `E_BAD_BLOCK`, and the next `mount()` removes the file
 - A handle reused after a file was left open across a flash failure, `mount()` or `format()` starts clean. Before, it kept the old file's position, so a "w" or "a" file written through it could have its bytes shifted and its length recorded wrong, with no error reported, and it kept the old file's size limit, so `seek()` could refuse a position inside the file. Affects v2.1.0 and earlier
 
