@@ -145,7 +145,7 @@ The driver runs at any system clock up to 320 MHz. Its SPI timing is counted in 
 | 80 MHz | 10 MHz | 21.6 s |
 | 20 MHz (RCFAST) | 2.5 MHz | 86.5 s |
 
-The 320 MHz figure was measured on a P2 Edge. The others are scaled from it, since every step of a mount is counted in system clocks. A flash that holds less mounts faster: `mount()` reads in full only the blocks in use. Rates for reading and writing are in [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md).
+The 320 MHz figure was measured on a P2 Edge. The others are scaled from it, since every step of a mount is counted in system clocks. A flash that holds less mounts faster: `mount()` reads in full only the blocks in use, so at 320 MHz each block in use adds about 1.35 ms. A mount with 294 blocks in use took 0.46 s (measured), and a half-full flash takes about 2.7 s (interpolated between the two measurements). Rates for reading and writing are in [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md).
 
 ## Quick start
 
