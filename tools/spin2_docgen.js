@@ -28,7 +28,9 @@ const path = require('path');
 
 const COMMAND = 'spinExtension.generate.documentation.file';
 // activate() creates the language client and then registers the commands; only the commands are needed.
-const CLIENT_START = 'Fi=WO(n),VO(n),';
+// The minifier renames these functions in every build, so they are matched by shape: the client is
+// made in "try{<client>=<make>(n),<register>(n)," just before the call that locates the tools.
+const CLIENT_START = /try\{\w+=\w+\(n\),(\w+\(n\),)(?=\w+\(\)\.catch\(e=>\{\w+\(`\* locateTools)/g;
 
 function fail(message) {
     console.error('spin2_docgen: ' + message);
@@ -92,7 +94,7 @@ function main() {
     if (!extensionDir) fail('the Spin2 extension was not found; set SPIN2_EXTENSION_DIR');
     const bundlePath = path.join(extensionDir, 'client', 'out', 'extension.js');
     const bundleText = fs.readFileSync(bundlePath, 'utf8');
-    if (bundleText.split(CLIENT_START).length !== 2) fail('the extension bundle is not laid out as this script expects (' + path.basename(extensionDir) + ')');
+    if ((bundleText.match(CLIENT_START) || []).length !== 1) fail('the extension bundle is not laid out as this script expects (' + path.basename(extensionDir) + ')');
 
     const commands = new Map();
     const config = { get: (k, d) => d, has: () => false, inspect: () => undefined, update: async () => {} };
@@ -120,7 +122,7 @@ function main() {
     const extModule = new Module(bundlePath, module);
     extModule.filename = bundlePath;
     extModule.paths = Module._nodeModulePaths(path.dirname(bundlePath));
-    extModule._compile(bundleText.replace(CLIENT_START, 'VO(n),'), bundlePath);
+    extModule._compile(bundleText.replace(CLIENT_START, 'try{$1'), bundlePath);
     const context = new Proxy({ subscriptions: [], extensionPath: extensionDir, asAbsolutePath: (p) => path.join(extensionDir, p) }, {
         get(t, p) { return p in t ? t[p] : stub('context.' + String(p)); },
     });
