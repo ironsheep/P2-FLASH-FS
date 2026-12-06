@@ -76,7 +76,9 @@
 # Include path: each program is compiled in RegresssionTests/ with -I . -I .., or, when the build
 # generated a driver copy, with that copy's folder first (-I build/set or -I build/driver; only
 # for that build). "." finds RT_utilities from a program below build/, and ".." finds the shipped
-# flash_fs.spin2 and the objects at the repository root, such as flash_fs_folders.spin2. The
+# flash_fs.spin2 and the objects at the repository root, such as flash_fs_folders.spin2. A
+# regression program is also given -I instrument, last, which finds the bus instrument
+# (RegresssionTests/instrument/isp_bus_monitor.spin2); no other object is in that folder. The
 # compiler takes the first match, and a program's own folder before every -I folder.
 # Mirror objects: the audit harness, the folder harness, the checker and the folder object each
 # declare the driver with overrides taken from constants of their own (MIRRORS below), and an OBJ
@@ -753,7 +755,7 @@ for r in "${!RESOLVED[@]}"; do
             fi
         fi
         check_shadow "$(dirname "$TESTDIR/$src")" "$PLACED" ${GENDIR:+"$GENDIR"}
-        CARGS=(-d ${DEFARGS[@]+"${DEFARGS[@]}"} ${GENREL:+-I "$GENREL"} -I . -I ..)
+        CARGS=(-d ${DEFARGS[@]+"${DEFARGS[@]}"} ${GENREL:+-I "$GENREL"} -I . -I .. -I instrument)
         if ! compile_one "$p" "$bin" "$src"; then
             NFAIL=$((NFAIL + 1)); continue
         fi

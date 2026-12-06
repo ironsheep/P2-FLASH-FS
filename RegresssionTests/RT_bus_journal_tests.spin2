@@ -1,0 +1,219 @@
+'' =================================================================================================
+''
+''   File....... RT_bus_journal_tests.spin2
+''   Purpose.... This object records the flash's SPI bus with the bus instrument's ring recorder
+''               while the driver's raw methods program one block and clear one bit, and prints
+''               each recording for the host, so that the timing of the bus the driver makes can
+''               be read from the wires: the chip-select pulse between two commands, the gap from
+''               a chip-select fall to the first clock, the time of one byte, and the clock's
+''               level while chip select is high
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail.....stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 06 DEC 2026
+''
+'' =================================================================================================
+
+{ The ring recorder samples the eight pins P56..P63 at one sample per two system clocks. The
+  flash's pins on the P2 Edge are DO P58, DI P59, CLK P60 and CS P61. The driver runs CLK as a
+  smart pin, whose own input is not the wire, so each of DO, DI and CLK is read through a free
+  pin whose input selector names it: DI through P56 (+3), DO through P57 (+1), CLK through P63
+  (-3). CS is plain I/O and is read on P61 itself. P63 is the debugger's default receive pin, so
+  this program moves it to P54. The recorder drives no pin.
+
+  Block BLOCKS-1 of the file system is used. Recording 1 holds the end of raw_write_block(): the
+  last page programs and the status polls after them (the ring keeps the newest 1.5 ms of an
+  active bus, and the erase before them polls for tens of milliseconds). Recording 2 holds all of
+  raw_clear_bits() and raw_read_longs(): a write enable, a one-byte program, the polls, and an
+  8-byte read. The block is erased again at the end, unrecorded, so it is left erased whatever
+  it held before. Every call's status is checked against SUCCESS, and
+  the long the read returns against the value the two writes leave.
+}
+
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+
+CON
+
+    _CLKFREQ      = 320_000_000
+
+    ' cog 7 is the recorder's capture cog and takes no debug interrupt; P63 observes the flash's clock
+    DEBUG_COGS    = %0111_1111
+    DEBUG_PIN_RX  = 54
+
+    ' the flash's pins on the P2 Edge module, and the free pins that observe them
+    FLASH_DO      = 58
+    FLASH_DI      = 59
+    FLASH_CLK     = 60
+    FLASH_CS      = 61
+    OBSERVE_DI    = 56
+    OBSERVE_DO    = 57
+    OBSERVE_CLK   = 63
+
+    RING_BYTES    = 245_760                                         ' the recorder's ring: 1.536 ms of active bus at 320 MHz
+
+OBJ
+    flash       : "flash_fs"
+    utils       : "RT_utilities"
+    rec         : "isp_bus_monitor" | MON_DEPTH = RING_BYTES, BUS_MISO = FLASH_DO, MON_MISO = OBSERVE_DO, BUS_MOSI = FLASH_DI, MON_MOSI = OBSERVE_DI, BUS_CS = FLASH_CS, MON_CS = FLASH_CS, BUS_SCK = FLASH_CLK, MON_SCK = OBSERVE_CLK
+
+CON ' ---- Test Geometry ----
+
+    PROBE_BLOCK   = flash.BLOCKS - 1                                ' the block the recordings write
+    PROBE_OFFSET  = 255                                             ' the byte raw_clear_bits() programs: the pattern holds $FF there
+    PROBE_MASK    = %0000_0001                                      ' the bit it clears
+    READ_OFFSET   = 252                                             ' the long raw_read_longs() reads holds that byte in [31:24]
+    READ_LONGS    = 2                                               ' longs read: an 8-byte read on the bus
+    LONG_WRITTEN  = $FFFE_FDFC                                      ' bytes 252..255 of the pattern, as one long
+    LONG_CLEARED  = $FEFE_FDFC                                      ' the same long with bit 0 of byte 255 cleared
+    ERASED_BYTE   = $FF
+    FINISH_MS     = 1_000                                           ' rec.finish()'s longest wait for cog 7
+    SEQ_WRITE     = 1                                               ' the recording of raw_write_block()
+    SEQ_CLEAR     = 2                                               ' the recording of raw_clear_bits() and raw_read_longs()
+    DRAIN_MS      = 300                                             ' lets the debug output drain before the result
+
+DAT  ' ---- Buffers ----
+
+patternImage    BYTE    0[flash.BLOCK_SIZE]                         ' byte i holds i & $FF
+erasedImage     BYTE    0[flash.BLOCK_SIZE]                         ' every byte $FF
+readLongs       LONG    0[READ_LONGS]
+
+PUB go()
+'' Record the end of a block program and a one-bit program with its read-back, then erase the block again.
+
+    utils.setCheckCountPerTest(1)                       ' each check is shown on its own
+    fillImages()
+
+    recordBlockWrite()
+    recordClearAndRead()
+    eraseProbeBlock()
+
+    DEBUG("* Test Complete")
+    waitms(DRAIN_MS)
+    utils.ShowTestResult(@"RT_bus_journal_tests")
+
+PRI fillImages() | byteIdx
+' Build the two images the program writes: the pattern, and an erased block.
+
+' Local Variables:
+' @local byteIdx - the byte of each image being set
+
+    repeat byteIdx from 0 to flash.BLOCK_SIZE - 1
+        patternImage[byteIdx] := byteIdx & $FF
+        erasedImage[byteIdx] := ERASED_BYTE
+
+PRI recordBlockWrite() | status, bRecording
+' Recording 1: raw_write_block() of the pattern; the ring keeps its last page programs and their polls.
+
+' Local Variables:
+' @local status - what the call returned
+' @local bRecording - TRUE when the recorder is recording
+
+    utils.startTestGroup(@"recording 1: the end of a block program")
+    utils.startTest(@"raw_write_block() of the pattern, recorded")
+    bRecording := startRecording()
+    status := flash.raw_write_block(PROBE_BLOCK, @patternImage)
+    if bRecording
+        endRecording(SEQ_WRITE, @"id=probe win=WRITE_BLOCK")
+    utils.evaluateSubValue(rec.stop(), @"rec.stop()", 0)
+    utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
+
+PRI recordClearAndRead() | status, readStatus, bRecording
+' Recording 2: raw_clear_bits() of one bit and raw_read_longs() of the long that holds it, both whole in the ring.
+
+' Local Variables:
+' @local status - what raw_clear_bits() returned
+' @local readStatus - what raw_read_longs() returned
+' @local bRecording - TRUE when the recorder is recording
+
+    utils.startTestGroup(@"recording 2: a one-byte program and an 8-byte read")
+    utils.startTest(@"raw_clear_bits() then raw_read_longs(), recorded")
+    longfill(@readLongs, 0, READ_LONGS)
+    bRecording := startRecording()
+    status := flash.raw_clear_bits(PROBE_BLOCK, PROBE_OFFSET, PROBE_MASK)
+    readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, READ_LONGS)
+    if bRecording
+        endRecording(SEQ_CLEAR, @"id=probe win=CLEAR_READ")
+    utils.evaluateSubValue(rec.stop(), @"rec.stop()", 0)
+    utils.evaluateSubValue(status, @"raw_clear_bits()", flash.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
+    utils.evaluateSubValue(readLongs[0], @"the long holding the cleared byte", LONG_CLEARED)
+
+PRI eraseProbeBlock() | status, readStatus
+' Leave the block erased, unrecorded: one more erase, and the first long read back as erased.
+
+' Local Variables:
+' @local status - what raw_write_block() returned
+' @local readStatus - what raw_read_longs() returned
+
+    utils.startTestGroup(@"the block left erased")
+    utils.startTest(@"raw_write_block() of an erased image")
+    status := flash.raw_write_block(PROBE_BLOCK, @erasedImage)
+    utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
+    readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, 1)
+    utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
+    utils.evaluateSubValue(readLongs[0], @"the long after the erase", $FFFF_FFFF)
+
+PRI startRecording() : bOn
+' Point the recorder's output at emit(), arm it, and start the recording; each step only after the one before it succeeded.
+
+    bOn := FALSE
+    if recOk(rec.setOutput(@emit), @"rec.setOutput()")
+        if recOk(rec.arm(rec.TRIG_CALLER, 0), @"rec.arm()")
+            bOn := recOk(rec.trigger(), @"rec.trigger()")
+
+PRI endRecording(seq, pLabel)
+' Freeze the recording as the call returns, wait for the capture cog, and print the capture for tools/bus_instrument/rec_extract.py.
+'
+' @param seq - the capture's number in this transcript
+' @param pLabel - the words on its label
+
+    if recOk(rec.freeze(), @"rec.freeze()")
+        if recOk(rec.finish(FINISH_MS), @"rec.finish()")
+            recOk(rec.printAll(seq, pLabel), @"rec.printAll()")
+
+PRI recOk(status, pCall) : bOk
+' Check one call of the recorder's against 0, as a check of this program.
+'
+' @param status - what the call returned
+' @param pCall - the call's name
+' @returns bOk - TRUE when the call returned 0
+
+    utils.evaluateSubValue(status, pCall, 0)
+    bOk := status == 0
+
+PRI emit(pLine)
+' Print one line of the recorder's transcript (rec.setOutput(@emit)) on the cog that prints it.
+'
+' @param pLine - the zero-terminated line, with no line end
+
+    debug(zstr_(pLine))
+
+CON { license }
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
