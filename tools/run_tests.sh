@@ -11,8 +11,9 @@
 #
 # Usage: tools/run_tests.sh [options] [PROGRAM ...]
 #   PROGRAM            a regression program: RT_read_seek_tests, RT_read_seek_tests.spin2,
-#                      or a path below RegresssionTests/build/ (e.g. build/mutants/M1.spin2).
-#                      Default: every RegresssionTests/RT_*.spin2 (run mode skips the test
+#                      or a path below RegresssionTests/build/ (e.g. build/mutants/M1.spin2);
+#                      with --prebuilt also a root utility (flash_fs_audit, flash_fs_fsck: see
+#                      "Root utilities"). Default: every RegresssionTests/RT_*.spin2 (run mode skips the test
 #                      harnesses RT_utilities.spin2 and RT_*_utilities.spin2, which have no tests;
 #                      --prebuilt takes every program the manifest lists with the options given).
 #   --compile-only     compile, do not run (the default off the macOS host); writes
@@ -62,6 +63,10 @@
 #   FAIL <prog> <reason>              compile failure, any compiler output other than the
 #                                     usual banner/Wrote/Done lines, Fail count above 0,
 #                                     BAD TEST COUNTS, or a pnut-term-ts failure or timeout
+#   PASS <util> ran to its verdict: <line>
+#                                     a root utility run: its log holds its AUDIT: or FSCK:
+#                                     verdict line, quoted; PASS says it ran, not that the
+#                                     flash was clean
 #   UNKNOWN <prog> <reason>           no usable summary in the log, or truncated log
 #   COMPILED <prog> <bytes> bytes     compile-only mode, compile succeeded
 #   TOTAL <n> programs: <p> pass, <f> fail, <u> unknown, <c> compiled
@@ -99,9 +104,12 @@
 # root so that it takes the shipped flash_fs.spin2 and flash_fs_fsck_utility.spin2 beside it, with
 # `-d -I . -I ..` and no -D: each defines and exports FLASH_FS_INCLUDE_TEST itself, and the compile
 # proves it does. Each is counted in the TOTAL line and listed in the manifest under its own name
-# (options drivertag=- settag=- defines=-), so --prebuilt checks its image with the others. Run and
-# --prebuilt runs never download or run them. A run that names programs, or builds against a
-# generated driver, does not compile them.
+# (options drivertag=- settag=- defines=-), so --prebuilt checks its image with the others. A
+# --prebuilt run that names one (with no --driver, --set or --define) downloads and runs its image
+# and writes its log to RegresssionTests/build/<utility>.log; it is never run unless named, and
+# --run never runs one. Its log is judged by its own verdict line: PASS when the log holds an
+# `AUDIT:` or `FSCK:` line (the last one is quoted), FAIL when it holds none. A run that names
+# programs, or builds against a generated driver, does not compile them.
 #
 # Manifest: build/bin/MANIFEST.md5 holds one tab-separated line per image: md5, size in bytes,
 # program, options (drivertag=, settag=, defines=, and fixture= where it applies). --compile-only
@@ -156,7 +164,8 @@ FIXTURE_BIN="$BINDIR/fixtures/populate_v14.bin"
 FIXTURE_LOG="$V14DIR/populate_v14.log"
 COMPAT="RT_read_circular_compat_tests.spin2"
 MANIFEST="$BINDIR/MANIFEST.md5"
-# the utilities at the repository root that a default --compile-only run compiles; none is ever run
+# the utilities at the repository root that a default --compile-only run compiles; --prebuilt runs
+# one only when it is named
 ROOT_UTILS=("flash_fs_audit.spin2" "flash_fs_fsck.spin2")
 
 MODE=""
@@ -217,6 +226,19 @@ judge_log() {
         p="${BASH_REMATCH[1]}"; t=$((p + BASH_REMATCH[2]))
         DETAIL="$p/$t"
         if [[ "${BASH_REMATCH[2]}" -eq 0 && "$p" -gt 0 ]]; then VERDICT=PASS; else VERDICT=FAIL; fi
+    fi
+}
+
+# judge_util_log FILE - sets VERDICT and DETAIL from the log of a root utility that ran to its end:
+# PASS quoting its last AUDIT: or FSCK: line, FAIL when it has none.
+judge_util_log() {
+    local line
+    # only a verdict: the audit's banner line also holds "AUDIT: "
+    line=$(grep -E '(AUDIT|FSCK): (CLEAN|NOT DONE|[0-9]+ PROBLEMS)' "$1" | tail -n 1)
+    if [[ -n "$line" ]]; then
+        VERDICT=PASS; DETAIL="ran to its verdict: ${line#*Cog[0-9]  }"
+    else
+        VERDICT=FAIL; DETAIL="no AUDIT: or FSCK: verdict line in the log"
     fi
 }
 
@@ -563,7 +585,11 @@ for p in "${PROGS[@]}"; do
     [[ "$p" == *.spin2 ]] || p="$p.spin2"
     case "$p" in
         build/*|RT_*) ;;
-        *) die 2 "program must be RT_*.spin2 or a path below build/: $p" ;;
+        *)
+            is_root_util "$p" || die 2 "program must be RT_*.spin2, a path below build/, or a root utility: $p"
+            [[ "$MODE" == prebuilt ]] \
+                || die 2 "a root utility is compiled by a default --compile-only run and run only with --prebuilt: $p"
+            ;;
     esac
     [[ "$p" != *..* ]] || die 2 "program path may not contain '..': $p"
     if [[ "$MODE" == prebuilt ]]; then
@@ -587,7 +613,7 @@ for p in "${PROGS[@]}"; do
 done
 
 # ---- compile and run helpers ------------------------------------------------------------
-NPASS=0; NFAIL=0; NUNK=0; NCOMP=0
+NPASS=0; NFAIL=0; NUNK=0; NCOMP=0; RUN_RC=0
 TMPOUT="$(mktemp)" || die 2 "cannot create a temp file"
 # Output lines a clean compile prints; anything else (errors, warnings) fails the program.
 CLEAN_RE='^pnut-ts: (\* .*|Compiling with DEBUG|Wrote .* \([0-9,]+ bytes\)|Done)[[:space:]]*$'
@@ -643,6 +669,7 @@ run_image() {
     echo "+ (in $rel) pnut-term-ts ${plugargs[*]:+${plugargs[*]} }--headless -r $bin --end-marker --timeout $TIMEOUT"
     (cd "$rundir" && pnut-term-ts ${plugargs[@]+"${plugargs[@]}"} --headless -r "$bin" --end-marker --timeout "$TIMEOUT") > "$TMPOUT" 2>&1
     rc=$?
+    RUN_RC=$rc
     cat "$TMPOUT"
     newest=$(find "$rundir/logs" -type f -name '*.log' -newer "$stamp" -exec ls -t {} + 2>/dev/null | head -n 1)
     if [[ -n "$newest" ]]; then
@@ -732,7 +759,9 @@ for r in "${!RESOLVED[@]}"; do
         fi
     fi
 
-    if [[ "$p" == build/* ]]; then
+    if is_root_util "$p"; then
+        log="$BUILDDIR/$base.log"
+    elif [[ "$p" == build/* ]]; then
         log="$TESTDIR/$base${SETTAG:+.$SETTAG}.log"
     elif [[ -n "$DRIVERTAG$SETTAG" ]]; then
         log="$BUILDDIR/$base.${DRIVERTAG}${DRIVERTAG:+${SETTAG:+.}}${SETTAG}.log"
@@ -747,6 +776,7 @@ for r in "${!RESOLVED[@]}"; do
     fi
 
     run_image "$bin" "$log"
+    [[ $RUN_RC -eq 0 ]] && is_root_util "$p" && judge_util_log "$log"
     echo "$VERDICT $p $DETAIL"
     case $VERDICT in
         PASS) NPASS=$((NPASS + 1)) ;;
