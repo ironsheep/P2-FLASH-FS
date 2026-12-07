@@ -3,10 +3,12 @@
 ''   File....... RT_bus_log_tests.spin2
 ''   Purpose.... This object logs the flash's SPI bus with the bus instrument's flash logger while
 ''               the driver's raw methods program one block, clear one bit and read it back, and
-''               erase the block again, and checks every log's records and counters against the
-''               commands those calls send, and the blocks its erases and programs name against
-''               the blocks a raw scan of the whole flash sees change, so that a command the
-''               logger drops, adds or garbles fails a test
+''               erase the block again, and while the driver's test methods put on the bus an
+''               opcode the driver never sends, a command cut short, a command carrying a byte past
+''               its opcode, and a page program that a faulted flash wait leaves open; it checks
+''               every log's records and counters against the commands those calls send, and the
+''               blocks its erases and programs name against the blocks a raw scan of the whole
+''               flash sees change, so that a command the logger drops, adds or garbles fails a test
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
@@ -17,38 +19,86 @@
 
 { The logger is the bus instrument built with BUS_LOGGER and BUS_LOG_FLASH: its cog decodes,
   through one smart pin in synchronous receive, every byte the driver sends the flash, writes one
-  record for each write enable, sector erase and page program, and counts the reads and the
-  status polls. The flash's pins on the P2 Edge are DO P58, DI P59, CLK P60 and CS P61. The
-  receiver runs on P57, a free pin 2 from DI and 3 from CLK, which it reads through its input
-  selectors, and CS is read on P61 itself, so no wire is needed; the logger drives no pin. P63,
-  the debugger's default receive pin, is moved to P54.
+  record for each write enable, sector erase and page program, for each opcode the driver does
+  not send, and for each transaction cut short or carrying bytes past what its opcode takes (a
+  LOST record), and counts the reads and the status polls. The flash's pins on the P2 Edge are
+  DO P58, DI P59, CLK P60 and CS P61. The receiver runs on P57, a free pin 2 from DI and 3 from
+  CLK, which it reads through its input selectors, and CS is read on P61 itself, so no wire is
+  needed; the logger drives no pin. P63, the debugger's default receive pin, is moved to P54.
 
-  Block BLOCKS-1 of the file system is used, with two erases a run. Log 1 holds raw_write_block()
-  of a pattern: a write enable and a sector erase, then for each of the 16 pages a write enable
-  and a page program of 256 bytes, with the status polls of each flash wait between them. Log 2
-  holds raw_clear_bits() of one bit, a write enable and a page program of one byte, and
+  Block BLOCKS-1 of the file system is used, with two erases a run. The logs run in the order
+  1, 2, 4, 5, 6, 7, 3, so that log 3, the erase, comes last. Log 1 holds raw_write_block() of a
+  pattern: a write enable and a sector erase, then for each of the 16 pages a write enable and a
+  page program of 256 bytes, with the status polls of each flash wait between them. Log 2 holds
+  raw_clear_bits() of one bit, a write enable and a page program of one byte, and
   raw_read_longs() of the long that holds it, one read. Log 3 holds raw_write_block() of an
-  erased image, which leaves the block erased whatever it held before, and raw_read_longs() of
-  one long. Each log is checked in four tests: its calls returned success; its records are
-  exactly the write enables, erases and page programs the calls sent, in order, each with its
-  opcode, address, byte count and the fold of the bytes it sent; its counters hold the reads
-  the calls made, a status poll at least for each flash wait, no unique-ID read, no runt, no LOST
-  record and no overflow; and the blocks that changed on the flash are exactly the blocks its
-  erases and programs name. Before each call the program waits until the logger's cog takes the
-  falls of CS, so the call's first command is in the log. Each log is printed for the host after
-  its checks.
+  erased image, which leaves the block erased whatever it held before, then raw_read_block() of
+  the whole block, a 4 KB read straight after the last status poll of the erase's last flash
+  wait, and raw_read_longs() of one long.
+
+  Logs 4, 5 and 6 send their odd command with flash.TEST_sendFlashCommand(), and the section
+  numbers below are those of the W25Q128JV datasheet. Log 4 holds a JEDEC ID read ($9F, 8.2.27),
+  a read that changes nothing and none of the driver's six opcodes: a command record with
+  FL_F_UNKNOWN, whose three address bytes are the three bytes of the reply as the receiver takes
+  them, $00 each, since the driver holds DI low while it receives. Log 5 holds a sector erase
+  ($20) of the probe block cut short after two of its three address bytes, with no write enable
+  before it, then raw_read_longs() of one long, whose fall of CS closes it: a LOST record with
+  FL_F_SHORT and two address bytes. The chip erases nothing on either count (8.2.15: WEL must
+  be 1, and CS must rise after the eighth bit of the last address byte), and WEL is 0 then: the
+  page program of log 2 cleared it (7.1.2), and log 4 sends no write enable. Log 6 holds a write
+  enable ($06) carrying one byte past its opcode, then the same read: a LOST record with
+  FL_F_EXTRA and a count of 1. 8.2.1 does not say whether the chip sets WEL then; either way
+  only a program, an erase or a status write acts on WEL (7.1.2), and each program and erase
+  this program sends has a write enable of its own before it. Log 7 holds raw_clear_bits() of
+  another byte of the probe block, with flash.TEST_armFlashFault() armed for its flash wait,
+  which then reports a timeout and sends no status poll: chip select is still low at the
+  freeze, so the page program's record ends END_FREEZE. The disarm after the freeze makes one
+  flash wait of its own, whose status poll raises chip select: the chip programs the byte then
+  (8.2.13), and the long that holds it is read back. The device fault the timeout raised stays
+  raised, since only mount() and format() clear it; the raw methods and the test method never
+  read it, and the file system is never mounted here, so the calls after it run as before.
+
+  Each log is checked in four tests: its calls returned what they should; its records are
+  exactly the records those calls should give, in order, each with its type, end, address
+  bytes, flags and opcode, its address, its byte count and the fold of the bytes it sent; its
+  counters hold the reads the calls made, the status polls within the bounds the calls set (one
+  at least for each flash wait), no unique-ID read, no runt, the LOST records the calls should
+  give and no overflow; and the blocks that changed on the flash are exactly the blocks its
+  erases and programs name. Before each call the program waits until the logger's cog takes
+  the falls of CS, so the call's first command is in the log. Each log is printed for the host
+  after its checks.
 
   The fourth test rests on two raw scans of the whole file system, one before the logged calls
   and one after, both outside the log: every block is read with raw_read_block() and kept as one
   32-bit digest. A block whose digest changed was written; each erase ($20) and page program
-  ($02) record names the block of its address. Both directions are checked: a block that changed
-  and that no record names is a command the logger missed, and a block a record names that did
-  not change is a command the logger made up or misplaced. Each of the three calls changes the
-  probe block: log 1 programs the pattern over the erased block the last run left, log 2 clears
-  one bit of it and log 3 erases it again, and the digest differs for those three contents. A
-  block left holding the pattern by a run stopped between log 1 and log 2 is not changed by the
-  next run's log 1, and fails its fourth test once. A scan reads every block of the file system,
-  flash.BLOCKS of them, some seconds at the driver's SPI rate.
+  ($02) command record names the block of its address, and a LOST record names none. Both
+  directions are checked: a block that changed and that no record names is a command the logger
+  missed, and a block a record names that did not change is a command the logger made up or
+  misplaced. Logs 1, 2, 7 and 3 change the probe block: log 1 programs the pattern over the
+  erased block the last run left, log 2 clears one bit of it, log 7 clears one bit of another
+  byte and log 3 erases it again, and the digest differs for those contents. Logs 4, 5 and 6
+  change nothing and name nothing. A block left holding the pattern by a run stopped between
+  log 1 and log 3 is not changed by the next run's log 1, and fails its fourth test once. A scan
+  reads every block of the file system, flash.BLOCKS of them, some seconds at the driver's SPI
+  rate.
+
+  Two builds of this program are made to fail, each selected by a symbol (pnut-ts -D), so that
+  the checks are seen to fail on real material. Define one at a time; with both, the first wins.
+  -- NEG_DEAD_RECEIVER: the receiver reads its clock on P56, a pin of no bus signal 1 from P57,
+     which the program drives low before the first log, so the receiver sees no edge and
+     completes no byte: every transaction is a runt and no record is written. Every log's
+     record test fails (its command records 0, against 34, 2, 1, 1, 1, 2 and 34 in logs 1, 2,
+     4, 5, 6, 7 and 3), and every log's counter test fails (runts above 0, against 0; with them
+     the reads, 0 against 1 in logs 2, 5 and 6 and 2 in log 3, the status polls, 0 against 17
+     or more in logs 1 and 3 and 1 or more in log 2, and the LOST records, 0 against 1 in logs
+     5 and 6). The fourth test of logs 1, 2, 7 and 3 fails (the probe block changed and no
+     record names it: 1, against 0). The tests of the calls, and the fourth tests of logs 4, 5
+     and 6, are unchanged.
+  -- NEG_SMALL_DEPTH: the record memory holds 16 records, and logs 1 and 3 give 34 each: their
+     record tests fail (16 command records, against 34; 15 when a TIME record takes a place)
+     and their counter tests fail (an overflow of 18, against 0; 19 with that TIME record). The
+     16 records written match the first 16 expected, and every other log fits, so no other test
+     changes.
 }
 
 #define BUS_INSTRUMENT
@@ -60,89 +110,131 @@
 
 CON
 
-    _CLKFREQ        = 320_000_000
+    _CLKFREQ            = 320_000_000
 
     ' cog 7 is the logger's and takes no debug interrupt; the debugger's receive pin is moved off P63
-    DEBUG_COGS      = %0111_1111
-    DEBUG_PIN_RX    = 54
+    DEBUG_COGS          = %0111_1111
+    DEBUG_PIN_RX        = 54
 
     ' the flash's pins on the P2 Edge module, and the free pin the logger's receiver runs on
-    FLASH_DO        = 58
-    FLASH_DI        = 59
-    FLASH_CLK       = 60
-    FLASH_CS        = 61
-    RECEIVER_PIN    = 57                                            ' 2 from DI and 3 from CLK: within its input selectors' reach of both
+    FLASH_DO            = 58
+    FLASH_DI            = 59
+    FLASH_CLK           = 60
+    FLASH_CS            = 61
+    RECEIVER_PIN        = 57                                        ' 2 from DI and 3 from CLK: within its input selectors' reach of both
 
-    FLASH_PROTOCOL  = 2                                             ' the logger's protocol number for a flash's bus
-    RECORD_BYTES    = 2_048                                         ' the logger's record memory: 128 records, the longest log here 34 and its TIME record
+    FLASH_PROTOCOL      = 2                                         ' the logger's protocol number for a flash's bus
+    RECORD_BYTES        = 2_048                                     ' the logger's record memory: 128 records, the longest log here 34 and its TIME record
+
+    ' the two builds made to fail
+    DEAD_CLOCK_PIN      = 56                                        ' NEG_DEAD_RECEIVER: the receiver's clock pad, 1 from it, no bus signal's pin, held low by the program
+    SMALL_RECORD_BYTES  = 256                                       ' NEG_SMALL_DEPTH: a record memory of 16 records
 
 OBJ
     flash       : "flash_fs"
     utils       : "RT_utilities"
+#ifdef NEG_DEAD_RECEIVER
+    log         : "isp_bus_monitor" | LOG_PROTOCOL = FLASH_PROTOCOL, LOG_RX = RECEIVER_PIN, LOG_CLK_PAD = DEAD_CLOCK_PIN, BUS_CS = FLASH_CS, BUS_SCK = FLASH_CLK, BUS_MOSI = FLASH_DI, BUS_MISO = FLASH_DO, LOG_DEPTH = RECORD_BYTES
+#elseifdef NEG_SMALL_DEPTH
+    log         : "isp_bus_monitor" | LOG_PROTOCOL = FLASH_PROTOCOL, LOG_RX = RECEIVER_PIN, LOG_CLK_PAD = FLASH_CLK, BUS_CS = FLASH_CS, BUS_SCK = FLASH_CLK, BUS_MOSI = FLASH_DI, BUS_MISO = FLASH_DO, LOG_DEPTH = SMALL_RECORD_BYTES
+#else
     log         : "isp_bus_monitor" | LOG_PROTOCOL = FLASH_PROTOCOL, LOG_RX = RECEIVER_PIN, LOG_CLK_PAD = FLASH_CLK, BUS_CS = FLASH_CS, BUS_SCK = FLASH_CLK, BUS_MOSI = FLASH_DI, BUS_MISO = FLASH_DO, LOG_DEPTH = RECORD_BYTES
+#endif
 
 CON ' ---- Test Geometry ----
 
-    PROBE_BLOCK        = flash.BLOCKS - 1                                       ' the block the logged calls write
-    PROBE_ADDRESS      = (flash.FIRST_BLOCK + PROBE_BLOCK) * flash.BLOCK_SIZE   ' its 24-bit flash address, as the commands carry it
-    PAGES_PER_BLOCK    = flash.BLOCK_SIZE / log.FL_PAGE_BYTES                   ' the page programs a block program sends
-    PROBE_OFFSET       = 255                                                    ' the byte raw_clear_bits() programs: the pattern holds $FF there
-    PROBE_MASK         = %0000_0001                                             ' the bit it clears
-    CLEARED_BYTE       = !PROBE_MASK & $FF                                      ' the byte it sends
-    ONE_BYTE           = 1                                                      ' the data bytes of its page program
-    READ_OFFSET        = 252                                                    ' the long raw_read_longs() reads holds that byte in [31:24]
-    READ_LONGS         = 2                                                      ' longs read in log 2: an 8-byte read on the bus
-    ERASE_READ_LONGS   = 1                                                      ' longs read in log 3
-    LONG_CLEARED       = $FEFE_FDFC                                             ' bytes 252..255 of the pattern, with bit 0 of byte 255 cleared
-    ERASED_BYTE        = $FF
-    ERASED_LONG        = $FFFF_FFFF
+    PROBE_BLOCK         = flash.BLOCKS - 1                                      ' the block the logged calls write
+    PROBE_ADDRESS       = (flash.FIRST_BLOCK + PROBE_BLOCK) * flash.BLOCK_SIZE  ' its 24-bit flash address, as the commands carry it
+    PAGES_PER_BLOCK     = flash.BLOCK_SIZE / log.FL_PAGE_BYTES                  ' the page programs a block program sends
+    PROBE_OFFSET        = 255                                                   ' the byte raw_clear_bits() programs: the pattern holds $FF there
+    PROBE_MASK          = %0000_0001                                            ' the bit it clears
+    CLEARED_BYTE        = !PROBE_MASK & $FF                                     ' the byte it sends
+    ONE_BYTE            = 1                                                     ' the data bytes of its page program
+    READ_OFFSET         = 252                                                   ' the long raw_read_longs() reads holds that byte in [31:24]
+    READ_LONGS          = 2                                                     ' longs read in log 2: an 8-byte read on the bus
+    ERASE_READ_LONGS    = 1                                                     ' longs read in logs 3, 5, 6 and 7
+    LONG_CLEARED        = $FEFE_FDFC                                            ' bytes 252..255 of the pattern, with bit 0 of byte 255 cleared
+    ERASED_BYTE         = $FF
+    ERASED_LONG         = $FFFF_FFFF
+    FAULT_OFFSET        = 511                                                   ' the byte log 7 programs: the pattern holds $FF there too
+    FAULT_READ_OFFSET   = 508                                                   ' the long that holds it in [31:24]; bytes 508..511 repeat bytes 252..255, so with bit 0 cleared it is LONG_CLEARED
+
+    ' The commands logs 4, 5 and 6 send with flash.TEST_sendFlashCommand(), and the reply of log 4's
+    OP_JEDEC_ID         = $9F                                                   ' read JEDEC ID (W25Q128JV datasheet 8.2.27): a read, and none of the driver's six opcodes
+    JEDEC_SEND          = 1                                                     ' the bytes it sends: the opcode alone
+    JEDEC_BYTES         = 3                                                     ' its reply: the manufacturer, memory type and capacity bytes, in that order
+    JEDEC_MAKER_IDX     = 0
+    JEDEC_CAPACITY_IDX  = 2
+    JEDEC_MAKER         = $EF                                                   ' Winbond's manufacturer ID (8.1.1)
+    JEDEC_CAPACITY      = $18                                                   ' the capacity byte of both W25Q128JV device IDs, $4018 and $7018 (8.1.1)
+    REPLY_ADDRESS       = 0                                                     ' the reply's three bytes as the logger takes them for an address: DI is held low while the driver receives
+    CUT_COMMAND         = log.FL_OP_ERASE | PROBE_ADDRESS << 8                  ' a sector erase of the probe block..
+    CUT_SEND            = 3                                                     ' ..cut short: its opcode and two of its three address bytes
+    CUT_ADDRESS_BYTES   = 2
+    CUT_ADDRESS         = PROBE_ADDRESS >> 8                                    ' those two bytes, as the logger shifts them in
+    OVERLONG_COMMAND    = log.FL_OP_WREN                                        ' a write enable, with $00 in the byte sent after its opcode..
+    OVERLONG_SEND       = 2                                                     ' ..carrying that one byte past its opcode
+    OVERLONG_BYTES      = 1
+    LEAVE_OPEN          = 0                                                     ' receive nothing: chip select stays low until the next command raises it
+    NO_REPLY            = 0                                                     ' no reply buffer, for a command left open
 
     ' The logger's calls, and what its logs should hold
-    LOG_OK             = 0                                                      ' the status a call of the logger's returns when it succeeds
-    NONE               = 0                                                      ' a count the log must hold as zero
-    NO_READS           = 0                                                      ' the reads log 1's call makes
-    ONE_READ           = 1                                                      ' the reads log 2's and log 3's calls make
-    BLOCK_WAITS        = 17                                                     ' a block program's flash waits: one after the erase, one after each page
-    CLEAR_WAITS        = 1                                                      ' a bit clear's flash wait; each wait polls the status once at least
-    NO_ADDRESS_BYTES   = 0                                                      ' a write enable's record: no address, no bytes after it, no fold
-    NO_ADDRESS         = 0
-    NO_BYTES           = 0
-    NO_FOLD            = 0
-    MAX_EXPECTED       = 40                                                     ' the expected records a log holds at most: a block program's 34
+    LOG_OK              = 0                                                     ' the status a call of the logger's returns when it succeeds
+    NONE                = 0                                                     ' a count the log must hold as zero
+    NO_READS            = 0                                                     ' the reads log 1's, log 4's and log 7's calls make
+    ONE_READ            = 1                                                     ' the reads log 2's, log 5's and log 6's calls make
+    TWO_READS           = 2                                                     ' the reads log 3's calls make: the 4 KB block and the one long
+    BLOCK_WAITS         = 17                                                    ' a block program's flash waits: one after the erase, one after each page
+    CLEAR_WAITS         = 1                                                     ' a bit clear's flash wait; each wait polls the status once at least
+    NO_POLLS            = 0                                                     ' the status polls of calls that make no flash wait, or whose one wait faults
+    ANY_POLLS           = POSX                                                  ' no bound above on the status polls: a flash wait polls until the chip is ready
+    ONE_LOST            = 1                                                     ' the LOST records of log 5 and log 6
+    NO_ADDRESS_BYTES    = 0                                                     ' a write enable's record: no address, no bytes after it, no fold
+    NO_ADDRESS          = 0
+    NO_BYTES            = 0
+    NO_FOLD             = 0
+    NO_FLAGS            = 0                                                     ' a whole transaction of one of the six opcodes
+    MAX_EXPECTED        = 40                                                    ' the expected records a log holds at most: a block program's 34
 
     ' The raw scans of the whole file system, and the blocks the log names
-    DIGEST_LONGS       = flash.BLOCK_SIZE / 4                                   ' the longs of a block its digest takes
-    BLOCK_NOT_NAMED    = 0                                                      ' namedBlocks[]: no erase or page program record names the block
-    BLOCK_NAMED        = 1                                                      ' namedBlocks[]: one or more do
+    DIGEST_LONGS        = flash.BLOCK_SIZE / 4                                  ' the longs of a block its digest takes
+    BLOCK_NOT_NAMED     = 0                                                     ' namedBlocks[]: no erase or page program record names the block
+    BLOCK_NAMED         = 1                                                     ' namedBlocks[]: one or more do
 
     ' A record's fields (the logger's flash record): long 1 [31:28] type, [27:24] end, [23:16]
     ' the address bytes received, [15:8] flags, [7:0] opcode; long 3 [31:16] fold, [15:0] count
-    RECORD_LONGS       = log.LOG_REC_BYTES / 4
-    RECORD_TYPE_SHIFT  = 28
-    RECORD_END_SHIFT   = 24
-    RECORD_ADDR_SHIFT  = 16
-    RECORD_FOLD_SHIFT  = 16
-    OPCODE_MASK        = $FF
-    FOLD_MASK          = $FFFF
-    TIME_LONG1         = log.LOG_T_TIME << RECORD_TYPE_SHIFT                    ' a TIME record's long 1: its type alone
+    RECORD_LONGS        = log.LOG_REC_BYTES / 4
+    RECORD_TYPE_SHIFT   = 28
+    RECORD_END_SHIFT    = 24
+    RECORD_ADDR_SHIFT   = 16
+    RECORD_FLAGS_SHIFT  = 8
+    RECORD_FOLD_SHIFT   = 16
+    OPCODE_MASK         = $FF
+    FOLD_MASK           = $FFFF
+    TIME_LONG1          = log.LOG_T_TIME << RECORD_TYPE_SHIFT                   ' a TIME record's long 1: its type alone
 
-    FINISH_MS          = 1_000                                                  ' log.finish()'s longest wait for cog 7
-    STAGE_WAIT_MS      = 100                                                    ' the longest wait for cog 7 to take the falls of CS
-    SEQ_WRITE          = 1                                                      ' the log of raw_write_block() of the pattern
-    SEQ_CLEAR          = 2                                                      ' the log of raw_clear_bits() and raw_read_longs()
-    SEQ_ERASE          = 3                                                      ' the log of raw_write_block() of an erased image and raw_read_longs()
-    DRAIN_MS           = 300                                                    ' lets the debug output drain before the result
+    FINISH_MS           = 1_000                                                 ' log.finish()'s longest wait for cog 7
+    STAGE_WAIT_MS       = 100                                                   ' the longest wait for cog 7 to take the falls of CS
+    SEQ_WRITE           = 1                                                     ' the log of raw_write_block() of the pattern
+    SEQ_CLEAR           = 2                                                     ' the log of raw_clear_bits() and raw_read_longs()
+    SEQ_ERASE           = 3                                                     ' the log of raw_write_block() of an erased image, raw_read_block() and raw_read_longs()
+    SEQ_UNKNOWN         = 4                                                     ' the log of the JEDEC ID read
+    SEQ_CUT             = 5                                                     ' the log of the sector erase cut short and raw_read_longs()
+    SEQ_OVERLONG        = 6                                                     ' the log of the write enable with a byte past its opcode and raw_read_longs()
+    SEQ_FAULT           = 7                                                     ' the log of raw_clear_bits() whose flash wait faults
+    DRAIN_MS            = 300                                                   ' lets the debug output drain before the result
 
 DAT  ' ---- Buffers ----
 
 patternImage    BYTE    0[flash.BLOCK_SIZE]                         ' byte i holds i & $FF
 erasedImage     BYTE    0[flash.BLOCK_SIZE]                         ' every byte $FF
 clearedBytes    BYTE    CLEARED_BYTE                                ' the byte raw_clear_bits() sends, for its fold
+jedecId         BYTE    0[JEDEC_BYTES]                              ' the JEDEC ID read's reply
 namedBlocks     BYTE    0[flash.BLOCKS]                             ' BLOCK_NAMED for each block an erase or page program record of the log names
                 ALIGNL
 readLongs       LONG    0[READ_LONGS]
 oneRecord       LONG    0[RECORD_LONGS]                             ' one record of the log, read back
-expCount        LONG    0                                           ' the command records the log should hold
+expCount        LONG    0                                           ' the records the log should hold, TIME records aside
 expLong1        LONG    0[MAX_EXPECTED]                             ' each one's long 1, long 2 and long 3
 expAddress      LONG    0[MAX_EXPECTED]
 expLong3        LONG    0[MAX_EXPECTED]
@@ -150,13 +242,20 @@ digestsBefore   LONG    0[flash.BLOCKS]                             ' each block
 digestsAfter    LONG    0[flash.BLOCKS]                             ' each block's digest, from the scan after them
 
 PUB go()
-'' Log a block program, a one-bit program with its read-back, and the block's erase with its read-back, and check each log.
+'' Log a block program, a one-bit program with its read-back, an opcode the driver never sends, a command cut short, a command carrying a byte past its opcode, a page program a faulted flash wait leaves open, and the block's erase with its read-backs, and check each log.
 
     utils.setCheckCountPerTest(1)                       ' each check is shown on its own
     fillImages()
+#ifdef NEG_DEAD_RECEIVER
+    pinlow(DEAD_CLOCK_PIN)                              ' the receiver's clock pad held low: no edge reaches the receiver
+#endif
 
     logBlockWrite()
     logClearAndRead()
+    logUnknownOpcode()
+    logCutShortErase()
+    logOverlongWriteEnable()
+    logFaultedProgram()
     logEraseAndRead()
 
     DEBUG("* Test Complete")
@@ -192,7 +291,7 @@ PRI logBlockWrite() | status, readsBefore, readsAfter, bLogging, bFinished
     bFinished := endLogging(bLogging)
     readsAfter := scanFlash(@digestsAfter)
     utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
-    checkLog(NO_READS, BLOCK_WAITS)
+    checkLog(NO_READS, BLOCK_WAITS, ANY_POLLS, NONE)
     checkFlashChanges(readsBefore, readsAfter)
     printLog(bFinished, SEQ_WRITE, @"id=probe win=WRITE_BLOCK")
 
@@ -220,35 +319,162 @@ PRI logClearAndRead() | status, readStatus, readsBefore, readsAfter, bLogging, b
     utils.evaluateSubValue(status, @"raw_clear_bits()", flash.SUCCESS)
     utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
     utils.evaluateSubValue(readLongs[0], @"the long holding the cleared byte", LONG_CLEARED)
-    checkLog(ONE_READ, CLEAR_WAITS)
+    checkLog(ONE_READ, CLEAR_WAITS, ANY_POLLS, NONE)
     checkFlashChanges(readsBefore, readsAfter)
     printLog(bFinished, SEQ_CLEAR, @"id=probe win=CLEAR_READ")
 
-PRI logEraseAndRead() | status, readStatus, readsBefore, readsAfter, bLogging, bFinished
-' Log 3: raw_write_block() of an erased image, which leaves the block erased, and raw_read_longs() of one long, between two scans of the flash, then their checks and the print.
+PRI logUnknownOpcode() | status, readsBefore, readsAfter, bLogging, bFinished
+' Log 4: a JEDEC ID read ($9F), an opcode the driver never sends, between two scans of the flash, then its checks and its print.
 
 ' Local Variables:
-' @local status - what raw_write_block() returned
+' @local status - what TEST_sendFlashCommand() returned
+' @local readsBefore - the blocks the scan before the call read
+' @local readsAfter - the blocks the scan after it read
+' @local bLogging - TRUE when the logger is logging
+' @local bFinished - TRUE when the log was frozen and finished
+
+    utils.startTestGroup(@"log 4: an opcode the driver never sends")
+    utils.startTest(@"a JEDEC ID read ($9F), logged")
+    expectUnknownOpcode()
+    bytefill(@jedecId, 0, JEDEC_BYTES)
+    readsBefore := scanFlash(@digestsBefore)
+    bLogging := startLogging()
+    status := flash.TEST_sendFlashCommand(OP_JEDEC_ID, JEDEC_SEND, @jedecId, JEDEC_BYTES)
+    bFinished := endLogging(bLogging)
+    readsAfter := scanFlash(@digestsAfter)
+    utils.evaluateSubValue(status, @"TEST_sendFlashCommand() of the JEDEC ID read", flash.SUCCESS)
+    utils.evaluateSubValue(jedecId[JEDEC_MAKER_IDX], @"the JEDEC ID's manufacturer byte: Winbond", JEDEC_MAKER)
+    utils.evaluateSubValue(jedecId[JEDEC_CAPACITY_IDX], @"the JEDEC ID's capacity byte: a W25Q128JV", JEDEC_CAPACITY)
+    checkLog(NO_READS, NO_POLLS, NO_POLLS, NONE)
+    checkFlashChanges(readsBefore, readsAfter)
+    printLog(bFinished, SEQ_UNKNOWN, @"id=probe win=UNKNOWN_OP")
+
+PRI logCutShortErase() | status, readStatus, readsBefore, readsAfter, bLogging, bFinished
+' Log 5: a sector erase of the probe block cut short after two address bytes, with no write enable before it, and raw_read_longs() of one long, whose fall of CS closes the erase,
+' between two scans of the flash, then their checks and the print.
+
+' Local Variables:
+' @local status - what TEST_sendFlashCommand() returned
 ' @local readStatus - what raw_read_longs() returned
 ' @local readsBefore - the blocks the scan before the calls read
 ' @local readsAfter - the blocks the scan after them read
 ' @local bLogging - TRUE when the logger is logging
 ' @local bFinished - TRUE when the log was frozen and finished
 
+    utils.startTestGroup(@"log 5: a sector erase cut short")
+    utils.startTest(@"$20 with two of its three address bytes and no write enable, then raw_read_longs(), logged")
+    expectCutShortErase()
+    longfill(@readLongs, 0, READ_LONGS)
+    readsBefore := scanFlash(@digestsBefore)
+    bLogging := startLogging()
+    status := flash.TEST_sendFlashCommand(CUT_COMMAND, CUT_SEND, NO_REPLY, LEAVE_OPEN)
+    readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, ERASE_READ_LONGS)
+    bFinished := endLogging(bLogging)
+    readsAfter := scanFlash(@digestsAfter)
+    utils.evaluateSubValue(status, @"TEST_sendFlashCommand() of the erase cut short", flash.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
+    utils.evaluateSubValue(readLongs[0], @"the long holding the cleared byte: the block was not erased", LONG_CLEARED)
+    checkLog(ONE_READ, NO_POLLS, NO_POLLS, ONE_LOST)
+    checkFlashChanges(readsBefore, readsAfter)
+    printLog(bFinished, SEQ_CUT, @"id=probe win=CUT_SHORT")
+
+PRI logOverlongWriteEnable() | status, readStatus, readsBefore, readsAfter, bLogging, bFinished
+' Log 6: a write enable carrying one byte past its opcode, and raw_read_longs() of one long, whose fall of CS closes it, between two scans of the flash, then their checks and the print.
+
+' Local Variables:
+' @local status - what TEST_sendFlashCommand() returned
+' @local readStatus - what raw_read_longs() returned
+' @local readsBefore - the blocks the scan before the calls read
+' @local readsAfter - the blocks the scan after them read
+' @local bLogging - TRUE when the logger is logging
+' @local bFinished - TRUE when the log was frozen and finished
+
+    utils.startTestGroup(@"log 6: a write enable carrying a byte past its opcode")
+    utils.startTest(@"$06 with one byte after it, then raw_read_longs(), logged")
+    expectOverlongWriteEnable()
+    longfill(@readLongs, 0, READ_LONGS)
+    readsBefore := scanFlash(@digestsBefore)
+    bLogging := startLogging()
+    status := flash.TEST_sendFlashCommand(OVERLONG_COMMAND, OVERLONG_SEND, NO_REPLY, LEAVE_OPEN)
+    readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, ERASE_READ_LONGS)
+    bFinished := endLogging(bLogging)
+    readsAfter := scanFlash(@digestsAfter)
+    utils.evaluateSubValue(status, @"TEST_sendFlashCommand() of the write enable with a byte past its opcode", flash.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
+    utils.evaluateSubValue(readLongs[0], @"the long holding the cleared byte", LONG_CLEARED)
+    checkLog(ONE_READ, NO_POLLS, NO_POLLS, ONE_LOST)
+    checkFlashChanges(readsBefore, readsAfter)
+    printLog(bFinished, SEQ_OVERLONG, @"id=probe win=OVERLONG")
+
+PRI logFaultedProgram() | status, readStatus, readsBefore, readsAfter, bLogging, bFinished
+' Log 7: raw_clear_bits() of another byte of the probe block with its flash wait faulted, so no status poll ends its page program, frozen while chip select is still low; then the
+' disarm, whose own flash wait ends the program, and raw_read_longs() of the long that holds the byte, outside the log; between two scans of the flash, then their checks and
+' the print.
+
+' Local Variables:
+' @local status - what raw_clear_bits() returned
+' @local readStatus - what raw_read_longs() returned
+' @local readsBefore - the blocks the scan before the calls read
+' @local readsAfter - the blocks the scan after them read
+' @local bLogging - TRUE when the logger is logging
+' @local bFinished - TRUE when the log was frozen and finished
+
+    utils.startTestGroup(@"log 7: a page program left open by a faulted flash wait")
+    utils.startTest(@"raw_clear_bits() whose flash wait faults, frozen with its program open, logged")
+    expectFaultedProgram()
+    longfill(@readLongs, 0, READ_LONGS)
+    readsBefore := scanFlash(@digestsBefore)
+    flash.TEST_armFlashFault(flash.FAULT_THIS_WAIT)     ' the next flash wait, raw_clear_bits()'s, reports a timeout and sends no status poll
+    bLogging := startLogging()
+    status := flash.raw_clear_bits(PROBE_BLOCK, FAULT_OFFSET, PROBE_MASK)
+    bFinished := endLogging(bLogging)
+    flash.TEST_armFlashFault(flash.FAULT_OFF)           ' the disarm's status poll raises chip select, and the chip programs the byte
+    readStatus := flash.raw_read_longs(PROBE_BLOCK, FAULT_READ_OFFSET, @readLongs, ERASE_READ_LONGS)
+    readsAfter := scanFlash(@digestsAfter)
+    ' the faulted flash wait is a timeout: raw_clear_bits() returns E_FLASH_TIMEOUT, with the file system not mounted
+    utils.evaluateSubValue(status, @"raw_clear_bits(): its flash wait reports a timeout", flash.E_FLASH_TIMEOUT)
+    utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
+    utils.evaluateSubValue(readLongs[0], @"the long holding the byte the open program cleared once the disarm ended it", LONG_CLEARED)
+    checkLog(NO_READS, NO_POLLS, NO_POLLS, NONE)
+    checkFlashChanges(readsBefore, readsAfter)
+    printLog(bFinished, SEQ_FAULT, @"id=probe win=FAULT_OPEN")
+
+PRI logEraseAndRead() | status, readStatus, pBlock, bBlockRead, unerasedCount, readsBefore, readsAfter, bLogging, bFinished
+' Log 3: raw_write_block() of an erased image, which leaves the block erased, raw_read_block() of the whole block and raw_read_longs() of one long, between two scans of the flash,
+' then their checks and the print.
+
+' Local Variables:
+' @local status - what raw_write_block() returned
+' @local readStatus - what raw_read_longs() returned
+' @local pBlock - the buffer raw_read_block() returned, or its error code
+' @local bBlockRead - TRUE when raw_read_block() returned a buffer
+' @local unerasedCount - the bytes of that buffer that are not erased
+' @local readsBefore - the blocks the scan before the calls read
+' @local readsAfter - the blocks the scan after them read
+' @local bLogging - TRUE when the logger is logging
+' @local bFinished - TRUE when the log was frozen and finished
+
     utils.startTestGroup(@"log 3: the block erased again, and read back")
-    utils.startTest(@"raw_write_block() of an erased image then raw_read_longs(), logged")
+    utils.startTest(@"raw_write_block() of an erased image, raw_read_block() then raw_read_longs(), logged")
     expectBlockWrite(@erasedImage)
     longfill(@readLongs, 0, READ_LONGS)
     readsBefore := scanFlash(@digestsBefore)
     bLogging := startLogging()
     status := flash.raw_write_block(PROBE_BLOCK, @erasedImage)
+    pBlock := flash.raw_read_block(PROBE_BLOCK)
     readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, ERASE_READ_LONGS)
     bFinished := endLogging(bLogging)
+    bBlockRead := pBlock >= 0                           ' a negative return is the driver's error code: nothing was read
+    unerasedCount := flash.BLOCK_SIZE                   ' a block not read counts as not erased
+    if bBlockRead
+        unerasedCount := unerasedBytes(pBlock)          ' counted before the scan, which reads into the same buffer
     readsAfter := scanFlash(@digestsAfter)
     utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
+    utils.evaluateSubValue(bBlockRead, @"raw_read_block(): the block was read", TRUE)
+    utils.evaluateSubValue(unerasedCount, @"the bytes of the 4 KB read that are not erased", NONE)
     utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
     utils.evaluateSubValue(readLongs[0], @"the long after the erase", ERASED_LONG)
-    checkLog(ONE_READ, BLOCK_WAITS)
+    checkLog(TWO_READS, BLOCK_WAITS, ANY_POLLS, NONE)
     checkFlashChanges(readsBefore, readsAfter)
     printLog(bFinished, SEQ_ERASE, @"id=probe win=ERASE_READ")
 
@@ -274,6 +500,35 @@ PRI expectClearBits()
     expect(log.FL_OP_WREN, NO_ADDRESS_BYTES, NO_ADDRESS, NO_BYTES, NO_FOLD)
     expect(log.FL_OP_PROGRAM, log.FL_ADDR_BYTES, PROBE_ADDRESS + PROBE_OFFSET, ONE_BYTE, foldOf(@clearedBytes, ONE_BYTE))
 
+PRI expectUnknownOpcode()
+' Set the expected records to the JEDEC ID read's one record: kept, as every opcode not one of the six is, with FL_F_UNKNOWN; the logger takes the first three bytes
+' after any such opcode for its address, here the reply's three, so it has three address bytes and no byte after them.
+
+    expCount := 0
+    expectRecord(log.LOG_T_CMD, log.END_CS_RISE, log.FL_F_UNKNOWN, OP_JEDEC_ID, log.FL_ADDR_BYTES, REPLY_ADDRESS, NO_BYTES, NO_FOLD)
+
+PRI expectCutShortErase()
+' Set the expected records to the erase cut short: one LOST record with FL_F_SHORT, its two address bytes, and nothing after them. The read that closes it is
+' counted, not kept.
+
+    expCount := 0
+    expectRecord(log.LOG_T_LOST, log.END_CS_RISE, log.FL_F_SHORT, log.FL_OP_ERASE, CUT_ADDRESS_BYTES, CUT_ADDRESS, NO_BYTES, NO_FOLD)
+
+PRI expectOverlongWriteEnable()
+' Set the expected records to the write enable with a byte past its opcode: one LOST record with FL_F_EXTRA, no address, and the one byte counted. The read that
+' closes it is counted, not kept.
+
+    expCount := 0
+    expectRecord(log.LOG_T_LOST, log.END_CS_RISE, log.FL_F_EXTRA, log.FL_OP_WREN, NO_ADDRESS_BYTES, NO_ADDRESS, OVERLONG_BYTES, NO_FOLD)
+
+PRI expectFaultedProgram()
+' Set the expected records to the commands raw_clear_bits() sends with its flash wait faulted: a write enable, closed by the page program's fall of CS, and the page
+' program of the one byte, which the freeze closes with chip select still low (END_FREEZE).
+
+    expCount := 0
+    expect(log.FL_OP_WREN, NO_ADDRESS_BYTES, NO_ADDRESS, NO_BYTES, NO_FOLD)
+    expectRecord(log.LOG_T_CMD, log.END_FREEZE, NO_FLAGS, log.FL_OP_PROGRAM, log.FL_ADDR_BYTES, PROBE_ADDRESS + FAULT_OFFSET, ONE_BYTE, foldOf(@clearedBytes, ONE_BYTE))
+
 PRI expect(opcode, addressBytes, address, byteCount, fold)
 ' Add one command record to the expected records, as the logger writes it for a whole transaction that the next fall of CS closed.
 '
@@ -283,8 +538,22 @@ PRI expect(opcode, addressBytes, address, byteCount, fold)
 ' @param byteCount - the bytes it carries after its address
 ' @param fold - the logger's fold of those bytes, or 0
 
+    expectRecord(log.LOG_T_CMD, log.END_CS_RISE, NO_FLAGS, opcode, addressBytes, address, byteCount, fold)
+
+PRI expectRecord(recordType, endCode, flags, opcode, addressBytes, address, byteCount, fold)
+' Add one record to the expected records, of any type, end and flags.
+'
+' @param recordType - its type: log.LOG_T_CMD or log.LOG_T_LOST
+' @param endCode - how its transaction ended: log.END_CS_RISE or log.END_FREEZE
+' @param flags - its flags: NO_FLAGS, or log.FL_F_UNKNOWN, log.FL_F_SHORT or log.FL_F_EXTRA
+' @param opcode - the command's opcode
+' @param addressBytes - the address bytes it carries
+' @param address - its address, or 0 for none
+' @param byteCount - the bytes it carries after its address
+' @param fold - the logger's fold of those bytes, or 0
+
     if expCount < MAX_EXPECTED
-        expLong1[expCount] := (log.LOG_T_CMD << RECORD_TYPE_SHIFT) | (log.END_CS_RISE << RECORD_END_SHIFT) | (addressBytes << RECORD_ADDR_SHIFT) | opcode
+        expLong1[expCount] := (recordType << RECORD_TYPE_SHIFT) | (endCode << RECORD_END_SHIFT) | (addressBytes << RECORD_ADDR_SHIFT) | (flags << RECORD_FLAGS_SHIFT) | opcode
         expAddress[expCount] := address
         expLong3[expCount] := (fold << RECORD_FOLD_SHIFT) | byteCount
         expCount++
@@ -304,6 +573,20 @@ PRI foldOf(pBytes, byteCount) : fold | fold32, byteIdx
     repeat byteIdx from 0 to byteCount - 1
         fold32 := (fold32 ROL 1) + BYTE[pBytes][byteIdx]
     fold := ((fold32 >> RECORD_FOLD_SHIFT) ^ fold32) & FOLD_MASK
+
+PRI unerasedBytes(pBlock) : unerased | byteIdx
+' Count the bytes of one 4 KB block that are not erased ($FF).
+'
+' @param pBlock - address of the block's 4,096 bytes
+' @returns unerased - the bytes that are not $FF
+
+' Local Variables:
+' @local byteIdx - the byte being checked
+
+    unerased := 0
+    repeat byteIdx from 0 to flash.BLOCK_SIZE - 1
+        if BYTE[pBlock][byteIdx] <> ERASED_BYTE
+            unerased++
 
 PRI startLogging() : bOn | status
 ' Point the logger's output at emit(), arm it, start it, and wait until its cog takes the falls of CS; each step only after the one before it succeeded.
@@ -360,16 +643,18 @@ PRI endLogging(bLogging) : bFinished | status
             checkCall(status, @"log.finish()")
             bFinished := status == LOG_OK
 
-PRI checkLog(expReads, minPolls)
+PRI checkLog(expReads, minPolls, maxPolls, expLosts)
 ' Check the log, in two tests: its records against the expected ones, and its counters against what the calls made.
 '
 ' @param expReads - the reads the calls made
 ' @param minPolls - the flash waits the calls made, each of which polls the status once at least
+' @param maxPolls - the most status polls the calls can send: ANY_POLLS when one of them makes a flash wait that polls until the chip is ready
+' @param expLosts - the LOST records the calls should give
 
-    utils.startTest(@"the log holds the commands the calls sent, in order")
+    utils.startTest(@"the log holds the records the calls should give, in order")
     checkRecords()
     utils.startTest(@"the log's counters")
-    checkCounters(expReads, minPolls)
+    checkCounters(expReads, minPolls, maxPolls, expLosts)
 
 PRI checkRecords() | count, recIdx, expIdx, prevCt
 ' Check the log's records against the expected ones. Every record that is not a TIME record, in order, must be the next
@@ -396,10 +681,10 @@ PRI checkRecords() | count, recIdx, expIdx, prevCt
             prevCt := oneRecord[0]
             expIdx++
         recIdx++
-    utils.evaluateSubValue(expIdx, @"the log's command records: as many as the calls sent", expCount)
+    utils.evaluateSubValue(expIdx, @"the log's command and LOST records: as many as the calls should give", expCount)
 
 PRI checkRecord(recIdx, expIdx, prevCt) | bLater
-' Check one command record, oneRecord, against expected record expIdx: long 1 (type, end, address bytes, flags and opcode),
+' Check one command or LOST record, oneRecord, against expected record expIdx: long 1 (type, end, address bytes, flags and opcode),
 ' long 2 (the address) and long 3 (the fold and the byte count), and that it is stamped later than the record before it.
 ' A record that differs is shown beside the expected one.
 '
@@ -418,26 +703,28 @@ PRI checkRecord(recIdx, expIdx, prevCt) | bLater
     bLater := expIdx == 0 OR oneRecord[0] - prevCt > 0
     utils.evaluateSubValue(bLater, @"record long 0: stamped later than the record before it", TRUE)
 
-PRI checkCounters(expReads, minPolls) | polls, bEnough
-' Check the log's counters: the reads the calls made, a status poll at least for each flash wait, and no unique-ID read,
-' runt, LOST record or overflow.
+PRI checkCounters(expReads, minPolls, maxPolls, expLosts) | polls, bInBounds
+' Check the log's counters: the reads the calls made, the status polls within the bounds the calls set, no unique-ID read,
+' runt or overflow, and the LOST records the calls should give.
 '
 ' @param expReads - the reads the calls made
-' @param minPolls - the flash waits the calls made
+' @param minPolls - the flash waits the calls made, each of which polls the status once at least
+' @param maxPolls - the most status polls the calls can send: ANY_POLLS when one of them makes a flash wait that polls until the chip is ready
+' @param expLosts - the LOST records the calls should give
 
 ' Local Variables:
 ' @local polls - the status polls the log counted
-' @local bEnough - TRUE when they are at least minPolls
+' @local bInBounds - TRUE when they are at least minPolls and at most maxPolls
 
     utils.evaluateSubValue(log.flashReads(), @"log.flashReads(): the reads the calls made", expReads)
     polls := log.statusPolls()
-    bEnough := polls >= minPolls
-    ifnot bEnough
-        debug("  status polls: ", sdec_(polls), ", flash waits: ", udec_(minPolls))
-    utils.evaluateSubValue(bEnough, @"log.statusPolls(): a status poll at least for each flash wait", TRUE)
+    bInBounds := polls >= minPolls AND polls <= maxPolls
+    ifnot bInBounds
+        debug("  status polls: ", sdec_(polls), ", flash waits: ", udec_(minPolls), ", most polls: ", sdec_(maxPolls))
+    utils.evaluateSubValue(bInBounds, @"log.statusPolls(): one at least for each flash wait, and no more than the calls can send", TRUE)
     utils.evaluateSubValue(log.idReads(), @"log.idReads(): no unique-ID read", NONE)
     utils.evaluateSubValue(log.runts(), @"log.runts(): no fall of CS without a byte", NONE)
-    utils.evaluateSubValue(log.losts(), @"log.losts(): no transaction cut short or carrying extra bytes", NONE)
+    utils.evaluateSubValue(log.losts(), @"log.losts(): the transactions cut short or carrying extra bytes that the calls sent", expLosts)
     utils.evaluateSubValue(log.overflow(), @"log.overflow(): every record fitted", NONE)
 
 PRI checkFlashChanges(readsBefore, readsAfter) | blockIdx, unnamedChanges, unchangedNamed, bChanged
@@ -472,7 +759,8 @@ PRI checkFlashChanges(readsBefore, readsAfter) | blockIdx, unnamedChanges, uncha
 
 PRI markNamedBlocks() : outsideCount | count, recIdx, opcode, blockIdx
 ' Set namedBlocks[] to BLOCK_NAMED for the block of each erase ($20) and page program ($02) command record of the log, and
-' to BLOCK_NOT_NAMED for every other block. A record whose address lies outside the file system is shown and counted.
+' to BLOCK_NOT_NAMED for every other block; a LOST record names no block. A record whose address lies outside the file
+' system is shown and counted.
 '
 ' @returns outsideCount - the records that name a flash address outside the file system
 
