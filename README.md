@@ -68,6 +68,7 @@ Additional pages:
 - [Regression Tests](./RegresssionTests/README.md) - the test programs and their results
 - [Test Coverage](./RegresssionTests/COVERAGE.md) - which program checks which method and behavior
 - [Regression Suite Theory of Operations](./RegresssionTests/THEOPS.md) - how the suite proves the flash itself is right, why it is built that way, and what it cannot see
+- [Certifying a Driver by Measuring It](./DOCs/CERTIFYING-THE-DRIVER.md) - a case study: the bus instrument on the flash's own pins, what it bought us, and how to do the same for your driver
 - [Contributing](CONTRIBUTING.md) - how to send a clean pull request
 
 ## The Project

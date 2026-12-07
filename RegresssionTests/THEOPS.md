@@ -33,6 +33,7 @@ Additional pages:
 - [Test Coverage](COVERAGE.md) - which program checks which method and behavior
 - [Theory of Operations](../THEOPSv2.md) - block formats, life cycles, and the rules V1 to V12 the suite checks
 - [Utilities](../UTILITIES.md) - the audit and the FSCK, which run the same checker
+- [Certifying a Driver by Measuring It](../DOCs/CERTIFYING-THE-DRIVER.md) - the bus journal as a case study, for a developer certifying a driver of their own
 - [Contributing](../CONTRIBUTING.md) - how to send a clean pull request, and how to add a test
 
 ## Concepts

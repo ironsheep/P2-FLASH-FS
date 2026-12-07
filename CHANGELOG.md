@@ -22,6 +22,7 @@ Folders over the flash, `sync()`, the rule that a name is a file or a folder, ne
 ### Improvements
 
 - `RegresssionTests/THEOPS.md` describes how the regression suite proves the flash itself: the raw checker it uses as its oracle, the audit of each call, the bus journal, the full check at each group end, how each check is shown able to fail, how a run is certified, and what the suite cannot see
+- `DOCs/CERTIFYING-THE-DRIVER.md` is a case study of certifying the driver by measuring it: the bus instrument that records each erase, page program and write enable on the flash's own pins, how each audited call is captured, how the instrument was itself certified, the time and strength it gave, and the parts a developer can reuse for a driver of their own
 - The driver's and the folder object's method descriptions now say what a caller needs before the first call: `mount()` reads every block, about 5.4 s for a full flash on a P2 Edge at 320 MHz, and the points where a call differs from its POSIX namesake are named (`seek()` never extends a file, `rename()` never replaces a file, `delete()` refuses an open file). No behavior changed
 
 ### Breaking Changes

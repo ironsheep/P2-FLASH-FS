@@ -11,9 +11,10 @@ records the flash's SPI bus for the regression suite.
 | `flash_log.py` | Decodes the flash logger's logs, one line per record, and compares a logger log with a ring capture of the same calls. |
 | `test_flash_log.py`, `testdata/` | `flash_log.py`'s tests, over a real logger log and a real ring capture. |
 
-The instrument and the first four files come unchanged from the P2-uSD-FAT32-FS project
-(commit `01040090`), under the MIT license in `LICENSE`. `flash_lanes.py`, `flash_log.py` and
-its tests are this project's.
+The instrument and the first four files come from the P2-uSD-FAT32-FS project (commit
+`01040090`), under the MIT license in `LICENSE`. The first four files are unchanged; the
+instrument is unchanged but for the flash decoder, the `BUS_LOG_FLASH` build, which this project
+added. `flash_lanes.py`, `flash_log.py` and its tests are this project's.
 
 Run with `python3 -I tools/bus_instrument/flash_lanes.py RegresssionTests/RT_bus_journal_tests.log`.
 
