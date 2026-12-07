@@ -376,6 +376,22 @@
 ''   reading ("LOG READING") and two blocks: "** LOG META", the notes and the control block, and
 ''   "** LOG RECORDS", the records written.
 ''
+''   A build that also defines BUS_LOG_FLASH decodes the bus of a W25Q serial flash instead of
+''   an SD card: a flash decoder image is compiled in place of lgEntry, under the same two labels,
+''   so captureCog() and every call above are unchanged. arm() then takes LOG_PROTOCOL = 2 and
+''   refuses 1 (E_PROTOCOL), and the label says proto=FLASH. The receiver, its pin rules and the
+''   record memory are the SD logger's. The flash frames a command with CS alone: its first byte
+''   after a fall of CS is the opcode, and for most opcodes the next three are a 24-bit address.
+''   The decoder takes each fall of CS from a selectable event, which latches the fall however
+''   short the CS-high pulse before it, and at each fall it closes the transaction before, resets
+''   the receiver and opens the next. One 16-byte record is kept for each page program ($02),
+''   sector erase ($20) and write enable ($06), for each opcode the driver does not send, and for
+''   each transaction cut short or carrying bytes past what its opcode takes (a LOST record). The
+''   reads ($03), status polls ($05) and unique-ID reads ($4B) are counted, never kept: the
+''   readings flashReads(), statusPolls() and idReads(), and the "LOG COUNTS" line of
+''   printReading(). LOG_KEEP is not read. The flash record's layout is in the logger's CON
+''   section (the FL_ constants), and the decoder's budget in the header of its image.
+''
 '' THE DECLARATION RULE
 ''
 ''   This object is a singleton: it owns cog 7, one launch record and, in a BUS_INSTRUMENT
@@ -443,6 +459,8 @@
 '   BUS_LOGGER          with BUS_INSTRUMENT: the instrument drives the SD write logger instead
 '                       of the ring (THE LOGGER above); it cannot be combined with BUS_RECORDER
 '                       or BUS_ONESHOT
+'   BUS_LOG_FLASH       with BUS_LOGGER: the logger decodes a W25Q serial flash's bus instead of
+'                       an SD card's (THE LOGGER above); arm() takes LOG_PROTOCOL = 2 alone
 '   BUS_PRINTS          defined below for BUS_RECORDER and BUS_LOGGER: the printing both share
 '   BUS_ENGINE          names the engine layer (the cap* methods and the capture cog), which
 '                       every build of this file compiles; BUS_INSTRUMENT defines it
@@ -482,6 +500,11 @@
 #else
 #ifdef BUS_LOGGER
 #error "BUS_LOGGER is a mode of the instrument: define BUS_INSTRUMENT with it"
+#endif
+#endif
+#ifdef BUS_LOG_FLASH
+#ifndef BUS_LOGGER
+#error "BUS_LOG_FLASH is a mode of the logger: define BUS_LOGGER with it"
 #endif
 #endif
 
@@ -533,7 +556,11 @@ CON ' ---- The bus and the lanes that observe it ----
     ' The logger (BUS_LOGGER, THE LOGGER above). Each may be overridden where the object is
     ' declared, and each is defined in every build so that an override always names a symbol of
     ' this object. The defaults are the P2 Edge card socket with one jumper from SCK (P61) to P55.
+#ifdef BUS_LOG_FLASH
+    LOG_PROTOCOL   = 1                          ' 1: SD, 2: flash. A BUS_LOG_FLASH build decodes the flash, and its arm() refuses any value but 2 (E_PROTOCOL)
+#else
     LOG_PROTOCOL   = 1                          ' 1: SD. 2 is reserved for a flash decoder; arm() refuses any value but 1 (E_PROTOCOL)
+#endif
     LOG_RX         = 56                         ' the MOSI receiver: a free pin within 3 of BUS_MOSI and of LOG_CLK_PAD
     LOG_CLK_PAD    = 55                         ' the pin the receiver reads SCK on: BUS_SCK itself, or a free pin wired to it
     LOG_RX_MISO    = -1                         ' a MISO receiver; -1 for none, the only value this build takes
@@ -737,7 +764,16 @@ CON ' ---- Control block, shared with the capture cog ----
     CTL_RUNTS    = 14                           ' falls of CS that saw no complete byte before CS rose
     CTL_LOSTS    = 15                           ' LOST records decoded, written or not
     CTL_EPOCH    = 16                           ' wraps of the system counter's low long seen since the trigger
+#ifdef BUS_LOG_FLASH
+    ' The flash decoder's three counters, in longs 18..20, after CTL_LAYOUT. They are
+    ' consecutive because the cog writes them with one SETQ block write, as CTL_RECORDS..CTL_EPOCH.
+    CTL_FL_READS = 18                           ' read transactions ($03) decoded
+    CTL_FL_POLLS = 19                           ' status reads ($05) decoded
+    CTL_FL_IDS   = 20                           ' unique-ID reads ($4B) decoded
+    CTL_LONGS    = 21                           ' with CTL_LAYOUT, long 17, and the three counters
+#else
     CTL_LONGS    = 18                           ' with CTL_LAYOUT, long 17
+#endif
 #else
     CTL_LONGS    = 9
 #endif
@@ -764,6 +800,9 @@ CON ' ---- Control block, shared with the capture cog ----
 #elseifdef BUS_LOGGER
     CTLB_FREEZE   = CTL_FREEZE * 4
     CTLB_RECORDS  = CTL_RECORDS * 4
+#ifdef BUS_LOG_FLASH
+    CTLB_FL_READS = CTL_FL_READS * 4
+#endif
 #endif
 
     ' Stage markers: where a cog that launched and never finished stopped.
@@ -993,6 +1032,75 @@ CON ' ---- The logger (BUS_LOGGER): the receiver, the record, the decoder's limi
 
     ' The instrument's notes for the host, ahead of the control block.
     LOG_NOTE_LONGS   = 16
+#ifdef BUS_LOG_FLASH
+
+    ' The flash decoder (BUS_LOG_FLASH, THE LOGGER above). It reads the same receiver, LOG_RX,
+    ' and writes the same 16-byte records into the same record memory, of its own layout. The
+    ' opcodes of the commands the flash driver sends to a W25Q serial flash (the W25Q128JV
+    ' datasheet, 8.2), each the first byte after a fall of CS:
+    FL_OP_PROGRAM    = $02                      ' page program: a 24-bit address, then 1 to 256 data bytes
+    FL_OP_READ       = $03                      ' read data: a 24-bit address, then the bytes read, for as long as CS stays low
+    FL_OP_STATUS     = $05                      ' read status register 1: the register, for as long as CS stays low
+    FL_OP_WREN       = $06                      ' write enable: the opcode alone
+    FL_OP_ERASE      = $20                      ' sector erase, 4 KB: a 24-bit address
+    FL_OP_UID        = $4B                      ' read unique ID: four dummy bytes, then the 64-bit ID
+    FL_ADDR_BYTES    = 3                        ' the bytes of an address, the first holding its bits 23..16
+    FL_PAGE_BYTES    = 256                      ' the most data a page program takes
+    FL_UID_BYTES     = 9                        ' what a unique-ID read carries after its first three dummy bytes: the fourth, and the ID's eight
+
+    ' A flash record: four longs, written in order into the record memory, each long in the
+    ' P2's little-endian byte order. Bit fields below are bits of the long. A transaction is a
+    ' fall of CS and the bytes until the next fall; its first byte is the opcode, and the next
+    ' FL_ADDR_BYTES are its address when the opcode takes one (every opcode does but $06 and $05).
+    '   long 0  CT[31:0]. CMD and LOST: at the transaction's opcode. NOTE: when the note was taken.
+    '           TIME: the CT of the record that follows it
+    '   long 1  [31:28] type, [27:24] end, [23:16] the address bytes received, 0..3, [15:8]
+    '           flags, [7:0] the opcode. NOTE and TIME: the type alone
+    '   long 2  CMD and LOST: the address bytes received, each shifted in at [7:0], so a whole
+    '           address is [23:0] with its first byte in [23:16]; 0 for an opcode that takes none.
+    '           NOTE: the tag. TIME: the epoch of the records that follow it
+    '   long 3  CMD and LOST: [31:16] the fold of the bytes after the address, [15:0] their count,
+    '           saturating at $FFFF. NOTE and TIME: 0
+    ' The fold covers a page program's data bytes and is 0 for every other opcode: a 32-bit f,
+    ' from 0, takes f := (f ROL 1) XOR byte for each byte, and the fold is ((f >> 16) XOR f) in
+    ' 16 bits. The type is LOG_T_LOST for a transaction with FL_F_SHORT or FL_F_EXTRA, and
+    ' LOG_T_CMD for any other. The end is END_CS_RISE when the next fall of CS closed it, or CS
+    ' was high at the freeze, and END_FREEZE when CS was still low at the freeze.
+    FL_F_UNKNOWN     = %0000_0001               ' the opcode is none of the six
+    FL_F_SHORT       = %0000_0010               ' fewer bytes than the opcode needs: an address cut short, or no byte after the address where one is needed
+    FL_F_EXTRA       = %0000_0100               ' more bytes after the address than the opcode takes
+    FL_FB_UNKNOWN    = 0                        ' each flag's bit number in that byte, for the cog's BITC
+    FL_FB_SHORT      = 1
+    FL_FB_EXTRA      = 2
+
+    ' What the decoder holds for each opcode, one long in its LUT (the FL_NEED_ longs):
+    '   [15:0]  the most bytes after the address the opcode takes, FL_N_NO_MAX for no limit
+    '   [23:16] the fewest bytes after the address it needs
+    '   [25:24] the address bytes it needs
+    '   [27:26] the counter its transactions are counted in: 0 none, 1 flashReads(),
+    '           2 statusPolls(), 3 idReads()
+    '   [29] it takes an address; [30] it is none of the six; [31] its transactions are kept
+    ' An opcode not one of the six takes an address, needs none of it and is always kept.
+    FL_N_MIN_SHIFT   = 16
+    FL_N_ADDR_SHIFT  = 24
+    FL_N_CTR_SHIFT   = 26
+    FL_NB_ADDR       = 29
+    FL_NB_UNKNOWN    = 30
+    FL_NB_KEPT       = 31
+    FL_N_NO_MAX      = $FFFF
+    FL_NEED_PROGRAM  = (1 << FL_NB_KEPT) | (1 << FL_NB_ADDR) | (FL_ADDR_BYTES << FL_N_ADDR_SHIFT) | (1 << FL_N_MIN_SHIFT) | FL_PAGE_BYTES
+    FL_NEED_READ     = (1 << FL_NB_ADDR) | (1 << FL_N_CTR_SHIFT) | (FL_ADDR_BYTES << FL_N_ADDR_SHIFT) | (1 << FL_N_MIN_SHIFT) | FL_N_NO_MAX
+    FL_NEED_STATUS   = (2 << FL_N_CTR_SHIFT) | (1 << FL_N_MIN_SHIFT) | FL_N_NO_MAX
+    FL_NEED_WREN     = 1 << FL_NB_KEPT
+    FL_NEED_ERASE    = (1 << FL_NB_KEPT) | (1 << FL_NB_ADDR) | (FL_ADDR_BYTES << FL_N_ADDR_SHIFT)
+    FL_NEED_UID      = (1 << FL_NB_ADDR) | (3 << FL_N_CTR_SHIFT) | (FL_ADDR_BYTES << FL_N_ADDR_SHIFT) | (FL_UID_BYTES << FL_N_MIN_SHIFT) | FL_N_NO_MAX
+    FL_NEED_OTHER    = (1 << FL_NB_KEPT) | (1 << FL_NB_UNKNOWN) | (1 << FL_NB_ADDR) | FL_N_NO_MAX
+
+    ' The falls of CS, as a selectable event: the IN of BUS_CS falls (p2kbPasm2Setse1,
+    ' %010_PPPPPP). CS is plain I/O, so its IN is its level; the flash driver drives it with the
+    ' output inverted and the input not, so a fall of IN is a fall of the wire.
+    FL_SE_CS_FALL    = %010_000000 | BUS_CS
+#endif
 #endif
 
 DAT ' ---- launch record ----
@@ -1478,7 +1586,8 @@ PUB arm(trig, param) : status | me, bClaimed
 ''
 '' A BUS_LOGGER build checks LOG_PROTOCOL (E_PROTOCOL), the logger's pins with logPinCheck()
 '' (E_PINS), LOG_DEPTH (E_DEPTH) and the trigger in that order, clears the record memory, and
-'' launches the decoder on it; its trigger is TRIG_CALLER, as the ring's.
+'' launches the decoder on it; its trigger is TRIG_CALLER, as the ring's. A BUS_LOG_FLASH build
+'' takes LOG_PROTOCOL = 2 alone.
 ''
 '' @param trig - the ring and the logger: TRIG_CALLER. A BUS_ONESHOT build: the kind that names the bus
 ''               condition its capture cog was built with (TRIG_CS_FALL_N, TRIG_BUSY_RELEASE
@@ -1502,7 +1611,11 @@ PUB arm(trig, param) : status | me, bClaimed
         status := E_ARMED
     else
 #ifdef BUS_LOGGER
+#ifdef BUS_LOG_FLASH
+        if LOG_PROTOCOL <> 2
+#else
         if LOG_PROTOCOL <> 1
+#endif
             status := E_PROTOCOL
         else
             status := logPinCheck(LOG_RX, LOG_CLK_PAD, LOG_RX_MISO, BUS_MISO, BUS_MOSI, BUS_CS, BUS_SCK)
@@ -2725,6 +2838,35 @@ PUB losts() : count
         return refused(E_NOT_FROZEN)
     count := rdLosts
 
+#ifdef BUS_LOG_FLASH
+
+PUB flashReads() : count
+'' @returns count - the read transactions ($03) the flash decoder decoded, which it counts and
+''                  does not keep, cut short or not; E_NOT_FROZEN before finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    count := rdReads
+
+
+PUB statusPolls() : count
+'' @returns count - the status reads ($05) the flash decoder decoded, which it counts and does
+''                  not keep, cut short or not; E_NOT_FROZEN before finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    count := rdPolls
+
+
+PUB idReads() : count
+'' @returns count - the unique-ID reads ($4B) the flash decoder decoded, which it counts and
+''                  does not keep, cut short or not; E_NOT_FROZEN before finish()
+
+    if insState <> ST_FINISHED
+        return refused(E_NOT_FROZEN)
+    count := rdIds
+
+#endif
 
 PUB record(index, pRec) : status
 '' Copy one record's four longs (THE LOGGER above, the record).
@@ -2761,7 +2903,7 @@ PUB printLabel(seq, pTail) : status | v[9]
 '' Print the log's label: "LOG CAPTURE seq=<seq> clk=<clkfreq> proto=SD rx=<LOG_RX>
 '' data=<BUS_MOSI> clkpad=<LOG_CLK_PAD> cs=<BUS_CS> rxmiso=<LOG_RX_MISO> depth=<LOG_DEPTH>",
 '' then the caller's own key=value words. The host assigns every line that follows to this
-'' label. Owner only, after finish().
+'' label. Owner only, after finish(). A BUS_LOG_FLASH build says proto=FLASH.
 ''
 '' @param seq - the log's number in this transcript
 '' @param pTail - the caller's words, zero-terminated, or 0
@@ -2773,7 +2915,11 @@ PUB printLabel(seq, pTail) : status | v[9]
         return
     v[0] := seq
     v[1] := clkfreq
+#ifdef BUS_LOG_FLASH
+    v[2] := @txtFlash
+#else
     v[2] := @txtSd
+#endif
     v[3] := LOG_RX
     v[4] := BUS_MOSI
     v[5] := LOG_CLK_PAD
@@ -2785,7 +2931,8 @@ PUB printLabel(seq, pTail) : status | v[9]
 
 PUB printReading(seq) : status | v[9]
 '' Print the "LOG READING" line: records(), overflow(), runts(), losts(), the stage, done, who
-'' froze the log and the epoch. Owner only, after finish().
+'' froze the log and the epoch. Owner only, after finish(). A BUS_LOG_FLASH build then prints
+'' the "LOG COUNTS" line: flashReads(), statusPolls() and idReads().
 ''
 '' @param seq - the log's number
 '' @returns status - 0, E_NOT_OWNER, E_NOT_ARMED, E_NO_OUTPUT or E_NOT_FROZEN
@@ -2804,6 +2951,12 @@ PUB printReading(seq) : status | v[9]
     v[7] := frozenText()
     v[8] := rdEpoch
     sendFormat(@fmtLogReading, @v, 9, 0)
+#ifdef BUS_LOG_FLASH
+    v[1] := rdReads
+    v[2] := rdPolls
+    v[3] := rdIds
+    sendFormat(@fmtLogCounts, @v, 4, 0)
+#endif
 
 
 PUB dump(seq) : status | blockBytes
@@ -2838,6 +2991,11 @@ PRI takeLogReadings()
     rdLosts := logCtl[CTL_LOSTS]
     rdEpoch := logCtl[CTL_EPOCH]
     rdStackOk := stackIntact()
+#ifdef BUS_LOG_FLASH
+    rdReads := logCtl[CTL_FL_READS]
+    rdPolls := logCtl[CTL_FL_POLLS]
+    rdIds := logCtl[CTL_FL_IDS]
+#endif
 
 
 PRI frozenText() : pText
@@ -3673,7 +3831,11 @@ CON ' ---- The instrument (BUS_INSTRUMENT): triggers, status codes, states ----
     E_ENGINE_REFUSED    = -214                  ' the engine refused the launch, with its own line
     E_NOT_DONE          = -215                  ' finish(): the capture cog did not report done inside the limit
 #ifdef BUS_LOGGER
+#ifdef BUS_LOG_FLASH
+    E_PROTOCOL          = -216                  ' arm(): LOG_PROTOCOL is not 2 (flash), the only protocol a BUS_LOG_FLASH build decodes
+#else
     E_PROTOCOL          = -216                  ' arm(): LOG_PROTOCOL is not 1 (SD), the only protocol this build decodes
+#endif
 #endif
 
     ' lastError()'s record, one long so that a refusal is kept whole: the code's magnitude in
@@ -3809,7 +3971,11 @@ CON ' ---- The instrument's logger build: the notes, the readings ----
     ' [23:16] LOG_PROTOCOL, [15:0] the bytes of a record. The tag names this control block and
     ' record layout: $B2, the logger's fields in longs 9..17 and END_LOST and LOST_AT_IDLE in
     ' LOST records.
+#ifdef BUS_LOG_FLASH
+    LOG_LAYOUT_TAG      = $F1                   ' the flash decoder's: the logger's fields in longs 9..17, its three counters in 18..20, and the flash record
+#else
     LOG_LAYOUT_TAG      = $B2
+#endif
     LOG_LAYOUT          = (LOG_LAYOUT_TAG << 24) | ((LOG_PROTOCOL & $FF) << 16) | LOG_REC_BYTES
 
     LOG_REC_MAX         = LOG_DEPTH / LOG_REC_BYTES     ' the records the memory holds
@@ -3894,6 +4060,11 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     rdLosts         LONG  0
     rdEpoch         LONG  0
     rdStackOk       LONG  0
+#ifdef BUS_LOG_FLASH
+    rdReads         LONG  0                     ' the flash decoder's counters
+    rdPolls         LONG  0
+    rdIds           LONG  0
+#endif
 #endif
 
     insLine         BYTE  0[LINE_MAX]           ' the transcript line being built; the owner's
@@ -3950,7 +4121,11 @@ DAT ' ---- the instrument's state: one recording, one owner ----
 #elseifdef BUS_LOGGER
     txtDepth        BYTE  "E_DEPTH: LOG_DEPTH must be a multiple of 64 and at least 64", 0
     txtTrigger      BYTE  "E_TRIGGER_NOT_BUILT: this build does not compile the trigger asked for: the logger decodes from trigger() and takes TRIG_CALLER alone", 0
+#ifdef BUS_LOG_FLASH
+    txtProtocol     BYTE  "E_PROTOCOL: LOG_PROTOCOL must be 2 (flash) in this build, which decodes the flash's bus; 1 (SD) is the build without BUS_LOG_FLASH", 0
+#else
     txtProtocol     BYTE  "E_PROTOCOL: LOG_PROTOCOL must be 1 (SD) in this build; 2 (flash) has no decoder here", 0
+#endif
 #else
     txtDepth        BYTE  "E_DEPTH: MON_DEPTH must be at least 1", 0
     txtTrigger      BYTE  "E_TRIGGER_NOT_BUILT: this build does not compile the trigger asked for: a one-shot takes only the bus condition its capture cog was built with, and has no TRIG_CALLER", 0
@@ -4001,6 +4176,10 @@ DAT ' ---- the instrument's state: one recording, one owner ----
     fmtLogMeta      BYTE  "** LOG META #%x:", 0
     fmtLogRecords   BYTE  "** LOG RECORDS #%x:", 0
     fmtText         BYTE  "%s", 0
+#ifdef BUS_LOG_FLASH
+    txtFlash        BYTE  "FLASH", 0
+    fmtLogCounts    BYTE  "LOG COUNTS seq=%u reads=%u polls=%u ids=%u", 0
+#endif
 #endif
 
 DAT ' ---- the instrument's recording memory ----
@@ -4684,6 +4863,439 @@ PRI sendRows(pBytes, nBytes) | offset, count, idx, value, pText, pOut
 #endif
 
 #ifdef BUS_LOGGER
+#ifdef BUS_LOG_FLASH
+DAT ' ---- the flash logger's decoder: a full-cog image, loaded by captureCog() ----
+'
+' The image a BUS_LOG_FLASH build compiles in place of the SD decoder, under its two labels,
+' lgEntry and lgImageEnd, so captureCog() hands the cog to it unchanged: it runs in cog
+' execution from register $000, with PTRA the control block, PTRB the record memory and PB its
+' length in bytes. It holds the cog to itself: two tables in its LUT, $000..$1FF, every
+' register it uses in the longs after its code, which each launch loads afresh, and no
+' interrupt (all three are switched off first). It fills far less than its FIT.
+'
+' The bus. The flash driver runs a W25Q serial flash on SPI mode 3: SCK idles high, a byte is
+' eight rises of SCK, MSB first, and the chip takes DI at each rise, as the receiver does
+' (LOG_RX_X). The driver frames each command with CS alone: it raises CS for about 18
+' sysclks, lowers it, and sends the opcode and the address; it then either sends the data and
+' leaves CS low until the next command raises it ($06, $02, $20), or receives the reply with DI
+' held low and raises CS itself ($03, $05, $4B). On the driver's bus CS is high for 18 sysclks
+' at least between two commands, the first edge of SCK comes 524 sysclks or more after a fall
+' of CS, a byte lasts 76 sysclks or more, and SCK has no edge while CS is high. So a fall of CS
+' is the one boundary the decoder needs, and it takes the falls from a selectable event (SE1 on
+' FL_SE_CS_FALL), which latches each fall until the poll reads it: a CS-high pulse of 18
+' sysclks is shorter than a poll of the level can be trusted to see.
+'
+' Sequence: set up (the record memory's FIFO, the receiver with DIR low, the LUT tables) ->
+' trigger poll -> SE1 on the falls of CS, then STAGE_LOG_WAIT -> the first fall of CS:
+' STAGE_LOG_RUN, DIRH, the first transaction -> one loop, with CS high or low: a byte goes
+' through the open transaction's state, and a fall of CS closes that transaction and opens the
+' next ... freeze -> close the open transaction -> publish the counters -> flush -> release the
+' receiver (DIRL, then WRPIN #0) -> CTL_DONE -> the cog stops itself, which ends its hold on
+' the launch's lock. A transaction already under way at the trigger is not decoded: the
+' receiver stays in reset (DIR low) until the first fall of CS after it, and a caller that
+' waits for STAGE_LOG_WAIT before it drives the bus has every fall of CS taken.
+'
+' A fall of CS (.csfell). A word the receiver still holds was completed before CS rose, so it
+' is the last byte of the transaction before the fall: it is decoded first, through lfNext.
+' That transaction is then closed (.close), and the receiver is reset (DIRL, DIRH), which
+' clears IN (p2kbArchSmartPins, in_flag) and discards any bit clocked while CS was high, and
+' the next transaction opens, its first byte the opcode. The state a %11101 smart pin keeps
+' through its reset is not documented (p2kbArchSmartPin11101SyncSerialReceive): every byte the
+' driver sends is whole, so the reset never has a partial byte to discard, and a byte cut
+' part-way that the reset did not discard would shift the bytes after it.
+'
+' The states. Each is a label whose address is in lfState, which every byte jumps through, and
+' each ends by jumping through lfNext: .poll, or the .csfell or .freeze that is draining the
+' receiver before it acts.
+'   .sNone    no transaction is open (before the first fall of CS): the byte is dropped
+'   .sOp      the opcode: the record's CT, and the opcode's states from the LUT
+'   .sA1      the address's first byte; .sA2 its second; .sA3 its third, then the state the
+'             opcode takes after its address
+'   .sFold    a page program's data byte, counted and folded
+'   .sCount   any other byte after the address, or after an opcode that takes none, counted
+'
+' The two LUT tables, built at set-up, both by opcode: LUT $000..$0FF holds the state after
+' the opcode in [8:0] and the state after the address in [28:20] (JMP lfState takes [19:0], so
+' the second is shifted down before it is jumped to); LUT $100..$1FF holds the opcode's
+' FL_NEED_ long (the logger's CON section). Every index read is 0..$1FF, so no bit above the
+' address is ever set in a RDLUT operand.
+'
+' Closing a transaction (.close). A fall of CS with no byte before the next is a runt, and
+' writes nothing. For any other transaction the opcode's counter, if it has one, counts it;
+' FL_F_SHORT, FL_F_EXTRA and FL_F_UNKNOWN are set from its FL_NEED_ long, the address bytes
+' received and the count; one with FL_F_SHORT or FL_F_EXTRA is a LOST record, counted in
+' losts and always kept; and any other is kept when its opcode's FL_NB_KEPT bit is set: $02,
+' $20, $06 and every opcode not one of the six. A transaction is closed at the next fall of
+' CS, or at the freeze, and not at the rise of CS that ended it, which the decoder does not
+' watch.
+'
+' The budget. A byte must be read before the next byte completes, and on the driver's bus a
+' byte lasts 76 sysclks or more; every path is counted against 64. Clocks are counted at ALU 2,
+' branch 4 taken and 2 not, CALL 4, RET 4, RDPIN 2, RDLUT 3, WFLONG 2 with no FIFO stall,
+' RDLONG 16 at most and WRLONG 10 at most in cog execution (p2kbPasm2Rdpin; p2kbPasm2Rdlut;
+' p2kbPasm2Wflong; p2kbPasm2Rdlong; p2kbPasm2Wrlong), and an instruction whose condition is not
+' met as 2. P is a state's path, from its RDPIN to the next TESTP of LOG_RX: RDPIN, REV, ZEROX
+' and JMP lfState are 10, and the states add .sNone 4, .sOp 13, .sA1 8, .sA2 10, .sA3 12,
+' .sFold 10 and .sCount 6, so P is 14, 23, 18, 20, 22, 20 and 16. W is the longest wait from a
+' word's completion to its RDPIN, the word taken as completing just after a TESTP of LOG_RX
+' read IN low:
+'   a pass of the loop                  16   (TESTP, JMP not taken, JSE1 not taken, DJNZ
+'                                              taken, TESTP, JMP taken)
+'   a round of housekeeping, CS low     32   (the pass to DJNZ not taken, JATN not taken, the
+'                                              reload, CT read and its epoch, TESTP of CS, JMP
+'                                              taken, TESTP, JMP taken)
+'   the round the attention signal      40   (the pass to DJNZ not taken, JATN taken, RDLONG,
+'   comes in, once, at the freeze              TJNZ taken, then .freeze's TESTP, its MOV and
+'                                              JMP taken)
+' From a word's completion to the poll for the next, W + P is at most 39, 55 and 63 for the
+' three, each under 64, so the poll is back before the next word completes and no word waits
+' longer than W. A round of housekeeping that finds CS high reads the hub and writes a note,
+' and is not in the count: no word completes while CS is high, nor before 524 sysclks after
+' the next fall, and a word completed before CS rose is drained by .csfell before the reset.
+' A word that completes while the freeze is closing is not read: the freeze ends the log.
+'
+' The fall of CS, from the event to the receiver's reset, against the 524 sysclks to the first
+' edge of SCK. The latest a fall is acted on is when it lands just after a round of
+' housekeeping read CS high and that round writes a note with a TIME record: the round's rest,
+' 110 (three RDLONGs 48, the CALL and the TIME record 22, the NOTE record 12, WRLONG 10, and
+' the moves, tests and JMP 18), then a word the receiver may still hold, 29 (TESTP, JMP taken,
+' the longest P), then the pass to JSE1 taken, 8, so 147 before .csfell; .csfell to
+' its CALL, 14; .close at its longest, a kept record with a TIME record, 151; and DIRL and DIRH,
+' 4. That is 316 at most, 208 under the gap. The first fall's .close is shorter (its WRLONG of
+' STAGE_LOG_RUN and RET). The delay from a pin to the event flag is not documented in P2KB and
+' is not counted.
+'
+' The housekeeping. Every LOG_HOUSE_POLLS passes with no byte and no fall of CS: the attention
+' signal capFreeze() raises, then CT; and only when CS is high, the freeze flag and the note
+' request, which take hub reads. A note is written when a round takes it, so a kept
+' transaction whose CS rose before the note but whose closing fall of CS comes after it is
+' written after the NOTE record; the driver ends each call with a status poll or a read, which
+' are not kept. The freeze ends a log at a round with CS high, or at the attention signal
+' with CS high or low; with a word waiting it first decodes the word, through lfNext, and goes
+' on decoding while words come.
+'
+' Records go through the FIFO with WFLONG, in order, from the record memory's start, while
+' lfRleft says one fits; past that each is counted in lfOvf. The epoch is the count of wraps of
+' the counter's low long: each reading of CT below the last one is a wrap. CT is read at every
+' fall of CS and in every round of housekeeping, with CS high or low, and a transaction's
+' record takes the epoch of its fall, one more when the CT of its opcode is below the CT read
+' at its fall. A record is written after a TIME record holding its epoch whenever its epoch
+' differs from the last one written, so every record's CT, read with the epochs before it, is
+' exact.
+
+                    ALIGNL
+                    ORG       0
+lgEntry             SETINT1   #0                        '  no interrupt reaches the image
+                    SETINT2   #0
+                    SETINT3   #0
+                    POLLATN                             '  an attention signal from before the launch is dropped
+                    MOV       lfRleft, pb
+                    SHR       lfRleft, #4               '  LOG_REC_BYTES a record; PB keeps the length
+                    MOV       lfHk, lfHouse
+
+                    '  Configure while DIR is low (p2kbArchSmartPins, reset_before_configure); DIR
+                    '  is raised only at the first fall of CS after the trigger.
+                    DIRL      #LOG_RX
+                    WRPIN     lfRxMode, #LOG_RX
+                    WXPIN     #LOG_RX_X, #LOG_RX
+                    WRFAST    #0, ptrb                  '  block count 0: no wrap; lfRleft stops the writes
+
+                    '  The state table: every opcode an address and then its bytes counted; then
+                    '  the page program, whose data bytes are folded, and the two opcodes that take
+                    '  no address.
+                    MOV       lfB, #.sCount
+                    SHL       lfB, #20
+                    OR        lfB, #.sA1
+                    MOV       lfT, #0
+                    REP       #2, #256
+                    WRLUT     lfB, lfT
+                    ADD       lfT, #1
+                    MOV       lfB, #.sFold
+                    SHL       lfB, #20
+                    OR        lfB, #.sA1
+                    WRLUT     lfB, #FL_OP_PROGRAM
+                    MOV       lfB, #.sCount
+                    WRLUT     lfB, #FL_OP_WREN
+                    WRLUT     lfB, #FL_OP_STATUS
+
+                    '  The needs table, at LUT $100 and up, which a WRLUT reaches through a
+                    '  register: every opcode not one of the six, then the six.
+                    MOV       lfT, #$100
+                    REP       #2, #256
+                    WRLUT     lfNeedOther, lfT
+                    ADD       lfT, #1
+                    MOV       lfT, #$100 | FL_OP_PROGRAM
+                    WRLUT     lfNeedProgram, lfT
+                    MOV       lfT, #$100 | FL_OP_READ
+                    WRLUT     lfNeedRead, lfT
+                    MOV       lfT, #$100 | FL_OP_STATUS
+                    WRLUT     lfNeedStatus, lfT
+                    MOV       lfT, #$100 | FL_OP_WREN
+                    WRLUT     lfNeedWren, lfT
+                    MOV       lfT, #$100 | FL_OP_ERASE
+                    WRLUT     lfNeedErase, lfT
+                    MOV       lfT, #$100 | FL_OP_UID
+                    WRLUT     lfNeedUid, lfT
+
+.trig               RDLONG    lfT, ptra[CTL_FREEZE]
+                    TJNZ      lfT, #.finish             '  frozen before the trigger
+                    RDLONG    lfT, ptra                 '  CTL_TRIGGER
+                    TJZ       lfT, #.trig
+                    SETSE1    #FL_SE_CS_FALL            '  the falls of CS from here; SETSE1 clears a fall seen before
+                    GETCT     lfLastCt                  '  T0, and the first reading of CT
+                    WRLONG    lfLastCt, ptra[CTL_T0]
+                    MOV       lfState, #.sNone
+                    MOV       lfNext, #.poll
+                    WRLONG    #STAGE_LOG_WAIT, ptra[CTL_STAGE]  '  last: every fall of CS from here is taken
+
+                    '  The loop, with CS high or low. Ten sysclks a pass with no byte waiting and no
+                    '  fall of CS; every LOG_HOUSE_POLLS such passes, a round of housekeeping.
+.poll               TESTP     #LOG_RX                   wc  '  a byte?
+        if_c        JMP       #.byte
+                    JSE1      #.csfell                  '  a fall of CS since the last pass?
+                    DJNZ      lfHk, #.poll
+                    JATN      #.atn                     '  the freeze's attention signal
+                    MOV       lfHk, lfHouse
+                    GETCT     lfT                       '  CT: below the last reading, its low long has wrapped
+                    CMP       lfT, lfLastCt             wc
+                    MOV       lfLastCt, lfT
+        if_c        ADD       lfEpoch, #1
+                    TESTP     #BUS_CS                   wc  '  C = CS high: no byte completes until 524 sysclks after the next fall
+        if_nc       JMP       #.poll
+                    MOV       lfNoteCt, lfT             '  a NOTE record's stamp, if one is asked for
+                    RDLONG    lfT, ptra[CTL_FREEZE]     '  three single reads, no SETQ, so each index holds.
+                    RDLONG    lfA, ptra[CTL_NOTE_REQ]   '  note() writes the tag, then the request; reading the
+                    RDLONG    lfB, ptra[CTL_NOTE_TAG]   '  request first means a request seen has its tag
+                    TJNZ      lfT, #.freeze
+                    TJZ       lfA, #.poll
+                    MOV       lfTe, lfEpoch
+                    MOV       lfTc, lfNoteCt
+                    CMP       lfTe, lfEpW               wz
+        if_nz       CALL      #.time
+                    CMPSUB    lfRleft, #1               wc
+        if_c        WFLONG    lfNoteCt
+        if_c        WFLONG    lfNoteHdr
+        if_c        WFLONG    lfB
+        if_c        WFLONG    #0
+        if_nc       ADD       lfOvf, #1
+                    WRLONG    #0, ptra[CTL_NOTE_REQ]    '  the note is taken
+                    JMP       #.poll
+.atn                RDLONG    lfT, ptra[CTL_FREEZE]     '  only the flag decides
+                    TJNZ      lfT, #.freeze
+                    MOV       lfHk, lfHouse
+                    JMP       #.poll
+
+.byte               RDPIN     lfRb, #LOG_RX             '  the word, in Z[31:24]; acknowledges the receiver
+                    REV       lfRb
+                    ZEROX     lfRb, #7                  '  the byte as sent, MSB first
+                    JMP       lfState
+
+.sNone              JMP       lfNext                    '  no transaction is open: the byte is dropped
+.sOp                GETCT     lfCt0                     '  the record's long 0
+                    MOV       lfOp, lfRb
+                    RDLUT     lfStep, lfRb              '  the opcode's two states
+                    MOV       lfState, lfStep           '  [8:0], the state after the opcode
+                    JMP       lfNext
+.sA1                MOV       lfAddr, lfRb
+                    MOV       lfState, #.sA2
+                    JMP       lfNext
+.sA2                SHL       lfAddr, #8
+                    OR        lfAddr, lfRb
+                    MOV       lfState, #.sA3
+                    JMP       lfNext
+.sA3                SHL       lfAddr, #8
+                    OR        lfAddr, lfRb
+                    MOV       lfState, lfStep
+                    SHR       lfState, #20              '  [28:20], the state after the address
+                    JMP       lfNext
+.sFold              ROL       lfFold, #1
+                    XOR       lfFold, lfRb
+.sCount             ADD       lfCnt, #1                 '  saturated at the close
+                    JMP       lfNext
+
+                    '  A fall of CS: the transaction before it closes, and the next opens.
+.csfell             TESTP     #LOG_RX                   wc  '  a word the receiver holds is the last byte before the fall:
+        if_c        MOV       lfNext, #.csfell          '  it is decoded first, and the fall then
+        if_c        JMP       #.byte                    '  taken again from here
+                    MOV       lfNext, #.poll
+                    MOV       lfB, #END_CS_RISE
+                    CALL      #.close
+                    DIRL      #LOG_RX                   '  the receiver's reset: no bit from before the fall is kept
+                    DIRH      #LOG_RX
+                    GETCT     lfOpenCt                  '  a reading of CT, and the epoch of the transaction's fall
+                    CMP       lfOpenCt, lfLastCt        wc
+                    MOV       lfLastCt, lfOpenCt
+        if_c        ADD       lfEpoch, #1
+                    MOV       lfOpenEp, lfEpoch
+                    MOV       lfAddr, #0
+                    MOV       lfCnt, #0
+                    MOV       lfFold, #0
+                    MOV       lfState, #.sOp
+                    JMP       #.poll
+
+                    '  Close the open transaction, ended as lfB says (END_CS_RISE or END_FREEZE):
+                    '  count it, and write its record if it is kept.
+.close              CMP       lfState, #.sNone          wz
+        if_z        WRLONG    #STAGE_LOG_RUN, ptra[CTL_STAGE]   '  the first fall of CS: decoding starts
+        if_z        RET
+                    CMP       lfState, #.sOp            wz
+        if_z        ADD       lfRunts, #1               '  no byte came between two falls of CS
+        if_z        RET
+                    FLE       lfCnt, lfSat              '  the count, saturating at $FFFF
+                    MOV       lfT, lfOp
+                    OR        lfT, #$100
+                    RDLUT     lfNeed, lfT               '  the opcode's FL_NEED_ long
+                    MOV       lfT, lfNeed
+                    SHR       lfT, #FL_N_CTR_SHIFT
+                    AND       lfT, #3
+                    ALTD      lfT, #lfCtrNone
+                    ADD       0-0, #1                   '  its counter: lfCtrNone, lfReads, lfPolls or lfIds
+                    MOV       lfAddrN, #FL_ADDR_BYTES   '  the address bytes received, from the state it ended in
+                    CMP       lfState, #.sA3            wz
+        if_z        MOV       lfAddrN, #2
+                    CMP       lfState, #.sA2            wz
+        if_z        MOV       lfAddrN, #1
+                    CMP       lfState, #.sA1            wz
+        if_z        MOV       lfAddrN, #0
+                    TESTB     lfNeed, #FL_NB_ADDR       wc
+        if_nc       MOV       lfAddrN, #0               '  an opcode that takes no address
+                    MOV       lfL1, #0
+                    GETWORD   lfT, lfNeed, #0           '  the most bytes after the address it takes
+                    CMP       lfT, lfCnt                wc
+                    BITC      lfL1, #8 + FL_FB_EXTRA
+                    GETBYTE   lfT, lfNeed, #2           '  the fewest it needs
+                    CMP       lfCnt, lfT                wc
+                    BITC      lfL1, #8 + FL_FB_SHORT
+                    GETBYTE   lfT, lfNeed, #3
+                    AND       lfT, #3                   '  the address bytes it needs
+                    CMP       lfAddrN, lfT              wc
+        if_c        BITH      lfL1, #8 + FL_FB_SHORT
+                    TESTB     lfNeed, #FL_NB_UNKNOWN    wc
+                    BITC      lfL1, #8 + FL_FB_UNKNOWN
+                    SETBYTE   lfL1, lfAddrN, #2
+                    SETBYTE   lfL1, lfOp, #0
+                    SETNIB    lfL1, lfB, #6             '  how it ended
+                    TESTB     lfNeed, #FL_NB_KEPT       wc  '  C = the opcode's transactions are kept
+                    TEST      lfL1, lfBadMask           wz  '  Z = neither short nor extra
+        if_nz       ADD       lfLosts, #1
+        if_nz       SETNIB    lfL1, #LOG_T_LOST, #7
+        if_z        SETNIB    lfL1, #LOG_T_CMD, #7
+        if_z_and_nc RET                                 '  a whole transaction of an opcode that is counted, not kept
+                    MOV       lfTe, lfOpenEp            '  the record's epoch: its fall's, one more when CT
+                    CMP       lfCt0, lfOpenCt           wc  '  wrapped between the fall and the opcode
+        if_c        ADD       lfTe, #1
+                    MOV       lfTc, lfCt0
+                    CMP       lfTe, lfEpW               wz
+        if_nz       CALL      #.time
+                    MOV       lfT, lfFold               '  the fold, in 16 bits
+                    SHR       lfT, #16
+                    XOR       lfT, lfFold
+                    MOV       lfL3, lfCnt
+                    SETWORD   lfL3, lfT, #1
+                    CMPSUB    lfRleft, #1               wc
+        if_c        WFLONG    lfCt0
+        if_c        WFLONG    lfL1
+        if_c        WFLONG    lfAddr
+        if_c        WFLONG    lfL3
+        if_nc       ADD       lfOvf, #1
+                    RET
+
+                    '  A TIME record: lfTe, the epoch of the record about to be written, with that
+                    '  record's CT, lfTc.
+.time               MOV       lfEpW, lfTe
+                    CMPSUB    lfRleft, #1               wc
+        if_c        WFLONG    lfTc
+        if_c        WFLONG    lfTimeHdr
+        if_c        WFLONG    lfEpW
+        if_c        WFLONG    #0
+        if_nc       ADD       lfOvf, #1
+                    RET
+
+                    '  The freeze: decode a waiting word, close what is open, publish, flush,
+                    '  release, done, stop.
+.freeze             TESTP     #LOG_RX                   wc  '  a word the receiver holds is decoded first
+        if_c        MOV       lfNext, #.freeze
+        if_c        JMP       #.byte
+                    TESTP     #BUS_CS                   wc  '  C = CS high: the open transaction had ended
+                    MOV       lfB, #END_CS_RISE
+        if_nc       MOV       lfB, #END_FREEZE
+                    CALL      #.close
+.finish             MOV       lfRecs, pb                '  the records written: those the memory holds,
+                    SHR       lfRecs, #4                '  less those it still has room for
+                    SUB       lfRecs, lfRleft
+                    MOV       pa, ptra                  '  each block's hub address in a register: after a SETQ
+                    ADD       pa, #CTLB_RECORDS         '  a PTRA[index] operand's index is replaced by the
+                    SETQ      #4                        '  block count (p2kbPasm2SetqBlockOps); PA is free here
+                    WRLONG    lfRecs, pa                '  CTL_RECORDS, CTL_OVERFLOW, CTL_RUNTS, CTL_LOSTS, CTL_EPOCH
+                    MOV       pa, ptra
+                    ADD       pa, #CTLB_FL_READS
+                    SETQ      #2
+                    WRLONG    lfReads, pa               '  CTL_FL_READS, CTL_FL_POLLS, CTL_FL_IDS
+                    RDFAST    #0, ptra                  '  waits for the last WFLONG data to reach hub (p2kbArchFifo)
+                    GETCT     lfT                       '  T1: frozen
+                    WRLONG    lfT, ptra[CTL_T1]
+                    WRLONG    #STAGE_LOG_FROZEN, ptra[CTL_STAGE]
+                    DIRL      #LOG_RX                   '  the receiver held in reset first,
+                    WRPIN     #0, #LOG_RX               '  then its mode cleared, BEFORE reporting done
+                    WRLONG    #1, ptra[CTL_DONE]
+                    COGID     lfT
+                    COGSTOP   lfT                       '  the cog's hold on the launch's lock ends here
+
+                    '  Constants.
+lfRxMode            LONG      LOG_RX_MODE
+lfHouse             LONG      LOG_HOUSE_POLLS
+lfSat               LONG      $FFFF
+lfBadMask           LONG      (FL_F_SHORT | FL_F_EXTRA) << 8
+lfTimeHdr           LONG      LOG_T_TIME << 28
+lfNoteHdr           LONG      LOG_T_NOTE << 28
+lfNeedOther         LONG      FL_NEED_OTHER
+lfNeedProgram       LONG      FL_NEED_PROGRAM
+lfNeedRead          LONG      FL_NEED_READ
+lfNeedStatus        LONG      FL_NEED_STATUS
+lfNeedWren          LONG      FL_NEED_WREN
+lfNeedErase         LONG      FL_NEED_ERASE
+lfNeedUid           LONG      FL_NEED_UID
+
+                    '  The decoder's state. Each launch loads these values with the code. PTRA
+                    '  holds the control block throughout, and its longs are read and written
+                    '  as ptra[CTL_x]; PB holds the record memory's length.
+lfRleft             LONG      0                         '  the records the memory still has room for
+lfRecs              LONG      0                         '  CTL_RECORDS..CTL_EPOCH, in order, for one block write
+lfOvf               LONG      0
+lfRunts             LONG      0
+lfLosts             LONG      0
+lfEpoch             LONG      0
+lfCtrNone           LONG      0                         '  the count of opcodes that have no counter; not published
+lfReads             LONG      0                         '  CTL_FL_READS..CTL_FL_IDS, in order, for one block write
+lfPolls             LONG      0
+lfIds               LONG      0
+lfHk                LONG      0                         '  the housekeeping countdown
+lfLastCt            LONG      0                         '  the last reading of CT
+lfEpW               LONG      0                         '  the epoch of the last record written
+lfState             LONG      0                         '  the open transaction's state, the address of its label
+lfNext              LONG      0                         '  where a state goes on: .poll, or the .csfell or .freeze draining the receiver
+lfRb                LONG      0                         '  the byte
+lfStep              LONG      0                         '  the opcode's two states, its LUT $000..$0FF entry
+lfOp                LONG      0                         '  the opcode
+lfAddr              LONG      0                         '  the record's long 2
+lfAddrN             LONG      0                         '  the address bytes received
+lfCnt               LONG      0                         '  the bytes after the address
+lfFold              LONG      0                         '  their fold, 32 bits
+lfCt0               LONG      0                         '  the record's long 0
+lfOpenCt            LONG      0                         '  the CT read at the transaction's fall
+lfOpenEp            LONG      0                         '  its epoch
+lfNeed              LONG      0                         '  the opcode's FL_NEED_ long
+lfL1                LONG      0                         '  the record's long 1
+lfL3                LONG      0                         '  the record's long 3
+lfTe                LONG      0                         '  a TIME record's epoch
+lfTc                LONG      0                         '  and its CT
+lfNoteCt            LONG      0                         '  a NOTE record's CT
+lfT                 LONG      0                         '  lfT, lfA, lfB: scratch; the round with CS high reads
+lfA                 LONG      0                         '  CTL_FREEZE, CTL_NOTE_REQ and CTL_NOTE_TAG into them;
+lfB                 LONG      0                         '  lfB also carries .close's end code
+lgImageEnd
+                    FIT       $1D8                      '  below PR0..PR7 and the method variables captureCog() keeps
+#else
 DAT ' ---- the logger's decoder: a full-cog image, loaded by captureCog() ----
 '
 ' The image runs in cog execution on the capture cog, from register $000, with PTRA the control
@@ -5345,6 +5957,7 @@ lgA                 LONG      0                         '  CTL_FREEZE, CTL_NOTE_
 lgB                 LONG      0                         '  lgB also carries .shut's end code
 lgImageEnd
                     FIT       $1D8                      '  below PR0..PR7 and the method variables captureCog() keeps
+#endif
 #endif
 
 

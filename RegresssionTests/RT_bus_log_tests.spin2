@@ -1,0 +1,457 @@
+'' =================================================================================================
+''
+''   File....... RT_bus_log_tests.spin2
+''   Purpose.... This object logs the flash's SPI bus with the bus instrument's flash logger while
+''               the driver's raw methods program one block, clear one bit and read it back, and
+''               erase the block again, and checks every log's records and counters against the
+''               commands those calls send, so that a command the logger drops, adds or garbles
+''               fails a test
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail.....stephen@ironsheep.biz
+''   Started.... DEC 2026
+''   Updated.... 06 DEC 2026
+''
+'' =================================================================================================
+
+{ The logger is the bus instrument built with BUS_LOGGER and BUS_LOG_FLASH: its cog decodes,
+  through one smart pin in synchronous receive, every byte the driver sends the flash, writes one
+  record for each write enable, sector erase and page program, and counts the reads and the
+  status polls. The flash's pins on the P2 Edge are DO P58, DI P59, CLK P60 and CS P61. The
+  receiver runs on P57, a free pin 2 from DI and 3 from CLK, which it reads through its input
+  selectors, and CS is read on P61 itself, so no wire is needed; the logger drives no pin. P63,
+  the debugger's default receive pin, is moved to P54.
+
+  Block BLOCKS-1 of the file system is used, with two erases a run. Log 1 holds raw_write_block()
+  of a pattern: a write enable and a sector erase, then for each of the 16 pages a write enable
+  and a page program of 256 bytes, with the status polls of each flash wait between them. Log 2
+  holds raw_clear_bits() of one bit, a write enable and a page program of one byte, and
+  raw_read_longs() of the long that holds it, one read. Log 3 holds raw_write_block() of an
+  erased image, which leaves the block erased whatever it held before, and raw_read_longs() of
+  one long. Each log is checked in three tests: its calls returned success; its records are
+  exactly the write enables, erases and page programs the calls sent, in order, each with its
+  opcode, address, byte count and the fold of the bytes it sent; and its counters hold the reads
+  the calls made, a status poll at least for each flash wait, no unique-ID read, no runt, no LOST
+  record and no overflow. Before each call the program waits until the logger's cog takes the
+  falls of CS, so the call's first command is in the log. Each log is printed for the host after
+  its checks.
+}
+
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+#define BUS_LOGGER
+#pragma exportdef BUS_LOGGER
+#define BUS_LOG_FLASH
+#pragma exportdef BUS_LOG_FLASH
+
+CON
+
+    _CLKFREQ        = 320_000_000
+
+    ' cog 7 is the logger's and takes no debug interrupt; the debugger's receive pin is moved off P63
+    DEBUG_COGS      = %0111_1111
+    DEBUG_PIN_RX    = 54
+
+    ' the flash's pins on the P2 Edge module, and the free pin the logger's receiver runs on
+    FLASH_DO        = 58
+    FLASH_DI        = 59
+    FLASH_CLK       = 60
+    FLASH_CS        = 61
+    RECEIVER_PIN    = 57                                            ' 2 from DI and 3 from CLK: within its input selectors' reach of both
+
+    FLASH_PROTOCOL  = 2                                             ' the logger's protocol number for a flash's bus
+    RECORD_BYTES    = 2_048                                         ' the logger's record memory: 128 records, the longest log here 34 and its TIME record
+
+OBJ
+    flash       : "flash_fs"
+    utils       : "RT_utilities"
+    log         : "isp_bus_monitor" | LOG_PROTOCOL = FLASH_PROTOCOL, LOG_RX = RECEIVER_PIN, LOG_CLK_PAD = FLASH_CLK, BUS_CS = FLASH_CS, BUS_SCK = FLASH_CLK, BUS_MOSI = FLASH_DI, BUS_MISO = FLASH_DO, LOG_DEPTH = RECORD_BYTES
+
+CON ' ---- Test Geometry ----
+
+    PROBE_BLOCK        = flash.BLOCKS - 1                                       ' the block the logged calls write
+    PROBE_ADDRESS      = (flash.FIRST_BLOCK + PROBE_BLOCK) * flash.BLOCK_SIZE   ' its 24-bit flash address, as the commands carry it
+    PAGES_PER_BLOCK    = flash.BLOCK_SIZE / log.FL_PAGE_BYTES                   ' the page programs a block program sends
+    PROBE_OFFSET       = 255                                                    ' the byte raw_clear_bits() programs: the pattern holds $FF there
+    PROBE_MASK         = %0000_0001                                             ' the bit it clears
+    CLEARED_BYTE       = !PROBE_MASK & $FF                                      ' the byte it sends
+    ONE_BYTE           = 1                                                      ' the data bytes of its page program
+    READ_OFFSET        = 252                                                    ' the long raw_read_longs() reads holds that byte in [31:24]
+    READ_LONGS         = 2                                                      ' longs read in log 2: an 8-byte read on the bus
+    ERASE_READ_LONGS   = 1                                                      ' longs read in log 3
+    LONG_CLEARED       = $FEFE_FDFC                                             ' bytes 252..255 of the pattern, with bit 0 of byte 255 cleared
+    ERASED_BYTE        = $FF
+    ERASED_LONG        = $FFFF_FFFF
+
+    ' The logger's calls, and what its logs should hold
+    LOG_OK             = 0                                                      ' the status a call of the logger's returns when it succeeds
+    NONE               = 0                                                      ' a count the log must hold as zero
+    NO_READS           = 0                                                      ' the reads log 1's call makes
+    ONE_READ           = 1                                                      ' the reads log 2's and log 3's calls make
+    BLOCK_WAITS        = 17                                                     ' a block program's flash waits: one after the erase, one after each page
+    CLEAR_WAITS        = 1                                                      ' a bit clear's flash wait; each wait polls the status once at least
+    NO_ADDRESS_BYTES   = 0                                                      ' a write enable's record: no address, no bytes after it, no fold
+    NO_ADDRESS         = 0
+    NO_BYTES           = 0
+    NO_FOLD            = 0
+    MAX_EXPECTED       = 40                                                     ' the expected records a log holds at most: a block program's 34
+
+    ' A record's fields (the logger's flash record): long 1 [31:28] type, [27:24] end, [23:16]
+    ' the address bytes received, [15:8] flags, [7:0] opcode; long 3 [31:16] fold, [15:0] count
+    RECORD_LONGS       = log.LOG_REC_BYTES / 4
+    RECORD_TYPE_SHIFT  = 28
+    RECORD_END_SHIFT   = 24
+    RECORD_ADDR_SHIFT  = 16
+    RECORD_FOLD_SHIFT  = 16
+    FOLD_MASK          = $FFFF
+    TIME_LONG1         = log.LOG_T_TIME << RECORD_TYPE_SHIFT                    ' a TIME record's long 1: its type alone
+
+    FINISH_MS          = 1_000                                                  ' log.finish()'s longest wait for cog 7
+    STAGE_WAIT_MS      = 100                                                    ' the longest wait for cog 7 to take the falls of CS
+    SEQ_WRITE          = 1                                                      ' the log of raw_write_block() of the pattern
+    SEQ_CLEAR          = 2                                                      ' the log of raw_clear_bits() and raw_read_longs()
+    SEQ_ERASE          = 3                                                      ' the log of raw_write_block() of an erased image and raw_read_longs()
+    DRAIN_MS           = 300                                                    ' lets the debug output drain before the result
+
+DAT  ' ---- Buffers ----
+
+patternImage    BYTE    0[flash.BLOCK_SIZE]                         ' byte i holds i & $FF
+erasedImage     BYTE    0[flash.BLOCK_SIZE]                         ' every byte $FF
+clearedBytes    BYTE    CLEARED_BYTE                                ' the byte raw_clear_bits() sends, for its fold
+                ALIGNL
+readLongs       LONG    0[READ_LONGS]
+oneRecord       LONG    0[RECORD_LONGS]                             ' one record of the log, read back
+expCount        LONG    0                                           ' the command records the log should hold
+expLong1        LONG    0[MAX_EXPECTED]                             ' each one's long 1, long 2 and long 3
+expAddress      LONG    0[MAX_EXPECTED]
+expLong3        LONG    0[MAX_EXPECTED]
+
+PUB go()
+'' Log a block program, a one-bit program with its read-back, and the block's erase with its read-back, and check each log.
+
+    utils.setCheckCountPerTest(1)                       ' each check is shown on its own
+    fillImages()
+
+    logBlockWrite()
+    logClearAndRead()
+    logEraseAndRead()
+
+    DEBUG("* Test Complete")
+    waitms(DRAIN_MS)
+    utils.ShowTestResult(@"RT_bus_log_tests")
+
+PRI fillImages() | byteIdx
+' Build the two images the program writes: the pattern, and an erased block.
+
+' Local Variables:
+' @local byteIdx - the byte of each image being set
+
+    repeat byteIdx from 0 to flash.BLOCK_SIZE - 1
+        patternImage[byteIdx] := byteIdx & $FF
+        erasedImage[byteIdx] := ERASED_BYTE
+
+PRI logBlockWrite() | status, bLogging, bFinished
+' Log 1: raw_write_block() of the pattern, then its checks and its print.
+
+' Local Variables:
+' @local status - what raw_write_block() returned
+' @local bLogging - TRUE when the logger is logging
+' @local bFinished - TRUE when the log was frozen and finished
+
+    utils.startTestGroup(@"log 1: a block program")
+    utils.startTest(@"raw_write_block() of the pattern, logged")
+    expectBlockWrite(@patternImage)
+    bLogging := startLogging()
+    status := flash.raw_write_block(PROBE_BLOCK, @patternImage)
+    bFinished := endLogging(bLogging)
+    utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
+    checkLog(NO_READS, BLOCK_WAITS)
+    printLog(bFinished, SEQ_WRITE, @"id=probe win=WRITE_BLOCK")
+
+PRI logClearAndRead() | status, readStatus, bLogging, bFinished
+' Log 2: raw_clear_bits() of one bit and raw_read_longs() of the long that holds it, then their checks and the print.
+
+' Local Variables:
+' @local status - what raw_clear_bits() returned
+' @local readStatus - what raw_read_longs() returned
+' @local bLogging - TRUE when the logger is logging
+' @local bFinished - TRUE when the log was frozen and finished
+
+    utils.startTestGroup(@"log 2: a one-byte program and an 8-byte read")
+    utils.startTest(@"raw_clear_bits() then raw_read_longs(), logged")
+    expectClearBits()
+    longfill(@readLongs, 0, READ_LONGS)
+    bLogging := startLogging()
+    status := flash.raw_clear_bits(PROBE_BLOCK, PROBE_OFFSET, PROBE_MASK)
+    readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, READ_LONGS)
+    bFinished := endLogging(bLogging)
+    utils.evaluateSubValue(status, @"raw_clear_bits()", flash.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
+    utils.evaluateSubValue(readLongs[0], @"the long holding the cleared byte", LONG_CLEARED)
+    checkLog(ONE_READ, CLEAR_WAITS)
+    printLog(bFinished, SEQ_CLEAR, @"id=probe win=CLEAR_READ")
+
+PRI logEraseAndRead() | status, readStatus, bLogging, bFinished
+' Log 3: raw_write_block() of an erased image, which leaves the block erased, and raw_read_longs() of one long, then their checks and the print.
+
+' Local Variables:
+' @local status - what raw_write_block() returned
+' @local readStatus - what raw_read_longs() returned
+' @local bLogging - TRUE when the logger is logging
+' @local bFinished - TRUE when the log was frozen and finished
+
+    utils.startTestGroup(@"log 3: the block erased again, and read back")
+    utils.startTest(@"raw_write_block() of an erased image then raw_read_longs(), logged")
+    expectBlockWrite(@erasedImage)
+    longfill(@readLongs, 0, READ_LONGS)
+    bLogging := startLogging()
+    status := flash.raw_write_block(PROBE_BLOCK, @erasedImage)
+    readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, ERASE_READ_LONGS)
+    bFinished := endLogging(bLogging)
+    utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
+    utils.evaluateSubValue(readLongs[0], @"the long after the erase", ERASED_LONG)
+    checkLog(ONE_READ, BLOCK_WAITS)
+    printLog(bFinished, SEQ_ERASE, @"id=probe win=ERASE_READ")
+
+PRI expectBlockWrite(pImage) | pageIdx
+' Set the expected records to the commands raw_write_block() sends: a write enable and a sector erase of the block, then for each page a write enable and a page program of its 256 bytes.
+'
+' @param pImage - address of the 4 KB image the block is programmed with
+
+' Local Variables:
+' @local pageIdx - the page whose two records are added
+
+    expCount := 0
+    expect(log.FL_OP_WREN, NO_ADDRESS_BYTES, NO_ADDRESS, NO_BYTES, NO_FOLD)
+    expect(log.FL_OP_ERASE, log.FL_ADDR_BYTES, PROBE_ADDRESS, NO_BYTES, NO_FOLD)
+    repeat PAGES_PER_BLOCK with pageIdx
+        expect(log.FL_OP_WREN, NO_ADDRESS_BYTES, NO_ADDRESS, NO_BYTES, NO_FOLD)
+        expect(log.FL_OP_PROGRAM, log.FL_ADDR_BYTES, PROBE_ADDRESS + pageIdx * log.FL_PAGE_BYTES, log.FL_PAGE_BYTES, foldOf(pImage + pageIdx * log.FL_PAGE_BYTES, log.FL_PAGE_BYTES))
+
+PRI expectClearBits()
+' Set the expected records to the commands raw_clear_bits() sends: a write enable, and a page program of the one byte at the probe offset.
+
+    expCount := 0
+    expect(log.FL_OP_WREN, NO_ADDRESS_BYTES, NO_ADDRESS, NO_BYTES, NO_FOLD)
+    expect(log.FL_OP_PROGRAM, log.FL_ADDR_BYTES, PROBE_ADDRESS + PROBE_OFFSET, ONE_BYTE, foldOf(@clearedBytes, ONE_BYTE))
+
+PRI expect(opcode, addressBytes, address, byteCount, fold)
+' Add one command record to the expected records, as the logger writes it for a whole transaction that the next fall of CS closed.
+'
+' @param opcode - the command's opcode
+' @param addressBytes - the address bytes it carries
+' @param address - its address, or 0 for none
+' @param byteCount - the bytes it carries after its address
+' @param fold - the logger's fold of those bytes, or 0
+
+    if expCount < MAX_EXPECTED
+        expLong1[expCount] := (log.LOG_T_CMD << RECORD_TYPE_SHIFT) | (log.END_CS_RISE << RECORD_END_SHIFT) | (addressBytes << RECORD_ADDR_SHIFT) | opcode
+        expAddress[expCount] := address
+        expLong3[expCount] := (fold << RECORD_FOLD_SHIFT) | byteCount
+        expCount++
+
+PRI foldOf(pBytes, byteCount) : fold | fold32, byteIdx
+' The logger's fold of a page program's bytes: a 32-bit value, from 0, takes (value ROL 1) XOR byte for each byte, and the fold is its two halves XORed.
+'
+' @param pBytes - address of the first byte
+' @param byteCount - the bytes folded, 1 or more
+' @returns fold - the 16-bit fold
+
+' Local Variables:
+' @local fold32 - the 32-bit value
+' @local byteIdx - the byte being folded
+
+    fold32 := 0
+    repeat byteIdx from 0 to byteCount - 1
+        fold32 := (fold32 ROL 1) ^ BYTE[pBytes][byteIdx]
+    fold := ((fold32 >> RECORD_FOLD_SHIFT) ^ fold32) & FOLD_MASK
+
+PRI startLogging() : bOn | status
+' Point the logger's output at emit(), arm it, start it, and wait until its cog takes the falls of CS; each step only after the one before it succeeded.
+'
+' @returns bOn - TRUE when the logger is logging and takes every fall of CS from here
+
+' Local Variables:
+' @local status - what the last call of the logger's returned
+
+    bOn := FALSE
+    status := log.setOutput(@emit)
+    checkCall(status, @"log.setOutput()")
+    if status == LOG_OK
+        status := log.arm(log.TRIG_CALLER, 0)
+        checkCall(status, @"log.arm()")
+        if status == LOG_OK
+            status := log.trigger()
+            checkCall(status, @"log.trigger()")
+            if status == LOG_OK
+                bOn := waitForDecoder()
+
+PRI waitForDecoder() : bReady | stageNow, startMs
+' Wait, for at most STAGE_WAIT_MS, until the logger's cog has seen the trigger and takes the falls of CS (STAGE_LOG_WAIT), and check that it did.
+'
+' @returns bReady - TRUE when the cog takes the falls of CS
+
+' Local Variables:
+' @local stageNow - the logger's stage as last read
+' @local startMs - getms() as the wait began
+
+    startMs := getms()
+    repeat
+        stageNow := log.stage()
+        if stageNow == log.STAGE_LOG_WAIT OR getms() - startMs >= STAGE_WAIT_MS
+            quit
+    utils.evaluateSubValue(stageNow, @"log.stage() before the call: the cog takes the falls of CS", log.STAGE_LOG_WAIT)
+    bReady := stageNow == log.STAGE_LOG_WAIT
+
+PRI endLogging(bLogging) : bFinished | status
+' Freeze the log as the calls return and wait for the logger's cog; nothing when the logger is not logging.
+'
+' @param bLogging - TRUE when the logger is logging
+' @returns bFinished - TRUE when the log was frozen and finished, so its readings are valid
+
+' Local Variables:
+' @local status - what the last call of the logger's returned
+
+    bFinished := FALSE
+    if bLogging
+        status := log.freeze()
+        checkCall(status, @"log.freeze()")
+        if status == LOG_OK
+            status := log.finish(FINISH_MS)
+            checkCall(status, @"log.finish()")
+            bFinished := status == LOG_OK
+
+PRI checkLog(expReads, minPolls)
+' Check the log, in two tests: its records against the expected ones, and its counters against what the calls made.
+'
+' @param expReads - the reads the calls made
+' @param minPolls - the flash waits the calls made, each of which polls the status once at least
+
+    utils.startTest(@"the log holds the commands the calls sent, in order")
+    checkRecords()
+    utils.startTest(@"the log's counters")
+    checkCounters(expReads, minPolls)
+
+PRI checkRecords() | count, recIdx, expIdx, prevCt
+' Check the log's records against the expected ones. Every record that is not a TIME record, in order, must be the next
+' expected one, and there must be exactly as many as expected. A TIME record must carry its type and epoch alone.
+
+' Local Variables:
+' @local count - the records the log holds
+' @local recIdx - the record being checked
+' @local expIdx - the expected record it is checked against
+' @local prevCt - the CT of the command record before it
+
+    count := log.records()
+    recIdx := 0
+    expIdx := 0
+    prevCt := 0
+    repeat while recIdx < count
+        checkCall(log.record(recIdx, @oneRecord), @"log.record()")
+        if (oneRecord[1] >> RECORD_TYPE_SHIFT) == log.LOG_T_TIME
+            utils.evaluateSubValue(oneRecord[1], @"a TIME record's long 1: its type alone", TIME_LONG1)
+            utils.evaluateSubValue(oneRecord[3], @"a TIME record's long 3", NONE)
+        else
+            if expIdx < expCount
+                checkRecord(recIdx, expIdx, prevCt)
+            prevCt := oneRecord[0]
+            expIdx++
+        recIdx++
+    utils.evaluateSubValue(expIdx, @"the log's command records: as many as the calls sent", expCount)
+
+PRI checkRecord(recIdx, expIdx, prevCt) | bLater
+' Check one command record, oneRecord, against expected record expIdx: long 1 (type, end, address bytes, flags and opcode),
+' long 2 (the address) and long 3 (the fold and the byte count), and that it is stamped later than the record before it.
+' A record that differs is shown beside the expected one.
+'
+' @param recIdx - the record's index in the log
+' @param expIdx - the expected record's index
+' @param prevCt - the CT of the command record before it, when expIdx is not 0
+
+' Local Variables:
+' @local bLater - TRUE when it is the first, or its CT follows the one before it
+
+    if oneRecord[1] <> expLong1[expIdx] OR oneRecord[2] <> expAddress[expIdx] OR oneRecord[3] <> expLong3[expIdx]
+        debug("  record ", udec_(recIdx), ": ", uhex_long_(oneRecord[1]), " ", uhex_long_(oneRecord[2]), " ", uhex_long_(oneRecord[3]), ", expected ", uhex_long_(expLong1[expIdx]), " ", uhex_long_(expAddress[expIdx]), " ", uhex_long_(expLong3[expIdx]))
+    utils.evaluateSubValue(oneRecord[1], @"record long 1: type, end, address bytes, flags and opcode", expLong1[expIdx])
+    utils.evaluateSubValue(oneRecord[2], @"record long 2: the address", expAddress[expIdx])
+    utils.evaluateSubValue(oneRecord[3], @"record long 3: the fold and the byte count", expLong3[expIdx])
+    bLater := expIdx == 0 OR oneRecord[0] - prevCt > 0
+    utils.evaluateSubValue(bLater, @"record long 0: stamped later than the record before it", TRUE)
+
+PRI checkCounters(expReads, minPolls) | polls, bEnough
+' Check the log's counters: the reads the calls made, a status poll at least for each flash wait, and no unique-ID read,
+' runt, LOST record or overflow.
+'
+' @param expReads - the reads the calls made
+' @param minPolls - the flash waits the calls made
+
+' Local Variables:
+' @local polls - the status polls the log counted
+' @local bEnough - TRUE when they are at least minPolls
+
+    utils.evaluateSubValue(log.flashReads(), @"log.flashReads(): the reads the calls made", expReads)
+    polls := log.statusPolls()
+    bEnough := polls >= minPolls
+    ifnot bEnough
+        debug("  status polls: ", sdec_(polls), ", flash waits: ", udec_(minPolls))
+    utils.evaluateSubValue(bEnough, @"log.statusPolls(): a status poll at least for each flash wait", TRUE)
+    utils.evaluateSubValue(log.idReads(), @"log.idReads(): no unique-ID read", NONE)
+    utils.evaluateSubValue(log.runts(), @"log.runts(): no fall of CS without a byte", NONE)
+    utils.evaluateSubValue(log.losts(), @"log.losts(): no transaction cut short or carrying extra bytes", NONE)
+    utils.evaluateSubValue(log.overflow(), @"log.overflow(): every record fitted", NONE)
+
+PRI printLog(bFinished, seq, pLabel)
+' Print a finished log for the host, then give back the logger's cog and lock, whatever state it is in.
+'
+' @param bFinished - TRUE when the log was frozen and finished
+' @param seq - the log's number in this transcript
+' @param pLabel - the words on its label
+
+    if bFinished
+        checkCall(log.printAll(seq, pLabel), @"log.printAll()")
+    checkCall(log.stop(), @"log.stop()")
+
+PRI checkCall(status, pCall)
+' Check one call of the logger's against LOG_OK, as a check of this program.
+'
+' @param status - what the call returned
+' @param pCall - the call's name
+
+    utils.evaluateSubValue(status, pCall, LOG_OK)
+
+PRI emit(pLine)
+' Print one line of the logger's transcript (log.setOutput(@emit)) on the cog that prints it.
+'
+' @param pLine - the zero-terminated line, with no line end
+
+    debug(zstr_(pLine))
+
+CON { license }
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2023 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

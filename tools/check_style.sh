@@ -13,7 +13,8 @@
 # its tier table at run time, so the lists cannot drift from the guide.
 #
 # Scope: every git-tracked *.spin2 file but Jon McPhalen's demo under
-# packages/cgsm_flash_file_demo/, plus the ```spin2 fenced examples in
+# packages/cgsm_flash_file_demo/ and the bus instrument under RegresssionTests/instrument/,
+# plus the ```spin2 fenced examples in
 # every git-tracked *.md file. The source-annotation check (guide section 4.11)
 # runs over the repository as the guide's "The gate" section shows.
 #
@@ -122,8 +123,10 @@ fi
 
 # ---- tracked files ----------------------------------------------------------
 
-# Jon McPhalen's demo and its objects ship as he wrote them: they are not held to this guide.
-THIRD_PARTY='^packages/cgsm_flash_file_demo/'
+# Jon McPhalen's demo and its objects ship as he wrote them, and the bus instrument under
+# RegresssionTests/instrument/ keeps its own project's style so a change to it applies there
+# unchanged: neither is held to this guide.
+THIRD_PARTY='^(packages/cgsm_flash_file_demo/|RegresssionTests/instrument/)'
 mapfile -t ALLSPIN < <(git ls-files '*.spin2' 2>/dev/null | grep -v -E "$THIRD_PARTY" | sort)
 FILES=()
 for f in "${ALLSPIN[@]}"; do [[ -f "$f" ]] && FILES+=("$f"); done
