@@ -656,12 +656,10 @@ Each row is for a flash that breaks that one rule.
 | V3 | cancels the older copy; `SUCCESS` | `FALSE`, error() `SUCCESS` |
 | V4 | keeps the copy named under V4 and cancels the others; `SUCCESS`. The copy kept is decided by the addresses, not by which was written last | `FALSE`, error() `SUCCESS` |
 | V5 | removes the file: cancels its head and every block its chain reached; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
-| V6 | not yet established | not yet established |
+| V6 | nothing: both heads and the shared block stay active, and each file is still found by name; `SUCCESS`. Only a checker reports it | `TRUE`, error() `SUCCESS` |
 | V7 | cancels the block; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
 | V8, V9, V10, V11, V12 | nothing: only a checker reports these. Under V10 the file stays on the flash, and no call finds it by name | `TRUE` |
 | An uncommitted fork with no writer open | cancels its body blocks; `E_BAD_BLOCKS_REMOVED` (a fork with no body blocks is left as it is, like any inactive block) | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
-
-What mount() does with a body block on two chains is not yet established.
 
 ## Something missing?
 
@@ -676,7 +674,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-05*
+*Last Updated: 2026-12-07*
 
 ---
 
