@@ -197,12 +197,16 @@
 
 CON
 
-    _CLKFREQ  = 320_000_000
+    _CLKFREQ      = 320_000_000
+
+    ' cog 7 is the audit's bus logger and takes no debug interrupt; the debugger's receive pin is moved off P63
+    DEBUG_COGS    = %0111_1111
+    DEBUG_PIN_RX  = 54
 
 OBJ
     flash       : "flash_fs"
+    audit       : "RT_audit_utilities"                              ' before the checker: the first declaration is the one compiled, with the symbols the audit exports
     fsck        : "flash_fs_fsck_utility"
-    audit       : "RT_audit_utilities"
     utils       : "RT_utilities"
 
 CON ' ---- Test Groups ----
@@ -372,6 +376,33 @@ CON ' ---- The Audit Harness ----
     HARNESS_TAIL_BYTES         = 1000                                                                    ' bytes of the body block of each harness file
     HARNESS_FILE_BYTES         = audit.FORMAT_HEAD_BYTES + HARNESS_TAIL_BYTES                            ' a two-block file: on a fresh flash no allocation can move a block
     HARNESS_EXTRA_BYTES        = 100                                                                     ' the one-block file no expectation names
+    HARNESS_BODY_OFFSET        = $400                                                                    ' the byte of a cancelled block's body a raw clear programs: past the two longs check() reads
+    HARNESS_BODY_MASK          = %0000_0001                                                              ' the bit it clears
+    HARNESS_JEDEC_ID           = $9F                                                                     ' read JEDEC ID (W25Q128JV datasheet 8.2.27): a read, and none of the driver's six opcodes
+    HARNESS_JEDEC_SEND         = 1                                                                       ' the bytes it sends: the opcode alone
+    HARNESS_JEDEC_BYTES        = 3                                                                       ' its reply: manufacturer, memory type and capacity
+    ' The commands the J2, J6 and J7 steps send with TEST_sendFlashCommand() (W25Q128JV datasheet sections)
+    HARNESS_OP_STATUS          = $05                                                                     ' read status register 1 (8.2.4): the opcode, then the register
+    HARNESS_STATUS_SEND        = 1
+    HARNESS_STATUS_BYTES       = 1
+    HARNESS_SR1_BUSY           = %0000_0001                                                              ' status register 1, S0: an erase or a program runs (7.1.1)
+    HARNESS_SR1_WEL            = %0000_0010                                                              ' S1: the write enable latch (7.1.2); the chip takes no erase while it is 0 (8.2.15)
+    HARNESS_SR1_CLEAR          = 0                                                                       ' neither bit: no write is enabled and none runs
+    HARNESS_OP_ERASE           = $20                                                                     ' sector erase, 4 KB (8.2.15): the opcode and a 24-bit address, as the driver sends it
+    HARNESS_ERASE_SEND         = 4                                                                       ' the whole command: opcode and three address bytes
+    HARNESS_CUT_SEND           = 3                                                                       ' cut short: opcode and two of the three address bytes
+    HARNESS_LEAVE_OPEN         = 0                                                                       ' receive nothing: chip select stays low until the next command raises it
+    HARNESS_NO_REPLY           = 0                                                                       ' no reply buffer, for a command left open
+    HARNESS_OP_READ            = $03                                                                     ' read data (8.2.6): the opcode and a 24-bit address, then the bytes
+    HARNESS_READ_SEND          = 4
+    HARNESS_BOOT_LAST          = flash.FIRST_BLOCK - 1                                                   ' the 4 KB block of the flash just below the file system: the boot image's last
+    HARNESS_ONE_FINDING        = 1                                                                       ' the findings of its own check one odd command gives
+    HARNESS_NO_FINDINGS        = 0
+    HARNESS_LONG_FIRST         = 0                                                                       ' the byte offsets of the two longs a raw check of a block compares..
+    HARNESS_LONG_CRC           = audit.FORMAT_CRC_LONG * 4                                               ' ..the first long and the long at $FFC, which an erase sets to $FFFF_FFFF
+    HARNESS_LONG_COUNT         = 1
+    HARNESS_HEAD_PLACE         = 0                                                                       ' fileBlock(): the head's place on its chain
+    HARNESS_UNREAD             = $FF                                                                     ' a status byte before its read: both bits set, so a read that fails sends no erase
     HARNESS_NEW_SEED           = $70
     HARNESS_SHORT_SEED         = $71
     HARNESS_EXPECTED_SEED      = $72
@@ -580,6 +611,9 @@ formatProofName         BYTE                    "ff_left.bin", 0                
 harnessChainTwinName    BYTE                    "fh_chain_twin.bin", 0          ' the file declared one byte short after a chained begin
 harnessOutsideName      BYTE                    "fh_outside.bin", 0             ' the file made outside any audit and not forgotten
 harnessForgottenName    BYTE                    "fh_forgotten.bin", 0           ' the file made outside any audit and forgotten
+harnessGroupOutName     BYTE                    "fh_group_out.bin", 0           ' the file made outside any audit before a group end
+harnessMissedName       BYTE                    "fh_missed.bin", 0              ' the file whose delete's frame the journal is made to miss
+harnessUnnamedName      BYTE                    "fh_unnamed.bin", 0             ' the file deleted outside any audit, its frame missed, before a group end
 harnessDamagedName      BYTE                    "fh_damaged.bin", 0             ' the three-block file whose body block is damaged
 harnessBesideName       BYTE                    "fh_beside.bin", 0              ' the file written beside the damage, every violation declared
 harnessBesideTwinName   BYTE                    "fh_beside_twin.bin", 0         ' the file written beside it, one violation left undeclared
@@ -993,6 +1027,15 @@ PRI testAuditHarness()
         harnessChainCatchStep()
         harnessChainOutsideStep()
         harnessChainForgetStep()
+        harnessJournalBodyStep()
+        harnessJournalRewriteStep()
+        harnessJournalOpcodeStep()
+        harnessJournalGroupStep()
+        harnessJournalCutStep()
+        harnessJournalUnenabledStep()
+        harnessJournalBootStep()
+        harnessJournalMissedStep()
+        harnessJournalUnnamedStep()
         harnessTrimStep(@"auditEnd() passes a new circular file written past its limit and trimmed by close(), declared with expectTrimmed()", @harnessTrimName, NO_BYTES, HARNESS_TRIM_NO_START, HARNESS_TRIM_NEW_BYTES, HARNESS_TRIM_LIMIT, HARNESS_TRIM_NO_START, TRUE)
         harnessTrimStep(@"auditEnd() passes an append that trims a circular file and drops a block, declared with expectTrimmed()", @harnessTrimName, HARNESS_TRIM_LIMIT, HARNESS_TRIM_FIRST_START, HARNESS_TRIM_ADD_BYTES, HARNESS_TRIM_LIMIT, HARNESS_TRIM_FIRST_START, TRUE)
         harnessTrimStep(@"auditEnd() fails expectTrimmed() declared with the wrong pattern offset for the file's first byte", @harnessTrimName, HARNESS_TRIM_LIMIT, HARNESS_TRIM_SECOND_START, HARNESS_TRIM_SMALL_BYTES, HARNESS_TRIM_LIMIT, HARNESS_TRIM_NO_START, FALSE)
@@ -1398,6 +1441,251 @@ PRI harnessChainForgetStep() | createStatus
     audit.auditBegin()                                  ' scans: it sees the file
     audit.expectNoChange()
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() passes: the file is in the begin's tables", TRUE)
+
+PRI harnessJournalBodyStep() | blockAddr, status
+' Inside an audit that expects no change, clear one bit in the body of a cancelled block, raw: check() classes a cancelled block from its first long and its long at $FFC, so the block's entry does not change, and the journal names it, so auditEnd() fails, as one test. The block is free in the driver's tables before and after, so the raw program is made with the filesystem mounted.
+
+' Local Variables:
+' @local blockAddr - the cancelled block
+' @local status - what raw_clear_bits() returned
+
+    utils.startTest(@"auditEnd() fails a bit cleared in the body of a cancelled block: the journal names a block whose entry does not change")
+    audit.auditBegin()                                  ' chained: the window the end above opened runs
+    blockAddr := cancelledAddr()
+    utils.evaluateSubValue(blockAddr <> NO_BLOCK, @"the last check classed a block cancelled", TRUE)
+    if blockAddr <> NO_BLOCK
+        status := flash.raw_clear_bits(blockAddr, HARNESS_BODY_OFFSET, HARNESS_BODY_MASK)
+        utils.evaluateSubStatus(status, @"raw_clear_bits() in the body of the cancelled block", flash.SUCCESS)
+    audit.expectNoChange()
+    ' the audit must fail: the finding it shows above this verdict, a block a command programmed that no expectation accounts for, is expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the program of a block the journal names", FALSE)
+
+PRI harnessJournalRewriteStep() | blockAddr, status
+' Inside an audit that expects no change, erase a cancelled block and program it again with its own bytes, raw: no byte of it changes, and the journal names it, so auditEnd() fails, as one test. The filesystem stays mounted, as for the step before.
+
+' Local Variables:
+' @local blockAddr - the cancelled block
+' @local status - what raw_write_block() returned
+
+    utils.startTest(@"auditEnd() fails a block erased and programmed again with its own bytes: the journal names it")
+    audit.auditBegin()                                  ' scans: the audit before failed
+    blockAddr := cancelledAddr()
+    utils.evaluateSubValue(blockAddr <> NO_BLOCK, @"the last check classed a block cancelled", TRUE)
+    if blockAddr <> NO_BLOCK
+        audit.clearPlantErrors()
+        audit.copyBlock(blockAddr)
+        utils.evaluateSubValue(audit.plantErrorCount(), @"raw_read_block() of the cancelled block: reads refused", NO_ERRORS)
+        status := flash.raw_write_block(blockAddr, audit.plantBuffer())
+        utils.evaluateSubStatus(status, @"raw_write_block() of the block's own bytes", flash.SUCCESS)
+    audit.expectNoChange()
+    ' the audit must fail: the finding it shows above this verdict, a block a command erased and programmed that no expectation accounts for, is expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the identical rewrite the journal names", FALSE)
+
+PRI harnessJournalOpcodeStep() | status
+' Inside an audit that expects no change, send the flash the JEDEC ID read, an opcode the driver never sends: it changes no byte, and the journal holds it, so auditEnd() fails on J5, as one test.
+
+' Local Variables:
+' @local status - what TEST_sendFlashCommand() returned
+
+    utils.startTest(@"auditEnd() fails a command of an opcode the driver never sends (J5)")
+    audit.auditBegin()                                  ' scans: the audit before failed
+    status := flash.TEST_sendFlashCommand(HARNESS_JEDEC_ID, HARNESS_JEDEC_SEND, @chunkBuf, HARNESS_JEDEC_BYTES)
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the JEDEC ID read", flash.SUCCESS)
+    audit.expectNoChange()
+    ' the audit must fail: the finding it shows above this verdict, J5 with the opcode $9F, is expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the opcode the driver never sends", FALSE)
+
+PRI harnessJournalGroupStep() | createStatus
+' An audit that passes, a file made with create_file() outside any audit and no auditForget(), then auditGroupEnd(): its journal since the last verdict names the file's block, so it fails, as one test.
+
+' Local Variables:
+' @local createStatus - what create_file() returned
+
+    utils.startTest(@"auditGroupEnd() fails a change made outside any audit since the last verdict")
+    audit.auditBegin()                                                            ' scans: the audit before failed
+    audit.expectNoChange()
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() of the audit before: no block changed", TRUE)
+    createStatus := flash.create_file(@harnessGroupOutName, FULL_FILL, ONE_BYTE)  ' no audit is open, and no helper of the harness writes it
+    utils.evaluateSubStatus(createStatus, @"create_file() outside any audit", flash.SUCCESS)
+    ' the group end must fail: the finding it shows above this verdict, the file's block named by the journal since the last verdict, is expected
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd() fails the file made outside any audit", FALSE)
+
+PRI harnessJournalCutStep() | blockAddr, firstBefore, crcBefore, firstAfter, crcAfter
+' Inside an audit that expects no change, send a sector erase of a cancelled block cut short after two of its three address bytes, with no write enable, the next command raising chip select: the logger keeps a LOST record, so auditEnd() fails on J2, as one test. The chip erases nothing on either count (W25Q128JV datasheet 8.2.15, printed page 38: WEL must be 1, and chip select must rise after the last address byte), and the block's two longs read raw after are as before.
+
+' Local Variables:
+' @local blockAddr - the cancelled block
+' @local firstBefore - its first long, read raw before the command
+' @local crcBefore - its long at $FFC, read raw before
+' @local firstAfter - its first long, read raw after the audit
+' @local crcAfter - its long at $FFC, read raw after
+
+    utils.startTest(@"auditEnd() fails a sector erase cut short after two address bytes (J2); the block is unchanged")
+    audit.auditBegin()                                  ' scans: the group end before failed
+    blockAddr := cancelledAddr()
+    utils.evaluateSubValue(blockAddr <> NO_BLOCK, @"the last check classed a block cancelled", TRUE)
+    if blockAddr <> NO_BLOCK
+        firstBefore, crcBefore := rawLongs(blockAddr)
+        sendUnenabledErase(eraseCommand(blockAddr), HARNESS_CUT_SEND)
+    audit.expectNoChange()
+    ' the audit must fail: the finding it shows above this verdict, J2 with one LOST record, is expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the erase cut short", FALSE)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_J2), @"journalFindings(J2): the LOST record failed the audit", HARNESS_ONE_FINDING)
+    if blockAddr <> NO_BLOCK
+        firstAfter, crcAfter := rawLongs(blockAddr)
+        utils.evaluateSubValue(firstAfter, @"the block's first long, read raw after: as before the command", firstBefore)
+        utils.evaluateSubValue(crcAfter, @"the block's long at $FFC, read raw after: as before the command", crcBefore)
+
+PRI harnessJournalUnenabledStep() | blockAddr, firstBefore, crcBefore, firstAfter, crcAfter
+' Inside an audit that expects no change, send a whole sector erase of a cancelled block, the driver's command shape, with WEL 0 and no write enable: the logger keeps it as a command, so auditEnd() fails on J6, and on the block the erase names that no expectation accounts for, as one test. The chip ignores an erase while WEL is 0 (8.2.15), and the block's two longs read raw after are as before.
+
+' Local Variables:
+' @local blockAddr - the cancelled block
+' @local firstBefore - its first long, read raw before the command
+' @local crcBefore - its long at $FFC, read raw before
+' @local firstAfter - its first long, read raw after the audit
+' @local crcAfter - its long at $FFC, read raw after
+
+    utils.startTest(@"auditEnd() fails a sector erase with no write enable before it (J6); the block is unchanged")
+    audit.auditBegin()                                  ' scans: the audit before failed
+    blockAddr := cancelledAddr()
+    utils.evaluateSubValue(blockAddr <> NO_BLOCK, @"the last check classed a block cancelled", TRUE)
+    if blockAddr <> NO_BLOCK
+        firstBefore, crcBefore := rawLongs(blockAddr)
+        sendUnenabledErase(eraseCommand(blockAddr), HARNESS_ERASE_SEND)
+    audit.expectNoChange()
+    ' the audit must fail: the findings it shows above this verdict, J6 with the opcode $20 and the block the erase names, are expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the erase with no write enable", FALSE)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_J6), @"journalFindings(J6): the erase with no write enable failed the audit", HARNESS_ONE_FINDING)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_UNEXPECTED), @"journalFindings(): the one block the erase names, which no expectation accounts for", HARNESS_ONE_FINDING)
+    if blockAddr <> NO_BLOCK
+        firstAfter, crcAfter := rawLongs(blockAddr)
+        utils.evaluateSubValue(firstAfter, @"the block's first long, read raw after: as before the command", firstBefore)
+        utils.evaluateSubValue(crcAfter, @"the block's long at $FFC, read raw after: as before the command", crcBefore)
+
+PRI harnessJournalBootStep() | status, crcBefore, crcAfter
+' Inside an audit that expects no change, send a whole sector erase of the boot image's last 4 KB block, just below the file system, with WEL 0 and no write enable: auditEnd() fails on J7, as one test. The chip ignores it while WEL is 0 (8.2.15), and the CRC of that block, read before the audit and after it, is the same. J7's arm for a block past the file system has no step: the file system ends at the flash's last block, so no 24-bit address lies past it.
+
+' Local Variables:
+' @local status - what TEST_sendFlashCommand() returned for a read of the block
+' @local crcBefore - the CRC of the block's 4,096 bytes, read before the audit
+' @local crcAfter - the CRC of its bytes, read after it
+
+    utils.startTest(@"auditEnd() fails a sector erase of the boot image's last block (J7); the block is unchanged")
+    bytefill(@chunkBuf, 0, CHUNK_BYTES)
+    status := flash.TEST_sendFlashCommand(HARNESS_OP_READ | (HARNESS_BOOT_LAST * flash.BLOCK_SIZE) << 8, HARNESS_READ_SEND, @chunkBuf, CHUNK_BYTES)
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of a read of the boot image's last block, before", flash.SUCCESS)
+    crcBefore := fsck.data_crc(fsck.DATA_CRC_SEED, @chunkBuf, CHUNK_BYTES)
+    audit.auditBegin()                                  ' scans: the audit before failed
+    sendUnenabledErase(HARNESS_OP_ERASE | (HARNESS_BOOT_LAST * flash.BLOCK_SIZE) << 8, HARNESS_ERASE_SEND)
+    audit.expectNoChange()
+    ' the audit must fail: the findings it shows above this verdict, J6 and J7 with the boot image's block, are expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the erase of a block below the file system", FALSE)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_J7), @"journalFindings(J7): the erase outside the file system failed the audit", HARNESS_ONE_FINDING)
+    bytefill(@chunkBuf, 0, CHUNK_BYTES)
+    status := flash.TEST_sendFlashCommand(HARNESS_OP_READ | (HARNESS_BOOT_LAST * flash.BLOCK_SIZE) << 8, HARNESS_READ_SEND, @chunkBuf, CHUNK_BYTES)
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of a read of the boot image's last block, after", flash.SUCCESS)
+    crcAfter := fsck.data_crc(fsck.DATA_CRC_SEED, @chunkBuf, CHUNK_BYTES)
+    utils.evaluateSubValue(crcAfter, @"the CRC of the boot image's last block, read after: as before the audit", crcBefore)
+
+PRI harnessJournalMissedStep() | headAddr, status
+' A one-block file written in an audit that passes, then, chained, its delete with the journal made to miss the frame of its head (testForgetJournalBlock()): check_journaled() takes the head's entry from the snapshot, reads its first long again, finds it is not the snapshot's and reports JOURNAL_MISSED, so auditEnd() fails, as one test.
+
+' Local Variables:
+' @local headAddr - the file's head
+' @local status - what delete() returned
+
+    utils.startTest(@"auditEnd() fails a delete whose frame the journal misses: check_journaled() reports JOURNAL_MISSED at the head")
+    utils.evaluateSubValue(audit.auditedWrite(@harnessMissedName, HARNESS_EXTRA_BYTES, HARNESS_CHAIN_SEED), @"auditedWrite() of the one-block file: written, and its audit passed", TRUE)
+    audit.auditBegin()                                  ' chained: the window the end above opened runs
+    headAddr := audit.fileBlock(@harnessMissedName, HARNESS_HEAD_PLACE)
+    utils.evaluateSubValue(headAddr <> NO_BLOCK, @"the last check found the file's head", TRUE)
+    audit.testForgetJournalBlock(headAddr)              ' AUDIT_NO_BLOCK when no head was found: nothing is forgotten
+    status := flash.delete(@harnessMissedName)
+    utils.evaluateSubStatus(status, @"delete() of the one-block file", flash.SUCCESS)
+    audit.expectFileRemoved(@harnessMissedName)
+    ' the audit must fail: the finding it shows above this verdict, JOURNAL_MISSED at the head, is expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the change the journal missed", FALSE)
+    utils.evaluateSubValue(audit.violationAt(fsck.JOURNAL_MISSED, headAddr), @"check_journaled() reported JOURNAL_MISSED at the file's head", TRUE)
+
+PRI harnessJournalUnnamedStep() | headAddr, status
+' A one-block file written in an audit that passes, then its delete outside any audit, with the journal since that verdict made to miss the frame of its head (testForgetJournalBlock()), then auditGroupEnd(): that journal names no block, and the head differs from the tables of the last verdict, so it fails on the comparison, as one test.
+
+' Local Variables:
+' @local headAddr - the file's head
+' @local status - what delete() returned
+
+    utils.startTest(@"auditGroupEnd() fails a delete outside any audit whose frame the journal misses: the head differs from the last verdict's tables")
+    utils.evaluateSubValue(audit.auditedWrite(@harnessUnnamedName, HARNESS_EXTRA_BYTES, HARNESS_CHAIN_SEED), @"auditedWrite() of the one-block file: written, and its audit passed", TRUE)
+    headAddr := audit.fileBlock(@harnessUnnamedName, HARNESS_HEAD_PLACE)        ' the tables of the check that end made
+    utils.evaluateSubValue(headAddr <> NO_BLOCK, @"the last check found the file's head", TRUE)
+    audit.testForgetJournalBlock(headAddr)                                      ' AUDIT_NO_BLOCK when no head was found: nothing is forgotten
+    status := flash.delete(@harnessUnnamedName)                                 ' no audit is open, and no helper of the harness writes it
+    utils.evaluateSubStatus(status, @"delete() of the one-block file outside any audit", flash.SUCCESS)
+    ' the group end must fail: the finding it shows above this verdict, the head changed since the last verdict with no journal naming it, is expected
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd() fails the change no journal named", FALSE)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_OUTSIDE), @"journalFindings(): no block named by the journal since the last verdict", HARNESS_NO_FINDINGS)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_UNJOURNALED), @"journalFindings(): the head, changed against the last verdict's tables", HARNESS_ONE_FINDING)
+
+PRI sendUnenabledErase(command, sendCount) | status, statusReg
+' Send a sector erase only while status register 1's WEL is 0, so that the chip takes no erase: read the register, send the erase with chip select left low only when WEL is 0, then read the register again, which raises chip select and ends the erase, and require neither BUSY nor WEL. With WEL 1, or a read that fails, nothing is sent and the check of WEL fails, saying why. No write enable is ever sent here.
+
+' @param command - the erase: its opcode and the address bytes, as TEST_sendFlashCommand() takes them
+' @param sendCount - the bytes of it to send: 4 whole, 3 cut short
+
+' Local Variables:
+' @local status - what the last TEST_sendFlashCommand() returned
+' @local statusReg - status register 1, as read
+
+    statusReg := HARNESS_UNREAD
+    status := flash.TEST_sendFlashCommand(HARNESS_OP_STATUS, HARNESS_STATUS_SEND, @statusReg, HARNESS_STATUS_BYTES)
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status read before the erase", flash.SUCCESS)
+    utils.evaluateSubValue(statusReg & HARNESS_SR1_WEL, @"status register 1 before the erase: WEL is 0, or no erase is sent", HARNESS_SR1_CLEAR)
+    if status == flash.SUCCESS and (statusReg & HARNESS_SR1_WEL) == HARNESS_SR1_CLEAR
+        status := flash.TEST_sendFlashCommand(command, sendCount, HARNESS_NO_REPLY, HARNESS_LEAVE_OPEN)
+        utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the erase, chip select left low", flash.SUCCESS)
+        statusReg := HARNESS_UNREAD
+        status := flash.TEST_sendFlashCommand(HARNESS_OP_STATUS, HARNESS_STATUS_SEND, @statusReg, HARNESS_STATUS_BYTES)
+        utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status read that ends the erase", flash.SUCCESS)
+        utils.evaluateSubValue(statusReg & (HARNESS_SR1_BUSY | HARNESS_SR1_WEL), @"status register 1 after the erase: no erase runs, and WEL is still 0", HARNESS_SR1_CLEAR)
+
+PRI eraseCommand(blockAddr) : command
+' Build a sector erase of a block of the file system as the driver sends it: the opcode in [7:0], the block's 24-bit flash address in [31:8].
+
+' @param blockAddr - the block
+' @returns command - the command, for TEST_sendFlashCommand()
+
+    command := HARNESS_OP_ERASE | ((flash.FIRST_BLOCK + blockAddr) * flash.BLOCK_SIZE) << 8
+
+PRI rawLongs(blockAddr) : firstLong, crcLong | status
+' Read a block's first long and its long at $FFC raw: an erase sets both to $FFFF_FFFF.
+
+' @param blockAddr - the block
+' @returns firstLong - its first long
+' @returns crcLong - its long at $FFC
+
+' Local Variables:
+' @local status - what the last raw_read_longs() returned
+
+    status := flash.raw_read_longs(blockAddr, HARNESS_LONG_FIRST, @firstLong, HARNESS_LONG_COUNT)
+    utils.evaluateSubStatus(status, @"raw_read_longs() of the block's first long", flash.SUCCESS)
+    status := flash.raw_read_longs(blockAddr, HARNESS_LONG_CRC, @crcLong, HARNESS_LONG_COUNT)
+    utils.evaluateSubStatus(status, @"raw_read_longs() of the block's long at $FFC", flash.SUCCESS)
+
+PRI cancelledAddr() : blockAddr | scanAddr
+' Find the highest block the checker's last check classed cancelled.
+
+' @returns blockAddr - that block, or NO_BLOCK when no block is cancelled
+
+' Local Variables:
+' @local scanAddr - the block taken
+
+    blockAddr := NO_BLOCK
+    scanAddr := flash.BLOCKS
+    repeat while --scanAddr >= 0
+        if fsck.block_class(scanAddr) == fsck.CLASS_CANCELLED
+            blockAddr := scanAddr
+            quit
 
 PRI harnessTablesStep(bJustPassed)
 ' End an audit that changes no block, which passes, with the filesystem mounted: auditTables() straight after it passes; after auditForget(), no audit has just passed and auditTables() fails, as one test.
@@ -2969,7 +3257,7 @@ PRI largeFileAuditStep() | bWritten
 ' @local bWritten - TRUE when the file was written and closed
 
     utils.startTest(@"auditEnd() passes a 1 MB file written with 'w' and declared with expectNewFile()")
-    audit.auditBegin()
+    audit.auditBeginWhole()                             ' 257 blocks: more than the journal holds the commands of
     bWritten := audit.writeFile(@oneMbName, ONE_MB_BYTES, ONE_MB_SEED, TRUE)
     utils.evaluateSubValue(bWritten, @"the 1 MB file", TRUE)
     audit.expectNewFile(@oneMbName, ONE_MB_SEED, ONE_MB_BYTES)
@@ -4154,7 +4442,7 @@ PRI fullAuditStep() | status
         utils.evaluateSubStatus(status, @"create_file() on the full flash", flash.E_DRIVE_FULL)
         audit.expectNoChange()
         utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the refused create_file() changed nothing", TRUE)
-        audit.auditBegin()
+        audit.auditBeginWhole()                         ' a cancel of every block: more than the journal holds the commands of
         status := flash.delete(@fullName)
         utils.evaluateSubStatus(status, @"delete() of the full file", flash.SUCCESS)
         audit.expectFileRemoved(@fullName)

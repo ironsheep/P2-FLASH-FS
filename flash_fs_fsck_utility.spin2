@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... DEC 2026
-''   Updated.... 03 DEC 2026
+''   Updated.... 06 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -45,6 +45,11 @@
 '' -- file_count(), find_file(), file_length(), file_data_crc() and file_block() read the file
 ''    table; block_class(), block_flags() and block_first_long() the block table
 '' -- snapshot() and diff() compare the block table of two checks
+'' -- check_journaled(), compiled only when FSCK_JOURNALED_CHECK is defined, is check() over a flash
+''    of which only the blocks a journal of the bus names may have changed since a snapshot: it reads
+''    those blocks, and the blocks whose entry the rules marked, and takes every other entry from the
+''    snapshot, reading each active head's name area again. A head whose first long is not the
+''    snapshot's is reported under JOURNAL_MISSED, a number past LAST_RULE
 '' -- repair() changes the flash: it makes the repairs of "Repairing a flash" below, and only the FSCK
 ''    program calls it; every other method only reads the flash
 '' -- the engine does not read outside the file system, so it never reports V11: a program proves
@@ -434,6 +439,10 @@ PUB violation_text(rule) : pText
 
     if rule >= NO_RULE AND rule <= LAST_RULE
         pText := @@LONG[@violationTexts][rule]
+#ifdef FSCK_JOURNALED_CHECK
+    elseif rule == JOURNAL_MISSED
+        pText := @textJournalMissed
+#endif
     else
         pText := @@LONG[@violationTexts][LAST_RULE + 1]
 
@@ -2676,6 +2685,121 @@ PRI name_starts(prefixLen) : bStarts | charIdx
         if BYTE[@readBuffer][FMT_NAME_OFFSET + charIdx] <> newName[charIdx]
             bStarts := FALSE
             quit
+
+#ifdef FSCK_JOURNALED_CHECK
+
+CON ' ---- Journaled Check ----
+    ' check_journaled()'s one violation: an active head no journal named whose first long is not the one the snapshot holds
+    JOURNAL_MISSED      = LAST_RULE + 1
+    JOURNAL_HEAD_LONGS  = FMT_HEAD_DATA / 4                         ' the longs of a head add_head() reads: $000..$087
+
+DAT  ' ---- Journaled Check Text ----
+
+textJournalMissed   BYTE    "a journal missed a change: an active head no command named is not the head the snapshot holds", 0
+
+CON ' ---- Journaled Check Method ----
+
+PUB check_journaled(p_before, p_marks) : status
+'' The fast tier over a flash of which only the blocks a journal names may have changed since a check:
+'' the tables are built from the start, as check() builds them, with every block the journal names, or
+'' whose entry is not clean, read and classed as check() reads and classes it, and every other block's
+'' entry taken from the snapshot of that check. A clean entry is an erased or a cancelled block, or an
+'' active block no rule set aside or reported. Each active head taken from the snapshot is read again,
+'' $000..$087, for its file table entry, and a head whose first long is not the snapshot's is reported
+'' under JOURNAL_MISSED and read and classed as a named block. The rules V1 to V10 and V12 are then
+'' applied as check() applies them
+''
+'' @param p_before - address of a snapshot() of a check, of SNAPSHOT_SIZE bytes
+'' @param p_marks - address of BLOCK_MAP_LONGS longs: bit (address & 31) of long (address >> 5) set for
+'' .. each block address the journal names
+'' @returns status - SUCCESS, or the driver's code for a block that could not be read (as check())
+
+    reset_tables()
+    flashDigest := DATA_CRC_SEED
+    status := scan_journaled(p_before, p_marks)         ' V1, V2, JOURNAL_MISSED, and a provisional entry for each head
+    if status == flash.SUCCESS
+        index_copies()                                  ' V3, V4
+        build_files()                                   ' V5, V6, V12
+        mark_forks()
+        report_unreached()                              ' V7
+        sort_files()
+        status := report_duplicates()                   ' V8
+    else
+        fileCount := 0                                  ' the provisional heads are not files
+    if status == flash.SUCCESS
+        status := report_folders()                      ' V9
+    if status == flash.SUCCESS
+        report_bad_names()                              ' V10
+    bFullCheck := FALSE
+
+PRI scan_journaled(p_before, p_marks) : status | blockAddr, entryBase, firstLong, storedCrc, beforeFlags, bRead
+' Build the block table in address order: a named block, or one whose snapshot entry is not clean, read
+' as the fast tier reads it and classed; any other entry copied from the snapshot without the bits the
+' passes and the full tier set, and an active head's first $088 bytes read again for add_head()
+'
+' @param p_before - address of the snapshot
+' @param p_marks - address of the named blocks' bit map
+' @returns status - SUCCESS, or the driver's code for the block that could not be read
+
+' Local Variables:
+' @local blockAddr - the address of the block being taken
+' @local entryBase - index of its first long in the block table and in the snapshot
+' @local firstLong - its first long: the snapshot's, then as read
+' @local storedCrc - its long at $FFC: the snapshot's, then as read
+' @local beforeFlags - the flags of its snapshot entry
+' @local bRead - TRUE when the block is read and classed
+
+    status := flash.SUCCESS
+    repeat flash.BLOCKS with blockAddr
+        entryBase := blockAddr * BLOCK_ENTRY_LONGS
+        firstLong := LONG[p_before][entryBase + ENTRY_FIRST_LONG]
+        storedCrc := LONG[p_before][entryBase + ENTRY_STORED_CRC]
+        beforeFlags := LONG[p_before][entryBase + ENTRY_FLAGS]
+        bRead := LONG[p_marks][blockAddr >> BITMAP_SHIFT] & (1 << (blockAddr & BITMAP_BIT_MASK)) OR NOT entry_clean(beforeFlags)
+        if bRead == FALSE AND (beforeFlags & FLAG_CLASS_MASK) == CLASS_ACTIVE AND (firstLong & FMT_TYPE_BODY) == 0
+            status := flash.raw_read_longs(blockAddr, FMT_FIRST_BYTE, @readBuffer, JOURNAL_HEAD_LONGS)
+            if status == flash.SUCCESS
+                if readBuffer[0] == firstLong
+                    add_head(blockAddr, is_v14_head())  ' the head class_block() kept: active, V1 and V2 passed
+                else
+                    add_violation(JOURNAL_MISSED, blockAddr, id_in(firstLong), blockAddr)
+                    bRead := TRUE
+        if status == flash.SUCCESS
+            if bRead
+                status := flash.raw_read_longs(blockAddr, FMT_FIRST_BYTE, @firstLong, FAST_READ_LONGS)
+                if status == flash.SUCCESS
+                    status := flash.raw_read_longs(blockAddr, FMT_CRC_OFFSET, @storedCrc, FAST_READ_LONGS)
+                if status == flash.SUCCESS AND needs_whole_read(firstLong, storedCrc)
+                    status := load_block(blockAddr)
+                if status == flash.SUCCESS
+                    class_block(blockAddr, firstLong, storedCrc, FALSE)
+            else
+                blockTable[entryBase + ENTRY_FIRST_LONG] := firstLong
+                blockTable[entryBase + ENTRY_STORED_CRC] := storedCrc
+                blockTable[entryBase + ENTRY_FLAGS] := beforeFlags & !(RELATION_FLAGS | FULL_TIER_FLAGS)
+        if status <> flash.SUCCESS
+            quit
+
+PRI entry_clean(flagBits) : bClean | blockClass
+' Tell whether a snapshot entry may be taken without reading its block: an erased or a cancelled block,
+' or an active block no rule set aside or reported. An inactive block is read, so that it is on the
+' inactive list, and an active block a rule set aside is read, so that its V1 or V2 violation is reported
+'
+' @param flagBits - the entry's flags
+' @returns bClean - TRUE when the entry is clean
+
+' Local Variables:
+' @local blockClass - its class
+
+    blockClass := flagBits & FLAG_CLASS_MASK
+    if blockClass == CLASS_ERASED OR blockClass == CLASS_CANCELLED
+        bClean := TRUE
+    elseif blockClass == CLASS_ACTIVE
+        bClean := (flagBits & (FLAG_SET_ASIDE | FLAG_REPORTED)) == 0
+    else
+        bClean := FALSE
+
+#endif
 
 CON ' ---- License ----
 

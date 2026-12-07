@@ -10,7 +10,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... DEC 2026
-''   Updated.... 05 DEC 2026
+''   Updated.... 06 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -68,7 +68,10 @@
 ''    suite's one generator, and compared one by one with the bytes read raw; the checker is used
 ''    only to find blocks (find_file(), file_block(), its block table and its snapshot) and for its
 ''    rules
-'' -- one cog at a time, as the checker
+'' -- one cog at a time, as the checker; with the journal (see "The journal of the bus" below) one cog
+''    in all, the cog that opened the logger's window, its owner
+'' -- a call too large for the journal's record memory is audited from auditBeginWhole(), whose
+''    auditEnd() reads the whole flash
 '' -- the write helpers, writeFile(), appendFile(), writeAndClose(), writePattern(), closeFile() and
 ''    rewriteAt(), are how a program writes the files it audits, so that every program keeps R3 the
 ''    same way: with bSteer TRUE a free block is named with TEST_setTargetBlock() before each call
@@ -464,18 +467,140 @@
   changed.  With no chain the flash format() left is proved alone, and the verdict line says so.
 }
 
+{ The journal of the bus.
+
+  Unless the program defines and exports AUDIT_NO_JOURNAL, this object declares the bus logger
+  (instrument/isp_bus_monitor.spin2) on cog 7 and defines and exports the symbols it and the checker
+  compile with: BUS_INSTRUMENT, BUS_LOGGER, BUS_LOG_FLASH and FSCK_JOURNALED_CHECK.  The program
+  then sets DEBUG_COGS = %0111_1111 and DEBUG_PIN_RX = 54 in its top CON, and declares this object
+  before any flash_fs_fsck_utility of its own: the first declaration of an object is the one
+  compiled, so a checker declared before this object compiles without check_journaled().  The
+  logger reads the flash's own pins, P58 to P61, through a receiver on P57.
+
+  The window.  The logger records every write enable ($06), erase ($20) and page program ($02) the
+  flash is sent, and counts the reads.  Its window opens at each chain point: a passing auditEnd(),
+  auditGroupEnd() or auditFormatted(), and the scan of a begin that does not chain.  Wherever the
+  chain is dropped (auditForget(), a write helper or snapshotBuffer() with no audit open, the start
+  of auditGroupEnd() and of auditFormatted(), auditBeginWhole()) the window is closed and its
+  records discarded.  So while the chain holds the window is open, and an audit's journal holds
+  every command since the last chain point: a change made outside any audit and not forgotten is
+  in it.
+
+  A journaled auditEnd() reads one long of block 0, freezes and finishes the window and checks it:
+  J1 no record past the record memory, J2 no transaction cut short or carrying bytes past its
+  command, J3 no fall of CS with no complete byte, J4 the known read decoded, J5 no opcode the driver
+  never sends, J6 a write enable before each erase and page program, J7 each erase and page program
+  inside the file system.  Each failure is a finding.  The blocks the erases and programs name are
+  read and classed by fsck.check_journaled(), and every other block's entry is taken from the
+  snapshot, so the expectations are proved from the flash read raw as with check().  A journal that
+  fails J1 to J4 names no blocks that can be trusted: check() then reads the whole flash.  A block a
+  command named that no expectation accounts for is a finding, whether or not its bytes changed.
+
+  auditBeginWhole() begins an audit with no window, for a call whose records the record memory
+  cannot hold: auditEnd() then runs check() over the whole flash.  auditedNew() takes it for a file
+  of more than AUDIT_JOURNAL_WHOLE_BYTES.  auditGroupEnd() also reads the window since the last
+  chain point: a block an erase or a program named there was changed outside any audit; and a block
+  whose entry in its first check_full() differs from the chain's snapshot was changed with no journal
+  naming it.
+
+  The variants AUDIT_JOURNAL_DEAD_RECEIVER (the receiver's clock pad moved to P56, held low) and
+  AUDIT_JOURNAL_SMALL (a record memory of 16 records) are built to fail at the first journaled
+  auditEnd().  For the self-tests, journalFindings() counts the findings of each of these checks at
+  the last auditEnd() or auditGroupEnd(), and testForgetJournalBlock() makes the next journal read
+  leave one block unnamed, as a frame the logger missed would.
+}
+
+#ifndef AUDIT_NO_JOURNAL
+#define BUS_INSTRUMENT
+#pragma exportdef BUS_INSTRUMENT
+#define BUS_LOGGER
+#pragma exportdef BUS_LOGGER
+#define BUS_LOG_FLASH
+#pragma exportdef BUS_LOG_FLASH
+#define FSCK_JOURNALED_CHECK
+#pragma exportdef FSCK_JOURNALED_CHECK
+#endif
+
 CON ' ---- Configuration ----
   {Spin2_Doc_CON}
     ' Constants a program overrides on its OBJ line, with the values its own flash_fs takes; each is
     ' forwarded to the driver and the checker this object declares
-    AUDIT_FILES_OPEN   = 2                                          ' the driver's MAX_FILES_OPEN, at the driver's default
-    AUDIT_FIRST_BLOCK  = $080                                       ' the driver's FIRST_BLOCK
-    AUDIT_LAST_BLOCK   = $FFF                                       ' the driver's LAST_BLOCK
-    AUDIT_HANDLE_BASE  = 0                                          ' the driver's HANDLE_BASE
+    AUDIT_FILES_OPEN     = 2                                        ' the driver's MAX_FILES_OPEN, at the driver's default
+    AUDIT_FIRST_BLOCK    = $080                                     ' the driver's FIRST_BLOCK
+    AUDIT_LAST_BLOCK     = $FFF                                     ' the driver's LAST_BLOCK
+    AUDIT_HANDLE_BASE    = 0                                        ' the driver's HANDLE_BASE
+#ifndef AUDIT_NO_JOURNAL
+#ifdef AUDIT_JOURNAL_SMALL
+    AUDIT_JOURNAL_BYTES  = 256                                      ' the logger's record memory: 16 records, too few for one block's commands
+#else
+    AUDIT_JOURNAL_BYTES  = 16_384                                   ' the logger's record memory: 1,024 records of 16 bytes
+#endif
+
+CON ' ---- The Journal's Pins ----
+
+    ' the flash's pins on the P2 Edge module, and the free pin the logger's receiver runs on
+    AUDIT_FLASH_DO      = 58
+    AUDIT_FLASH_DI      = 59
+    AUDIT_FLASH_CLK     = 60
+    AUDIT_FLASH_CS      = 61
+    AUDIT_RECEIVER_PIN  = 57                                        ' 2 from DI and 3 from CLK: within its input selectors' reach of both
+    AUDIT_LOG_PROTOCOL  = 2                                         ' the logger's protocol number for a flash's bus
+#ifdef AUDIT_JOURNAL_DEAD_RECEIVER
+    AUDIT_CLOCK_PAD     = 56                                        ' the receiver's clock pad, 1 from it, no bus signal's pin, held low: no edge reaches it
+#else
+    AUDIT_CLOCK_PAD     = AUDIT_FLASH_CLK                           ' the receiver is clocked by the flash's clock
+#endif
+#endif
 
 OBJ ' the objects come before the constants below: FlexSpin reads fsck.NO_RULE in a CON only after its OBJ
     flash       : "flash_fs" | MAX_FILES_OPEN = AUDIT_FILES_OPEN, FIRST_BLOCK = AUDIT_FIRST_BLOCK, LAST_BLOCK = AUDIT_LAST_BLOCK, HANDLE_BASE = AUDIT_HANDLE_BASE
     fsck        : "flash_fs_fsck_utility" | MAX_FLASH_BUFFERS = AUDIT_FILES_OPEN, FS_FIRST_BLOCK = AUDIT_FIRST_BLOCK, FS_LAST_BLOCK = AUDIT_LAST_BLOCK, FS_HANDLE_BASE = AUDIT_HANDLE_BASE
+#ifndef AUDIT_NO_JOURNAL
+    journal     : "isp_bus_monitor" | LOG_PROTOCOL = AUDIT_LOG_PROTOCOL, LOG_RX = AUDIT_RECEIVER_PIN, LOG_CLK_PAD = AUDIT_CLOCK_PAD, BUS_CS = AUDIT_FLASH_CS, BUS_SCK = AUDIT_FLASH_CLK, BUS_MOSI = AUDIT_FLASH_DI, BUS_MISO = AUDIT_FLASH_DO, LOG_DEPTH = AUDIT_JOURNAL_BYTES
+
+CON ' ---- The Journal ----
+
+    AUDIT_JOURNAL_OK           = 0                                              ' what a call of the logger's returns when it succeeds
+    AUDIT_JOURNAL_REFUSED      = -301                                           ' beginStatus when the journal's window could not be opened; journalStatus holds the logger's code
+    AUDIT_JOURNAL_NO_STAGE     = -302                                           ' journalStatus when the logger's cog did not take the falls of CS in time
+    AUDIT_JOURNAL_FINISH_MS    = 1_000                                          ' finish()'s longest wait for cog 7
+    AUDIT_JOURNAL_STAGE_MS     = 100                                            ' the longest wait for cog 7 to take the falls of CS
+    AUDIT_JOURNAL_RECORDS      = AUDIT_JOURNAL_BYTES / journal.LOG_REC_BYTES    ' records the record memory holds
+    AUDIT_JOURNAL_MARGIN       = 64                                             ' records kept free of the calls' blocks
+    AUDIT_BLOCK_RECORDS        = 36                                             ' a block's records: write enable and erase, 16 x (write enable, page program), write enable and activation
+    AUDIT_JOURNAL_BLOCKS       = (AUDIT_JOURNAL_RECORDS - AUDIT_JOURNAL_MARGIN) / AUDIT_BLOCK_RECORDS #> AUDIT_ONE_BLOCK
+    ' auditedNew(): a file of more bytes than its blocks hold is written in an audit begun with auditBeginWhole()
+    AUDIT_JOURNAL_WHOLE_BYTES  = FORMAT_HEAD_BYTES + (AUDIT_JOURNAL_BLOCKS - AUDIT_ONE_BLOCK) * FORMAT_BODY_BYTES
+    AUDIT_KNOWN_READ_BLOCK     = 0                                              ' the block whose first long each window reads once (J4)..
+    AUDIT_KNOWN_READ_OFFSET    = 0                                              ' ..at its first byte..
+    AUDIT_KNOWN_READ_LONGS     = 1                                              ' ..one long
+    AUDIT_NO_RECORDS           = 0                                              ' J1, J2, J3: a count that must be zero
+    AUDIT_ONE_READ             = 1                                              ' J4: the reads a window holds at least
+
+    ' A record's fields (the logger's flash record): long 1 [31:28] type, [15:8] flags, [7:0] opcode; long 2 the address
+    AUDIT_RECORD_LONGS         = journal.LOG_REC_BYTES / 4
+    AUDIT_RECORD_KIND_LONG     = 1
+    AUDIT_RECORD_ADDR_LONG     = 2
+    AUDIT_RECORD_TYPE_SHIFT    = 28
+    AUDIT_RECORD_TYPE_MASK     = $F
+    AUDIT_RECORD_FLAGS_SHIFT   = 8
+    AUDIT_RECORD_OPCODE_MASK   = $FF
+    AUDIT_MAP_SHIFT            = 5                                              ' journalMarks: the long of a block is its address >> 5..
+    AUDIT_MAP_BIT_MASK         = 31                                             ' ..and its bit the address & 31
+
+    ' The journal's findings journalFindings() counts, one code each: J1 to J7 are their own numbers
+    AUDIT_CODE_J1              = 1                                              ' records past the record memory
+    AUDIT_CODE_J2              = 2                                              ' LOST records
+    AUDIT_CODE_J3              = 3                                              ' runts
+    AUDIT_CODE_J4              = 4                                              ' the known read not seen
+    AUDIT_CODE_J5              = 5                                              ' an opcode the driver never sends
+    AUDIT_CODE_J6              = 6                                              ' an erase or a page program with no write enable before it
+    AUDIT_CODE_J7              = 7                                              ' an erase or a page program outside the file system
+    AUDIT_CODE_UNEXPECTED      = 8                                              ' a block the journal names that no expectation accounts for
+    AUDIT_CODE_OUTSIDE         = 9                                              ' auditGroupEnd(): a block the journal since the last verdict names
+    AUDIT_CODE_UNJOURNALED     = 10                                             ' auditGroupEnd(): a block changed since the last verdict that no journal names
+    AUDIT_JOURNAL_CODES        = 11                                             ' the counts kept: code 0 is none
+#endif
 
 CON ' ---- Expectations ----
   {Spin2_Doc_CON}
@@ -681,6 +806,17 @@ retakenAddr         LONG    AUDIT_NO_BLOCK                                      
 bRetakenUsed        LONG    FALSE                                               ' R4: TRUE once a check accounted for that block in place of the proof that it is cancelled as it was
 bRetakenWalked      LONG    FALSE                                               ' R4: TRUE once the trimmed file's chain now reached that block
 retakenMoves        LONG    0                                                   ' R4: the moves R3 counts for the block it holds
+#ifndef AUDIT_NO_JOURNAL
+bWindowOpen         LONG    FALSE                                               ' TRUE while the journal's window is open: armed, triggered and taking every fall of CS
+bWholeBegin         LONG    FALSE                                               ' TRUE while auditBeginWhole() runs its begin: no window is opened
+bJournaled          LONG    FALSE                                               ' TRUE when the audit ending was checked from its journal
+bGroupChained       LONG    FALSE                                               ' TRUE while an auditGroupEnd() that found the chain valid runs
+journalStatus       LONG    0                                                   ' the logger's code, or AUDIT_JOURNAL_NO_STAGE, when the window could not be opened; 0 when it was
+journalMarks        LONG    0[fsck.BLOCK_MAP_LONGS]                             ' one bit for each block an erase or a page program of the journal names
+journalRecord       LONG    0[AUDIT_RECORD_LONGS]                               ' one record of the journal, read back
+journalCodeCounts   LONG    0[AUDIT_JOURNAL_CODES]                              ' the findings of each AUDIT_CODE_ of the last auditEnd() or auditGroupEnd()
+forgetAddr          LONG    AUDIT_NO_BLOCK                                      ' testForgetJournalBlock(): the block the next journal read leaves unnamed, or AUDIT_NO_BLOCK
+#endif
 
 expectKinds         LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' each expectation's KIND_ value
 expectModes         LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' its open() mode, for expectOpenWriter()
@@ -707,7 +843,7 @@ faultDigests        LONG    0[AUDIT_MAX_FAULTS]                                 
 faultDigestKept     LONG    0[AUDIT_MAX_FAULTS]                                 ' ..and TRUE once it is kept: the block was read whole
 faultMarks          BYTE    0[AUDIT_MAX_FAULTS]                                 ' AUDIT_MARK_ACCOUNTED once an expectRepair() declares it
 
-DAT  ' ---- Program Helper State ----
+DAT ' ---- Program Helper State ----
 
                         ALIGNL
 stateCount      LONG    0                                           ' violations the state set with beginExpect() must show
@@ -719,7 +855,7 @@ plantErrors     LONG    0                                           ' plants sin
 plantImage      LONG    0[FORMAT_BLOCK_LONGS]                       ' the block a plant is built in
 crcChunk        BYTE    0[AUDIT_CRC_CHUNK]                          ' pattern bytes generated again for patternCrc()
 
-DAT  ' ---- Buffers ----
+DAT ' ---- Buffers ----
 
                         ALIGNL
 blockImage      LONG    0[FORMAT_BLOCK_LONGS]                       ' the block being decoded: a copy of the driver's raw buffer; also the chunk the write helpers write from
@@ -753,6 +889,43 @@ PUB auditBeginFaulted()
 
     beginAudit(TRUE)
 
+#ifndef AUDIT_NO_JOURNAL
+PUB auditBeginWhole()
+'' Start an audit as auditBegin() does, for a call whose commands the journal's record memory cannot
+'' hold: the journal's window is closed, and auditEnd() checks the whole flash with check(). A change
+'' made since the last chain point is then found by that check, as a block no expectation accounts for.
+'' It returns nothing: a check() or snapshot() that fails here is held, and auditEnd() fails on it
+'' -- the next passing verdict opens the window again
+'' -- built with AUDIT_NO_JOURNAL this method is not compiled
+
+    bWholeBegin := TRUE
+    beginAudit(FALSE)
+
+PUB journalFindings(code) : findingCnt
+'' Tell how many findings of one of the journal's checks the last auditEnd() or auditGroupEnd()
+'' counted, so that a self-test can see which check failed an audit
+'' -- built with AUDIT_NO_JOURNAL this method is not compiled
+''
+'' @param code - an AUDIT_CODE_ value
+'' @returns findingCnt - the findings it counted, or 0 for a code outside AUDIT_CODE_J1..AUDIT_CODE_UNJOURNALED
+
+    findingCnt := 0
+    if code >= AUDIT_CODE_J1 and code < AUDIT_JOURNAL_CODES
+        findingCnt := journalCodeCounts[code]
+
+PUB testForgetJournalBlock(blockAddr)
+'' Simulate one frame the logger missed: the next read of the journal, in auditEnd() or in
+'' auditGroupEnd(), leaves the block unnamed after it has named every block, as though the logger had
+'' not seen that block's command; the read then disarms this. For a self-test of the checks that find
+'' a change the journal does not name: check_journaled()'s JOURNAL_MISSED and auditGroupEnd()'s
+'' comparison with the tables of the last verdict
+'' -- built with AUDIT_NO_JOURNAL this method is not compiled
+''
+'' @param blockAddr - the block, or AUDIT_NO_BLOCK to disarm it
+
+    forgetAddr := blockAddr
+
+#endif
 PUB expectRun(offset, length, seed)
 '' Declare a run of a file's bytes: the pattern of a seed at file offsets offset to offset + length - 1.
 '' The next expect call that describes a file's bytes takes every run declared since the one before it
@@ -1006,6 +1179,9 @@ PUB auditEnd() : bPassed | status
 ' @local status - what check() returned
 
     findingCount := 0
+#ifndef AUDIT_NO_JOURNAL
+    longfill(@journalCodeCounts, 0, AUDIT_JOURNAL_CODES)
+#endif
     selfMoves := 0
     retakenAddr := AUDIT_NO_BLOCK
     bMapsNow := FALSE
@@ -1013,12 +1189,26 @@ PUB auditEnd() : bPassed | status
     reportSteer()
     if bAuditOpen == FALSE
         noteFinding(@"auditEnd() with no auditBegin() before it", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
+#ifndef AUDIT_NO_JOURNAL
+    elseif beginStatus == AUDIT_JOURNAL_REFUSED
+        noteValue(@"the begin could not open the journal's window: the logger's code", AUDIT_NO_BLOCK, AUDIT_NO_NAME, journalStatus, AUDIT_JOURNAL_OK)
+#endif
     elseif beginStatus <> flash.SUCCESS
         noteValue(@"the begin could not check or snapshot the flash", AUDIT_NO_BLOCK, AUDIT_NO_NAME, beginStatus, flash.SUCCESS)
     elseif beginViolations <> AUDIT_NO_VIOLATIONS and bFaulted == FALSE and bDamageDeclared == FALSE
         noteValue(@"the flash broke a rule at auditBegin(): violations", AUDIT_NO_BLOCK, AUDIT_NO_NAME, beginViolations, AUDIT_NO_VIOLATIONS)
     else
+#ifndef AUDIT_NO_JOURNAL
+        bJournaled := FALSE
+        if bWindowOpen                                  ' the journal names the blocks to read; any other entry is the snapshot's
+            bJournaled := takeJournal()
+        if bJournaled
+            status := fsck.check_journaled(@snapshotImage, @journalMarks)
+        else
+            status := fsck.check()
+#else
         status := fsck.check()
+#endif
         if status <> flash.SUCCESS
             noteValue(@"check() after the operation could not read the flash", AUDIT_NO_BLOCK, AUDIT_NO_NAME, status, flash.SUCCESS)
         else
@@ -1030,11 +1220,18 @@ PUB auditEnd() : bPassed | status
             checkExpectations()
             reportForks()
             reportUnaccounted()
+#ifndef AUDIT_NO_JOURNAL
+            if bJournaled
+                reportJournaled()
+#endif
     bPassed := findingCount == 0
     showVerdict(@"auditEnd()", bPassed)
     bChainValid := FALSE
     if bPassed and bDamageDeclared == FALSE             ' a flash left damaged makes no chain: the next begin scans and finds the damage
         makeChain()                                     ' the tables of the check just made: the flash as the operation left it
+#ifndef AUDIT_NO_JOURNAL
+    chainWindow()
+#endif
     bAuditOpen := FALSE
     bBeginChained := FALSE
     bFaulted := FALSE
@@ -1061,9 +1258,16 @@ PUB auditGroupEnd() : bPassed | status, digestBefore, bCanMount
 ' @local bCanMount - what can_mount() returned
 
     findingCount := 0
+#ifndef AUDIT_NO_JOURNAL
+    longfill(@journalCodeCounts, 0, AUDIT_JOURNAL_CODES)
+    bGroupChained := bChainValid and bAuditOpen == FALSE                        ' the snapshot holds the tables of the last passing verdict
+#endif
     bChainValid := FALSE
     contextText := @"auditGroupEnd()"
     reportSteer()
+#ifndef AUDIT_NO_JOURNAL
+    groupJournal()
+#endif
     if bAuditOpen
         noteFinding(@"called with an audit open: auditEnd() comes first", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
     else
@@ -1074,6 +1278,10 @@ PUB auditGroupEnd() : bPassed | status, digestBefore, bCanMount
             reportViolations()
             if flash.mounted()                                                  ' the tables as the calls of the group left them, before a mount() rebuilds them
                 compareDriverTables(@"the driver's tables before unmount(), against the checker's block table")
+#ifndef AUDIT_NO_JOURNAL
+            if bGroupChained                                                    ' before snapshot() writes over the chain's tables
+                reportUnjournaled()
+#endif
             digestBefore := fsck.flash_digest()
             status := fsck.snapshot(@snapshotImage)
             if status <> flash.SUCCESS                                          ' with no snapshot, the blocks a mount() changed cannot be named
@@ -1101,6 +1309,10 @@ PUB auditGroupEnd() : bPassed | status, digestBefore, bCanMount
     showVerdict(@"auditGroupEnd()", bPassed)
     if bPassed
         makeChain()                                                             ' the tables of the last check_full(), after the remount
+#ifndef AUDIT_NO_JOURNAL
+    bGroupChained := FALSE
+    chainWindow()
+#endif
 
 PUB auditTables() : bPassed
 '' Check the driver's tables in RAM against the flash, without reading the flash again: each block on a
@@ -1149,6 +1361,9 @@ PUB auditFormatted() : bPassed | status, blockAddr, bExact
     bExact := bChainValid and bAuditOpen == FALSE
     findingCount := 0
     bChainValid := FALSE
+#ifndef AUDIT_NO_JOURNAL
+    closeWindow()                                       ' a format() of a full flash is more cancels than the record memory holds: its proof reads the flash
+#endif
     contextText := @"auditFormatted()"
     if bAuditOpen
         noteFinding(@"called with an audit open: auditEnd() comes first", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
@@ -1171,6 +1386,9 @@ PUB auditFormatted() : bPassed | status, blockAddr, bExact
     showVerdict(bExact ? @"auditFormatted(), exactly and only against the tables of the last audit," : @"auditFormatted(), of the flash alone with no tables of an audit before the format,", bPassed)
     if bPassed
         makeChain()                                     ' the tables of the check just made: the flash as format() left it
+#ifndef AUDIT_NO_JOURNAL
+    chainWindow()
+#endif
 
 PUB snapshotBuffer() : pSnapshot
 '' Return the address of this object's snapshot buffer, fsck.SNAPSHOT_SIZE bytes, so that a program
@@ -1186,8 +1404,12 @@ PUB auditForget()
 '' Drop the chain, so that the next auditBegin() scans the flash. A program calls it after it changes
 '' the flash outside any audit by anything but this object's write helpers: setup writes it does not
 '' audit, raw plants, a format() it does not prove with auditFormatted(), a mount() that repairs
+'' -- the journal's window is closed with the chain, and its records discarded
 
     bChainValid := FALSE
+#ifndef AUDIT_NO_JOURNAL
+    closeWindow()
+#endif
 
 PUB patternByte(offset, seed) : byteValue
 '' Return the byte the suite's generator gives at a file offset for a seed: every write the audit
@@ -1925,7 +2147,14 @@ PRI auditedNew(pName, byteCount, seed, bCircular) : bWritten | handle, bBytes, b
 ' @local bBytes - TRUE when the bytes were written and the file closed
 ' @local bEnd - what auditEnd() returned
 
+#ifndef AUDIT_NO_JOURNAL
+    if byteCount > AUDIT_JOURNAL_WHOLE_BYTES            ' more blocks than the journal's record memory holds the commands of
+        auditBeginWhole()
+    else
+        auditBegin()
+#else
     auditBegin()
+#endif
     if bCircular
         handle := flash.open_circular(pName, flash.FILEMODE_APPEND, byteCount)
         bBytes := writeAndClose(handle, 0, byteCount, seed, TRUE)
@@ -1972,6 +2201,10 @@ PRI beginAudit(bFaultedMode) | status
     beginViolations := AUDIT_NO_VIOLATIONS
     beginFileCount := 0
     bBeginChained := bChainValid and bFaultedMode == FALSE and bAuditOpen == FALSE
+#ifndef AUDIT_NO_JOURNAL
+    if bWholeBegin or bBeginChained == FALSE            ' a chained begin keeps the window the chain point opened
+        closeWindow()
+#endif
     if bBeginChained
         beginFileCount := chainFileCount                ' the end that made the chain passed: it found no violation
         status := flash.SUCCESS
@@ -1987,6 +2220,13 @@ PRI beginAudit(bFaultedMode) | status
                 showBeginViolations()                   ' shown, not counted: auditEnd() judges them
                 recordFaults(FALSE)                     ' for expectDamaged() to declare
             status := fsck.snapshot(@snapshotImage)
+#ifndef AUDIT_NO_JOURNAL
+        if status == flash.SUCCESS and bWholeBegin == FALSE
+            openWindow()                                ' after the scan: its reads are counted, and no block is named
+            if bWindowOpen == FALSE
+                status := AUDIT_JOURNAL_REFUSED
+    bWholeBegin := FALSE
+#endif
     bChainValid := FALSE                                ' the audit now open takes the chain; its passing end makes the next
     beginStatus := status
     bAuditOpen := TRUE
@@ -2002,7 +2242,207 @@ PRI dropChainOutsideAudit()
 
     if bAuditOpen == FALSE
         bChainValid := FALSE
+#ifndef AUDIT_NO_JOURNAL
+        closeWindow()
+#endif
 
+#ifndef AUDIT_NO_JOURNAL
+PRI openWindow() | status, startMs, stageNow
+' Open the journal's window: arm the logger on cog 7, trigger it, and wait until its cog takes every fall of CS. A window still open is closed first. A refusal leaves the window closed, with the logger's code, or AUDIT_JOURNAL_NO_STAGE, in journalStatus.
+
+' Local Variables:
+' @local status - what the last call of the logger's returned, or AUDIT_JOURNAL_NO_STAGE
+' @local startMs - getms() as the wait began
+' @local stageNow - the logger's stage as last read
+
+    closeWindow()
+#ifdef AUDIT_JOURNAL_DEAD_RECEIVER
+    pinlow(AUDIT_CLOCK_PAD)                             ' the receiver's clock pad held low: no edge reaches the receiver
+#endif
+    status := journal.arm(journal.TRIG_CALLER, 0)
+    if status == AUDIT_JOURNAL_OK
+        status := journal.trigger()
+    if status == AUDIT_JOURNAL_OK
+        startMs := getms()
+        repeat
+            stageNow := journal.stage()
+            if stageNow == journal.STAGE_LOG_WAIT or stageNow == journal.STAGE_LOG_RUN or getms() - startMs >= AUDIT_JOURNAL_STAGE_MS
+                quit
+        if stageNow <> journal.STAGE_LOG_WAIT and stageNow <> journal.STAGE_LOG_RUN
+            status := AUDIT_JOURNAL_NO_STAGE
+    journalStatus := status
+    if status == AUDIT_JOURNAL_OK
+        bWindowOpen := TRUE
+    else
+        DEBUG("  audit: the journal's window could not be opened: code ", sdec_(status))
+        stopJournal()
+
+PRI closeWindow()
+' Close the journal's window and discard its records; nothing when no window is open.
+
+    if bWindowOpen
+        bWindowOpen := FALSE
+        stopJournal()
+
+PRI stopJournal()
+' Give back cog 7 and the logger's lock, from any state of the logger, and show a refusal.
+
+    if journal.stop() <> AUDIT_JOURNAL_OK
+        DEBUG("  audit: the logger's stop() was refused")
+
+PRI chainWindow()
+' At a verdict: close the window that ran, and open one when the verdict made the chain, so that the chain holds only while a window is open. A window that cannot be opened drops the chain: the next begin scans, and its own open fails that audit.
+
+    closeWindow()
+    if bChainValid
+        openWindow()
+        if bWindowOpen == FALSE
+            bChainValid := FALSE
+
+PRI takeJournal() : bTrusted | status, knownLong, recIdx, recordLong, recordType, opcode, flashBlock, bEnabled
+' Close the journal's window and read it, each check that fails a finding: one known read of block 0's first long, then freeze() and finish(); J1 to J7; and the bit of journalMarks of each block an erase or a page program names. Then stop() gives back cog 7 and the lock.
+
+' @returns bTrusted - TRUE when the journal names every block a command erased or programmed: it was read, and J1 to J4 hold
+
+' Local Variables:
+' @local status - what the last call returned
+' @local knownLong - the long the known read reads
+' @local recIdx - the record taken
+' @local recordLong - its long 1: type, flags and opcode
+' @local recordType - its type
+' @local opcode - its opcode
+' @local flashBlock - the 4 KB block of the flash its address lies in, then the block of the file system
+' @local bEnabled - TRUE when the record before it, TIME records aside, is a write enable
+
+    contextText := @"the journal of the bus"
+    bTrusted := FALSE
+    longfill(@journalMarks, 0, fsck.BLOCK_MAP_LONGS)
+    status := flash.raw_read_longs(AUDIT_KNOWN_READ_BLOCK, AUDIT_KNOWN_READ_OFFSET, @knownLong, AUDIT_KNOWN_READ_LONGS)
+    if status <> flash.SUCCESS
+        noteValue(@"the window's known read: raw_read_longs() of block 0", AUDIT_KNOWN_READ_BLOCK, AUDIT_NO_NAME, status, flash.SUCCESS)
+    bWindowOpen := FALSE
+    status := journal.freeze()
+    if status == AUDIT_JOURNAL_OK
+        status := journal.finish(AUDIT_JOURNAL_FINISH_MS)
+    if status <> AUDIT_JOURNAL_OK
+        noteValue(@"the logger's freeze() and finish(): the journal could not be read", AUDIT_NO_BLOCK, AUDIT_NO_NAME, status, AUDIT_JOURNAL_OK)
+    else
+        bTrusted := TRUE
+        if journal.overflow() <> AUDIT_NO_RECORDS
+            noteValue(@"J1: records past the record memory", AUDIT_NO_BLOCK, AUDIT_NO_NAME, journal.overflow(), AUDIT_NO_RECORDS)
+            journalCodeCounts[AUDIT_CODE_J1]++
+            bTrusted := FALSE
+        if journal.losts() <> AUDIT_NO_RECORDS
+            noteValue(@"J2: transactions cut short or carrying bytes past their command (LOST records)", AUDIT_NO_BLOCK, AUDIT_NO_NAME, journal.losts(), AUDIT_NO_RECORDS)
+            journalCodeCounts[AUDIT_CODE_J2]++
+            bTrusted := FALSE
+        if journal.runts() <> AUDIT_NO_RECORDS
+            noteValue(@"J3: falls of CS with no complete byte: the receiver decodes nothing", AUDIT_NO_BLOCK, AUDIT_NO_NAME, journal.runts(), AUDIT_NO_RECORDS)
+            journalCodeCounts[AUDIT_CODE_J3]++
+            bTrusted := FALSE
+        if journal.flashReads() < AUDIT_ONE_READ
+            noteValue(@"J4: reads decoded: the window's known read was not seen", AUDIT_NO_BLOCK, AUDIT_NO_NAME, journal.flashReads(), AUDIT_ONE_READ)
+            journalCodeCounts[AUDIT_CODE_J4]++
+            bTrusted := FALSE
+        bEnabled := FALSE
+        recIdx := -1
+        repeat while ++recIdx < journal.records()
+            status := journal.record(recIdx, @journalRecord)
+            if status <> AUDIT_JOURNAL_OK
+                noteValue(@"the logger's record()", AUDIT_NO_BLOCK, AUDIT_NO_NAME, status, AUDIT_JOURNAL_OK)
+                bTrusted := FALSE
+                quit
+            recordLong := journalRecord[AUDIT_RECORD_KIND_LONG]
+            recordType := (recordLong >> AUDIT_RECORD_TYPE_SHIFT) & AUDIT_RECORD_TYPE_MASK
+            opcode := recordLong & AUDIT_RECORD_OPCODE_MASK
+            if recordType == journal.LOG_T_TIME
+                next                                                            ' a wrap of the system counter: no command
+            if recordType == journal.LOG_T_CMD and (recordLong >> AUDIT_RECORD_FLAGS_SHIFT) & journal.FL_F_UNKNOWN
+                noteFinding(@"J5: a command of an opcode the driver never sends", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
+                journalCodeCounts[AUDIT_CODE_J5]++
+                if findingCount <= AUDIT_FINDINGS_SHOWN
+                    DEBUG("    opcode $", uhex_byte_(opcode))
+                bEnabled := FALSE
+            elseif recordType == journal.LOG_T_CMD and opcode == journal.FL_OP_WREN
+                bEnabled := TRUE
+            elseif recordType == journal.LOG_T_CMD and (opcode == journal.FL_OP_PROGRAM or opcode == journal.FL_OP_ERASE)
+                flashBlock := journalRecord[AUDIT_RECORD_ADDR_LONG] / flash.BLOCK_SIZE
+                if bEnabled == FALSE
+                    noteValue(@"J6: an erase or a page program with no write enable before it: its opcode", AUDIT_NO_BLOCK, AUDIT_NO_NAME, opcode, journal.FL_OP_WREN)
+                    journalCodeCounts[AUDIT_CODE_J6]++
+                bEnabled := FALSE
+                if flashBlock < flash.FIRST_BLOCK
+                    noteValue(@"J7: an erase or a page program into the boot image: its 4 KB block of the flash", AUDIT_NO_BLOCK, AUDIT_NO_NAME, flashBlock, flash.FIRST_BLOCK)
+                    journalCodeCounts[AUDIT_CODE_J7]++
+                elseif flashBlock > flash.FIRST_BLOCK + flash.BLOCKS - 1        ' no self-test sends one: with the file system's last block at the flash's last, no 24-bit address lies past it
+                    noteValue(@"J7: an erase or a page program past the file system: its 4 KB block of the flash", AUDIT_NO_BLOCK, AUDIT_NO_NAME, flashBlock, flash.FIRST_BLOCK + flash.BLOCKS - 1)
+                    journalCodeCounts[AUDIT_CODE_J7]++
+                else
+                    flashBlock -= flash.FIRST_BLOCK
+                    journalMarks[flashBlock >> AUDIT_MAP_SHIFT] |= 1 << (flashBlock & AUDIT_MAP_BIT_MASK)
+            else
+                bEnabled := FALSE                                               ' a LOST record, or a command of another opcode
+    if forgetAddr >= 0 and forgetAddr < flash.BLOCKS                            ' testForgetJournalBlock(): the frame of one block is taken as missed
+        journalMarks[forgetAddr >> AUDIT_MAP_SHIFT] &= !(1 << (forgetAddr & AUDIT_MAP_BIT_MASK))
+    forgetAddr := AUDIT_NO_BLOCK
+    stopJournal()
+
+PRI isJournaled(blockAddr) : bNamed
+' Tell whether an erase or a page program of the journal last read names a block.
+
+' @param blockAddr - the block
+' @returns bNamed - TRUE when its bit of journalMarks is set
+
+    bNamed := (journalMarks[blockAddr >> AUDIT_MAP_SHIFT] & (1 << (blockAddr & AUDIT_MAP_BIT_MASK))) <> 0
+
+PRI reportJournaled() | blockAddr, bFailing
+' The two-way findings of a journaled audit. A block a command erased or programmed that no expectation accounts for is a finding, whether or not its bytes changed. When the audit fails, each block an expectation accounts for that no command named is shown with a note: its entry is the snapshot's, so the proof that needed it changed failed on it.
+
+' Local Variables:
+' @local blockAddr - the block taken
+' @local bFailing - TRUE when the audit had a finding before these
+
+    contextText := @"the journal of the bus"
+    bFailing := findingCount > 0
+    repeat flash.BLOCKS with blockAddr
+        if isJournaled(blockAddr)
+            if accountedMarks[blockAddr] == AUDIT_MARK_NONE
+                noteFinding(@"a command erased or programmed the block, and no expectation accounts for it", blockAddr, headNameAt(blockAddr))
+                journalCodeCounts[AUDIT_CODE_UNEXPECTED]++
+        elseif bFailing and accountedMarks[blockAddr] == AUDIT_MARK_ACCOUNTED and findingCount <= AUDIT_FINDINGS_SHOWN
+            DEBUG("    note: an expectation accounts for block ", uhex_word_(blockAddr), ", and no command erased or programmed it: its entry is the snapshot's")
+
+PRI groupJournal() | blockAddr
+' At a group end whose chain is valid, read the window the last verdict opened: each block an erase or a page program names there was changed outside any audit. Otherwise close the window.
+
+' Local Variables:
+' @local blockAddr - the block taken
+
+    if bGroupChained and bWindowOpen
+        if takeJournal() == FALSE
+            DEBUG("    note: the journal since the last verdict is not whole: the comparison with that verdict's tables still runs")
+        contextText := @"auditGroupEnd(): the journal since the last verdict"
+        repeat flash.BLOCKS with blockAddr
+            if isJournaled(blockAddr)
+                noteFinding(@"a command erased or programmed the block after the last verdict, outside any audit", blockAddr, headNameAt(blockAddr))
+                journalCodeCounts[AUDIT_CODE_OUTSIDE]++
+    else
+        closeWindow()
+        longfill(@journalMarks, 0, fsck.BLOCK_MAP_LONGS)                        ' no journal of the group: reportUnjournaled() leaves out no block
+
+PRI reportUnjournaled() | blockAddr
+' At a group end whose chain was valid, compare the first check_full() with the chain's snapshot: every passing verdict left the blocks its journal named in that snapshot, so a block that differs, and that the journal since the last verdict does not name (groupJournal() reported those), was changed with no journal naming it. A program into the body of an erased or a cancelled block is not seen: block_differs() leaves out the full tier's digests against a snapshot of check().
+
+' Local Variables:
+' @local blockAddr - the block taken
+
+    contextText := @"auditGroupEnd(): against the tables of the last verdict"
+    repeat flash.BLOCKS with blockAddr
+        if fsck.block_differs(@snapshotImage, blockAddr) and isJournaled(blockAddr) == FALSE
+            noteChange(@"a block changed since the last verdict, and no journal named it", blockAddr)
+            journalCodeCounts[AUDIT_CODE_UNJOURNALED]++
+
+#endif
 PRI recordFaults(bShow) | entryIdx, rule, blockAddr, blockId, groupAddr, pBlock
 ' Record each violation the begin's check() found, for expectRepair() or expectDamaged() to declare, and show each when asked: a faulted begin shows them here, any other begin through showBeginViolations(). At a begin that is not faulted the block each names is read whole and the CRC of all its bytes kept, for expectDamaged() to prove the block unchanged.
 
