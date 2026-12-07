@@ -100,7 +100,7 @@ Every call reports its error, the open modes behave as documented, and `read()` 
 - `mount()` assumes no block ID is held by more than two blocks
 - Wear-leveling copies a block without first checking its CRC, so a bit error in that block survives the move
 - Every call that reaches the flash drives pins 58 to 61 without checking whether another user, such as an SD card, holds them
-- Only a 320 MHz system clock is regression-tested; the SPI timing holds up to 350 MHz
+- Only a 320 MHz system clock has been verified; the SPI timing is designed for clocks up to 350 MHz
 
 ## Earlier releases
 
