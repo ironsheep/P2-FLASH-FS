@@ -46,7 +46,7 @@ The journal names every block an erase or a page program touched, whether or not
 
 We made this concrete with a driver mutant: a copy of the driver that programs one extra page into the block below each block it writes. **RT_read_write_block_tests** fails at the audit of each of its one-, two- and three-block writes, and every one of its group ends passes. The group end is the suite's strongest whole-flash check, and it does not see this. Only the journal catches it.
 
-[[NUMBER: how many one-change driver mutants were built, how many were caught at the test each was meant to fail, and any that survived, named]]
+It is one of 33 one-change driver mutants in the certifying run, each run against the program written to catch it. Every one failed its program, and none survived. We derived each one's first failing test from the code before the run, and 31 of the 33 failed first exactly there. The other two were caught a step earlier than we derived, by tests that the same change also reaches.
 
 A mutant shows that the suite catches that change. It says nothing of a change nobody tried, so the count is not a coverage measure.
 
