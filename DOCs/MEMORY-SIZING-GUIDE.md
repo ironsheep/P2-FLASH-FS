@@ -7,7 +7,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 On this page you'll learn how to work out how much hub RAM the **flash_fs** driver consumes - the method table, the DAT buffers, the bytecodes and the total runtime footprint - using the pnut-ts compiler's `-m` (map) and `-l` (listing) output files.
 
-- **Compiler**: pnut-ts v1.55.12 (every figure below was measured with it)
+- **Compiler**: pnut-ts v1.55.13 (every figure below was measured with it)
 - **Driver**: flash\_fs v2.2.0
 
 ---
@@ -76,7 +76,7 @@ pnut-ts -m -l flash_fs.spin2
 This produces:
 - **flash_fs.map** - memory map (primary sizing tool)
 - **flash_fs.lst** - symbol listing
-- **flash_fs.bin** - binary (39,876 bytes including the ~6 KB P2 loader stub)
+- **flash_fs.bin** - binary (40,740 bytes including the ~6 KB P2 loader stub)
 
 ### Compiling a Program That Uses flash\_fs
 
@@ -102,13 +102,13 @@ Compiling **flash_fs.spin2** standalone with `-m` produces a map file showing th
 
   The top object became 1 instance, built from 1 image; no image is shared.
 
-  Code/DAT bytes  33596
+  Code/DAT bytes  34460
   VAR bytes           8
-  Total bytes     33604
+  Total bytes     34468
   Hub base        $01888
 ```
 
-The driver consumes **33,604 bytes** of hub RAM in total: 33,596 bytes of code/data (in the binary) plus 8 bytes of VAR (allocated at load time). The image itself is 33,595 bytes; the code/data figure is the image rounded up to a whole number of longs.
+The driver consumes **34,468 bytes** of hub RAM in total: 34,460 bytes of code/data (in the binary) plus 8 bytes of VAR (allocated at load time). The image itself is 34,460 bytes; the code/data figure is the image rounded up to a whole number of longs, and here the image is already a whole number of longs.
 
 ### Memory Layout
 
@@ -118,32 +118,32 @@ The driver consumes **33,604 bytes** of hub RAM in total: 33,596 bytes of code/d
   Images
   Range           Size  Image  Source          Instances
   -------------  -----  -----  --------------  ---------
-  $00000-$0833A  33595  #1     flash_fs.spin2  (top)
+  $00000-$0869B  34460  #1     flash_fs.spin2  (top)
 
   VAR blocks
   Range          Size  Image  Instance
   -------------  ----  -----  --------
-  $0833C-$08343     8  #1     (top)
+  $0869C-$086A3     8  #1     (top)
 ```
 
 ### Object Details: Methods
 
-The map lists all 107 methods with their offsets:
+The map lists all 116 methods with their offsets:
 
 ```text
   Methods
   Name                          Offset   Address
   ----------------------------  -------  -------
-  NULL                          +$05088  $05088
-  VERSION                       +$0508A  $0508A
-  SERIAL_NUMBER                 +$05099  $05099
-  FORMAT                        +$050F3  $050F3
-  MOUNT                         +$05182  $05182
+  NULL                          +$050AC  $050AC
+  VERSION                       +$050AE  $050AE
+  SERIAL_NUMBER                 +$050BD  $050BD
+  FORMAT                        +$05117  $05117
+  MOUNT                         +$0519C  $0519C
   ...
-  FLASH_RECEIVE                 +$082F7  $082F7
+  FLASH_RECEIVE                 +$08658  $08658
 ```
 
-The first 35 methods (`NULL` to `STRING_FOR_ERROR`) are the public API. The remaining 72 are private implementation methods.
+The first 36 methods (`NULL` to `STRING_FOR_ERROR`) are the public API. The remaining 80 are private implementation methods.
 
 ### Object Details: DAT
 
@@ -153,19 +153,19 @@ Each DAT variable shows its type, name and offset within the object:
   DAT
   Type  Name                Offset   Address
   ----  ------------------  -------  -------
-  LONG  ERRORCODE           +$001B0  $001B0
-  LONG  FSLOCK              +$001D0  $001D0
+  LONG  ERRORCODE           +$001D4  $001D4
+  LONG  FSLOCK              +$001F4  $001F4
   ...
-  BYTE  HBLOCKBUFF          +$0207C  $0207C
-  BYTE  TMPBLOCKBUFFER      +$0407C  $0407C
+  BYTE  HBLOCKBUFF          +$020A0  $020A0
+  BYTE  TMPBLOCKBUFFER      +$040A0  $040A0
 ```
 
 To calculate the size of a DAT variable, subtract its offset from the next variable's offset:
 
 ```text
-HBLOCKBUFF      at +$0207C
-TMPBLOCKBUFFER  at +$0407C
-  => HBLOCKBUFF size = $0407C - $0207C = $2000 = 8,192 bytes (2 handles x 4,096 bytes)
+HBLOCKBUFF      at +$020A0
+TMPBLOCKBUFFER  at +$040A0
+  => HBLOCKBUFF size = $040A0 - $020A0 = $2000 = 8,192 bytes (2 handles x 4,096 bytes)
 ```
 
 ---
@@ -176,14 +176,14 @@ The DAT section is the dominant consumer of the driver's memory. Using the map f
 
 ### Region Overview
 
-The 33,595-byte image breaks down into three regions:
+The 34,460-byte image breaks down into three regions:
 
 | Region | Size | % of Image |
 |---|---|---|
-| Method table (108 entries x 4 B: one per method, 107, and one more) | 432 B | 1.3% |
-| DAT section (static data) | 20,184 B | 60.1% |
-| Bytecodes (compiled methods) | 12,979 B | 38.6% |
-| **Total** | **33,595 B** | **100%** |
+| Method table (117 entries x 4 B: one per method, 116, and one more) | 468 B | 1.4% |
+| DAT section (static data) | 20,184 B | 58.6% |
+| Bytecodes (compiled methods) | 13,808 B | 40.1% |
+| **Total** | **34,460 B** | **100%** |
 
 ### DAT Variables by Category
 
@@ -285,15 +285,15 @@ The `MAX_FILES_OPEN` constant (default: 2) controls how many files can be open s
 
 | MAX\_FILES\_OPEN | Handle Buffers | Handle State | DAT Delta | Total Code/Data |
 |---|---|---|---|---|
-| 1 | 4,224 B | 40 B | -4,324 B | 29,271 B |
-| 2 (default) | 8,448 B | 80 B | baseline | 33,595 B |
-| 3 | 12,672 B | 120 B | +4,264 B | 37,859 B |
-| 4 | 16,896 B | 160 B | +8,528 B | 42,123 B |
-| 6 | 25,344 B | 240 B | +17,056 B | 50,651 B |
+| 1 | 4,224 B | 40 B | -4,337 B | 30,123 B |
+| 2 (default) | 8,448 B | 80 B | baseline | 34,460 B |
+| 3 | 12,672 B | 120 B | +4,264 B | 38,724 B |
+| 4 | 16,896 B | 160 B | +8,528 B | 42,988 B |
+| 6 | 25,344 B | 240 B | +17,056 B | 51,516 B |
 
-Each row is a compiled map of **flash_fs.spin2** (pnut-ts v1.55.12, `-m`) in a top-level object that declares the driver with `MAX_FILES_OPEN` set to that value on its OBJ line, the same way as the driver figure in [Section 3](#3-driver-standalone-reading-the-map-file).
+Each row is a compiled map of **flash_fs.spin2** (pnut-ts v1.55.13, `-m`) in a top-level object that declares the driver with `MAX_FILES_OPEN` set to that value on its OBJ line, the same way as the driver figure in [Section 3](#3-driver-standalone-reading-the-map-file).
 
-**NOTE:** *The one-handle image is 60 bytes smaller than the 4,264-byte step predicts, so the DAT delta at 1 handle is the measured 4,324.*
+**NOTE:** *The one-handle image is 73 bytes smaller than the 4,264-byte step predicts, so the DAT delta at 1 handle is the measured 4,337.*
 
 The block translation tables and temporary buffer are not affected by `MAX_FILES_OPEN` - they remain at 7,452 B and 4,096 B respectively regardless of handle count.
 
@@ -323,13 +323,13 @@ When **flash_fs** is included as a child object in a program, the map file shows
   Range           Size  Image  Source               Instances
   -------------  -----  -----  -------------------  ---------
   $00000-$001EA    491  #1     flash_fs_demo.spin2  (top)
-  $001EC-$08526  33595  #2     flash_fs.spin2       FLASH
+  $001EC-$08887  34460  #2     flash_fs.spin2       FLASH
 
   VAR blocks
   Range          Size  Image  Instance
   -------------  ----  -----  --------
-  $08528-$0852B     4  #1     (top)
-  $0852C-$08533     8  #2     FLASH
+  $08888-$0888B     4  #1     (top)
+  $0888C-$08893     8  #2     FLASH
 ```
 
 ### Per-Object Breakdown
@@ -337,12 +337,12 @@ When **flash_fs** is included as a child object in a program, the map file shows
 | Object | Code/Data | % of Total | Purpose |
 |---|---|---|---|
 | flash\_fs\_demo (top-level) | 491 B | 1.4% | Demo application logic |
-| flash\_fs (driver) | 33,595 B | 98.6% | Flash filesystem driver |
-| **Total** | **34,088 B** | **100%** | (includes 2 bytes of alignment padding) |
+| flash\_fs (driver) | 34,460 B | 98.6% | Flash filesystem driver |
+| **Total** | **34,952 B** | **100%** | (includes 1 byte of alignment padding) |
 
 The driver dominates at 98.6% of code/data. The demo application adds only 491 bytes of its own code. VAR is 12 bytes in total (4 bytes for the demo and 8 for the driver).
 
-The binary file is 40,368 bytes (34,088 code/data plus the ~6 KB P2 loader stub).
+The binary file is 41,232 bytes (34,952 code/data plus the ~6 KB P2 loader stub).
 
 ---
 
@@ -367,16 +367,16 @@ The **flash_fs** driver itself does not launch any additional cogs - it runs ent
 For the **flash_fs_demo** program:
 
 ```text
-Code/Data:           34,088 bytes   (from map: Code/DAT bytes)
+Code/Data:           34,952 bytes   (from map: Code/DAT bytes)
 VAR:                     12 bytes   (from map: VAR bytes)
                     ---------
-Program Total:       34,100 bytes
+Program Total:       34,964 bytes
 
 P2 Hub RAM:         524,288 bytes   (512 KB)
-Available:          490,188 bytes   (for main cog stack + other uses)
+Available:          489,324 bytes   (for main cog stack + other uses)
 ```
 
-The demo program takes 34,100 of the 524,288 bytes (6.5%). Even with `MAX_FILES_OPEN` set to 6 (50,651 bytes for the driver alone), the total program would consume under 10% of hub RAM.
+The demo program takes 34,964 of the 524,288 bytes (6.7%). Even with `MAX_FILES_OPEN` set to 6 (51,516 bytes for the driver alone), the total program would consume under 10% of hub RAM.
 
 ---
 
@@ -393,26 +393,26 @@ pnut-ts -m flash_fs.spin2
 ```
 
 Record from the SUMMARY:
-- Total code/data size (33,596 bytes at default settings)
-- Method count (107)
+- Total code/data size (34,460 bytes at default settings)
+- Method count (116)
 - VAR size (8 bytes)
 
 ### Step 2: Extract Region Sizes from the Map
 
 Open the map file and identify the three regions:
 
-- **Method table**: from `$00000` to the first DAT variable's offset (`$001B0`) = 432 bytes, which is 108 long entries: one for each of the 107 methods the map lists and one more
-- **DAT section**: from the first DAT variable (`ERRORCODE`) to the first method (`NULL`, `$05088`) = 20,184 bytes
-- **Bytecodes**: image size (33,595 bytes) minus method table minus DAT = 12,979 bytes
+- **Method table**: from `$00000` to the first DAT variable's offset (`$001D4`) = 468 bytes, which is 117 long entries: one for each of the 116 methods the map lists and one more
+- **DAT section**: from the first DAT variable (`ERRORCODE`) to the first method (`NULL`, `$050AC`) = 20,184 bytes
+- **Bytecodes**: image size (34,460 bytes) minus method table minus DAT = 13,808 bytes
 
 ### Step 3: Itemize the DAT Section
 
 Walk the DAT variables in the map file. For each variable, compute its size by subtracting its offset from the next variable's offset:
 
 ```text
-IDTOBLOCKS      +$00210
-IDTOBLOCK       +$01950
-  => IDTOBLOCKS is $01950 - $00210 = $1740 = 5,952 bytes
+IDTOBLOCKS      +$00234
+IDTOBLOCK       +$01974
+  => IDTOBLOCKS is $01974 - $00234 = $1740 = 5,952 bytes
 ```
 
 Group variables into logical categories (translation tables, handle buffers, state) and total each category. See [Section 4](#4-dat-section-breakdown) for the complete breakdown.
@@ -480,13 +480,13 @@ Available RAM       = 524,288 - Runtime Hub RAM
 
 | Metric | Value |
 |---|---|
-| Code/Data (standalone) | 33,596 B |
-| Methods | 107 (35 public + 72 private) |
+| Code/Data (standalone) | 34,460 B |
+| Methods | 116 (36 public + 80 private) |
 | VAR | 8 B |
-| Binary size | 39,876 B |
-| DAT section | 20,184 B (60% of the image) |
-| Method table | 432 B |
-| Bytecodes | 12,979 B |
+| Binary size | 40,740 B |
+| DAT section | 20,184 B (59% of the image) |
+| Method table | 468 B |
+| Bytecodes | 13,808 B |
 
 ### DAT Category Summary
 
@@ -509,14 +509,14 @@ Additional handle = 4,096 B (block buffer) + 128 B (filename) + 40 B (state) = 4
 
 ## 10. The Folder Layer
 
-**flash_fs_folders.spin2** is the folder object, and it declares the driver itself. A program declares the object beside the driver with the same overrides on both, so the compiler builds one driver image and the object's image beside it. The figures below are from pnut-ts v1.55.12 `-m` on **flash_fs_folders.spin2** as the top-level object, with its overrides at their defaults:
+**flash_fs_folders.spin2** is the folder object, and it declares the driver itself. A program declares the object beside the driver with the same overrides on both, so the compiler builds one driver image and the object's image beside it. The figures below are from pnut-ts v1.55.13 `-m` on **flash_fs_folders.spin2** as the top-level object, with its overrides at their defaults:
 
 | Part | Bytes |
 |---|---|
-| Object image (code, methods and DAT) | 6,143 |
+| Object image (code, methods and DAT) | 6,178 |
 | Of which DAT | 3,298 |
-| Driver image at `MAX_FLASH_BUFFERS` 2 (the object's default, the driver's too) | 33,595 |
-| Driver image at 3 open files | 37,859 |
+| Driver image at `MAX_FLASH_BUFFERS` 2 (the object's default, the driver's too) | 34,460 |
+| Driver image at 3 open files | 38,724 |
 
 The object's DAT, by variable:
 
@@ -540,7 +540,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-04*
+*Last Updated: 2026-12-07*
 
 ---
 

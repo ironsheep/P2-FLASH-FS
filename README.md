@@ -108,7 +108,7 @@ Will it fit your project?
 | Question | Answer |
 | --- | --- |
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
-| How much hub RAM? | 33,604 bytes at the default of 2 open files, compiled with pnut-ts v1.55.12 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
+| How much hub RAM? | 34,468 bytes at the default of 2 open files, compiled with pnut-ts v1.55.13 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The P2 Edge Module; the driver uses pins P58 to P61 |
 | Which compilers? | pnut-ts v1.55.13: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos and the example compile with no warning. The suite checks the flash itself: each call that changes it is audited block by block against the format rules, then read back through the API ([Regression Tests](./RegresssionTests/README.md)). FlexSpin 7.6.1: the driver, the folder object, the demos, the example, the audit and the FSCK compile with no warning or error. Propeller Tool: not tested, and it cannot build the audit or the FSCK, which need pnut-ts or FlexSpin ([Utilities](UTILITIES.md#building-them)). |
 
@@ -205,7 +205,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-04*
+*Last Updated: 2026-12-07*
 
 ---
 

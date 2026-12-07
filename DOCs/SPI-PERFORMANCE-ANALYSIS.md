@@ -186,14 +186,14 @@ Measured as above:
 | 690 KB: `read()` calls | 2,016,909,488 | 6,302,842 | 65,665,464 | 205,204 | 30.7x faster |
 | `seek()` from the start to the last byte of the 690 KB file | 1,942,088 | 6,069 | 1,260,464 | 3,938 | 1.5x faster |
 
-The same reads in v2.2.0, which checks the CRC of each block a read or a seek loads, timed by **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.12. Each figure was the same, to the tick, in three runs:
+The same reads in v2.2.0, which checks the CRC of each block a read or a seek loads, timed by **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in one run. The v2.1.0 column is the table above, built with pnut-ts v1.55.12:
 
 | Read or seek | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
 | --- | ---: | ---: | ---: | --- |
-| 4 KB: `read()` calls | 1,217 | 455,824 | 1,424 | 17 % slower |
-| 64 KB: `read()` calls | 19,110 | 7,173,552 | 22,417 | 17 % slower |
-| 690 KB: `read()` calls | 205,204 | 77,040,408 | 240,751 | 17 % slower |
-| `seek()` from the start to the last byte of the 690 KB file | 3,938 | 1,326,576 | 4,145 | 5 % slower |
+| 4 KB: `read()` calls | 1,217 | 455,248 | 1,422 | 17 % slower |
+| 64 KB: `read()` calls | 19,110 | 7,164,688 | 22,389 | 17 % slower |
+| 690 KB: `read()` calls | 205,204 | 76,945,456 | 240,454 | 17 % slower |
+| `seek()` from the start to the last byte of the 690 KB file | 3,938 | 1,330,256 | 4,157 | 6 % slower |
 
 | Call, mean per call | v2.0.0 ticks | v2.0.0 µs | v2.1.0 ticks | v2.1.0 µs | Change |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -212,13 +212,13 @@ The `rd_byte()` and `wr_byte()` rows cost more in v2.1.0 because each call re-te
 
 v2.2.0 checks every name a call creates against the file-or-folder rule: no folder of the name may be a file, and no file may lie under the name. The check reads the start of each file's name in the same pass over the flash that looks the name up, so it adds to the time of creating a name, and the extra time grows with the number of files.
 
-`open()` in mode "w" of a name no file has, closed with nothing written, timed by **RT_performance_baseline** on a P2 Edge at 320 MHz, built with pnut-ts v1.55.12. Each figure was the same, to the tick, in three runs:
+`open()` in mode "w" of a name no file has, closed with nothing written, timed by **RT_performance_baseline** on a P2 Edge at 320 MHz. The v2.2.0 figures were built with pnut-ts v1.55.13, in one run; the v2.1.0 figures were built with pnut-ts v1.55.12, and each was the same, to the tick, in three runs:
 
 | Files on the flash | v2.1.0 ticks | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
 | --- | ---: | ---: | ---: | ---: | --- |
-| 1 | 1,831,872 | 5,724 | 1,876,288 | 5,863 | 2 % slower |
-| 50 | 2,017,944 | 6,306 | 2,551,096 | 7,972 | 26 % slower |
-| 100 | 2,208,528 | 6,901 | 3,240,504 | 10,126 | 47 % slower |
+| 1 | 1,831,872 | 5,724 | 1,909,552 | 5,967 | 4 % slower |
+| 50 | 2,017,944 | 6,306 | 2,586,712 | 8,083 | 28 % slower |
+| 100 | 2,208,528 | 6,901 | 3,278,520 | 10,245 | 48 % slower |
 
 The cost for each file on the flash, from the rows above:
 
@@ -456,7 +456,7 @@ This is an architectural benefit, not a raw throughput improvement.
 | 4 KB block read (SPI only) | 364,544 clocks, 1,139 µs at 320 MHz (counted from the source) | SPI loop: 89 clocks per byte |
 | 4 KB block write (flash only) | 51.4 ms at the datasheet's typical times | Flash erase (45 ms) + 16 page programs (6.4 ms) |
 | `mount()` | N active blocks x the block-read time, plus 3,968 first-byte reads | Active blocks read whole and CRC'd |
-| Driver-level read, write and mount rates | read 690 KB in 240,751 µs (2,935 KB/s) in v2.2.0, with every block's CRC checked (205,204 µs in v2.1.0); write 690 KB in 9,665,198 µs (73.1 KB/s); `mount()` of 104 files in 294 blocks in 456,911 µs; at 320 MHz | Spin2, SPI and flash together |
+| Driver-level read, write and mount rates | read 690 KB in 240,454 µs (2,938 KB/s) in v2.2.0, with every block's CRC checked (205,204 µs in v2.1.0); write 690 KB in 9,229,748 µs (76.6 KB/s); `mount()` of 104 files in 294 blocks in 456,930 µs; at 320 MHz | Spin2, SPI and flash together |
 
 ### Could the Streamer Help?
 
@@ -485,7 +485,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-07*
 
 ---
 

@@ -381,28 +381,28 @@ The same holds for the object itself: every declaration of **flash_fs_folders.sp
 
 ## What it costs in hub RAM
 
-Measured with pnut-ts 1.55.12 and its `-m` map. Each program is a top-level object with a `main()` that mounts the flash and opens one file, built at the defaults unless the row says otherwise. The parts, from the map of each image:
+Measured with pnut-ts 1.55.13 and its `-m` map. Each program is a top-level object with a `main()` that mounts the flash and opens one file, built at the defaults unless the row says otherwise. The parts, from the map of each image:
 
 | Part | Bytes |
 | --- | --- |
-| The image of **flash_fs_folders.spin2** | 6,143 |
+| The image of **flash_fs_folders.spin2** | 6,178 |
 | Of which its DAT | 3,298 |
-| The image of **flash_fs.spin2** at 2 open files (the default) | 33,595 |
-| The image of **flash_fs.spin2** at 3 open files | 37,859 |
+| The image of **flash_fs.spin2** at 2 open files (the default) | 34,460 |
+| The image of **flash_fs.spin2** at 3 open files | 38,724 |
 
 The same measurement, program by program:
 
 | Program | Drivers built | Code and DAT | VAR | Total |
 | --- | --- | --- | --- | --- |
-| flash_fs alone, default 2 open files | 1 | 33,640 | 12 | 33,652 |
-| flash_fs alone, 3 open files | 1 | 37,904 | 12 | 37,916 |
-| Both objects, defaults (2 open files) | 1 | 39,792 | 24 | 39,816 |
-| Both objects, `FILES_OPEN` = 3 in both declarations | 1 | 44,056 | 24 | 44,080 |
-| Both objects, 3 open files on the object and 2 on the driver (mismatched) | 2 | 77,652 | 24 | 77,676 |
-| The folder demo, `flash_fs_folders_demo.spin2` | 1 | 50,160 | 988 | 51,148 |
-| The folder example, `examples/flash_fs_folders_example.spin2` | 1 | 45,412 | 24 | 45,436 |
+| flash_fs alone, default 2 open files | 1 | 34,504 | 12 | 34,516 |
+| flash_fs alone, 3 open files | 1 | 38,768 | 12 | 38,780 |
+| Both objects, defaults (2 open files) | 1 | 40,692 | 24 | 40,716 |
+| Both objects, `FILES_OPEN` = 3 in both declarations | 1 | 44,956 | 24 | 44,980 |
+| Both objects, 3 open files on the object and 2 on the driver (mismatched) | 2 | 79,416 | 24 | 79,440 |
+| The folder demo, `flash_fs_folders_demo.spin2` | 1 | 51,060 | 988 | 52,048 |
+| The folder example, `examples/flash_fs_folders_example.spin2` | 1 | 46,312 | 24 | 46,336 |
 
-Declaring the object beside the driver adds 6,152 bytes of code and DAT and 12 bytes of VAR, at either open-file count. The two declarations of the driver are one image, so a program that agrees holds one driver. The mismatched build holds a whole second copy of it. A listing takes no driver handle and no 4 KB buffer; the listing table is part of the object's DAT.
+Declaring the object beside the driver adds 6,188 bytes of code and DAT and 12 bytes of VAR, at either open-file count. The two declarations of the driver are one image, so a program that agrees holds one driver. The mismatched build holds a whole second copy of it. A listing takes no driver handle and no 4 KB buffer; the listing table is part of the object's DAT.
 
 ## The methods
 
@@ -657,7 +657,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-07*
 
 ---
 
