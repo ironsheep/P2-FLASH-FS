@@ -1,5 +1,4 @@
 # P2-FLASH-FS - Theory of Operations v1.x
-
 Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 ![Project Maintenance][maintenance-shield]
@@ -55,7 +54,7 @@ Key Constants in the file describe:
 - **SPI_[CS|CK|DI|DO]** - The signal lines used for the SPI flash chip
 - **FIRST_BLOCK** - The starting block to be used within the Flash chip. By default the value is chosen to allow for the first 512KB to be reserved for the boot loader code for the P2. (Default: $080)
 - **LAST_BLOCK** - The address of the last block to be allocated to the filesystem. This effectively tells us the amount of space which is allocated to this filesystem (Default: $FFF)
-- **MAX\_FILES_OPEN** - a 4k buffer is allocated to each file we could have open at the same time as another. This is set to 2 so we can at least copy one file to another. (Default: 2)
+- **MAX\_FILES\_OPEN** - a 4k buffer is allocated to each file we could have open at the same time as another. This is set to 2 so we can at least copy one file to another. (Default: 2)
 - **BLOCK_SIZE** - fixed at 4KB, this is the smallest erasable amount of space within the SPI FLASH chip we use. (Default $1000)
 
 *Most users will not need to adjust these values.*
@@ -166,9 +165,9 @@ A file made up of these blocks can exist in one of three shapes:
 | Head/More block -> Body/Last block | 0 - 8,044 bytes | 2 block file
 | Head/More block -> (1 or more) Body/More block -> Body/Last block | 0 - 16,221,052 bytes | up to a 3,968-block file
 
-**NOTE1:** *the largest file would be a 1 x **Head/More block** (3,956 bytes) -> 3,966 x **Body/More block**s (4,088 bytes ea.) -> 1x **Body/Last block** (4,088 bytes) which yields a max length of 16,221,052 bytes.*
+**NOTE1:** *the largest file would be a 1 x **Head/More block** (3,956 bytes) -> 3,966 x **Body/More block**s (4,088 bytes each) -> 1x **Body/Last block** (4,088 bytes) which yields a max length of 16,221,052 bytes.*
 
-**NOTE2:** *Given this block-type composition of our files, our flash chip using this system can contain a **maximum** of 3,968 **files** ea. 1 block, 3,956 bytes each.*
+**NOTE2:** *Given this block-type composition of our files, our flash chip using this system can contain a **maximum** of 3,968 **files**, each 1 block, 3,956 bytes each.*
 
 #### File open(filename, mode) Supported Modes
 
@@ -321,18 +320,18 @@ For each open file (handle) the driver maintains the following information:
 | Name |Allocation | Purpose | Notes
 | --- | --- | --- | --- |
 | | **File State tracking**
-| hStatus | BYTE    0[MAX\_FILES_OPEN] | handle: status [H\_READ, H\_WRITE, H\_REPLACE, 0 not in use]| 1 byte
-| hHeadBlockAddr | WORD    0[MAX\_FILES_OPEN] | handle: first block_address of file chain | 2 bytes
-| hEndPtr | WORD    0[MAX\_FILES_OPEN] | handle: pointer to next write byte in block (or $FFC if block full) | 2 bytes
-| hFilename | BYTE    0[MAX\_FILES_OPEN * FILENAME\_SIZE] | handle: 127+1 byte buffer for filename | 128 bytes
-| hBlockBuff | BYTE    0[MAX\_FILES_OPEN * BLOCK\_SIZE] | handle: 4KB buffer for file data | <pre>4096 bytes</pre>
+| hStatus | BYTE    0[MAX\_FILES\_OPEN] | handle: status [H\_READ, H\_WRITE, H\_REPLACE, 0 not in use]| 1 byte
+| hHeadBlockAddr | WORD    0[MAX\_FILES\_OPEN] | handle: first block_address of file chain | 2 bytes
+| hEndPtr | WORD    0[MAX\_FILES\_OPEN] | handle: pointer to next write byte in block (or $FFC if block full) | 2 bytes
+| hFilename | BYTE    0[MAX\_FILES\_OPEN * FILENAME\_SIZE] | handle: 127+1 byte buffer for filename | 128 bytes
+| hBlockBuff | BYTE    0[MAX\_FILES\_OPEN * BLOCK\_SIZE] | handle: 4KB buffer for file data | <pre>4096 bytes</pre>
 | | **Commit-chain tracking**
-| hChainBlockID | WORD    0[MAX\_FILES_OPEN] | handle: first blockID of commit chain | 2 bytes
-| hChainBlockAddr | WORD    0[MAX\_FILES_OPEN] | handle: first block_address of commit chain | 2 bytes
-| hChainLifeCycle | BYTE    0[MAX\_FILES_OPEN] | handle: first block lifecycle (cycle value for replacement first block of commit chain) | 1 byte
+| hChainBlockID | WORD    0[MAX\_FILES\_OPEN] | handle: first blockID of commit chain | 2 bytes
+| hChainBlockAddr | WORD    0[MAX\_FILES\_OPEN] | handle: first block_address of commit chain | 2 bytes
+| hChainLifeCycle | BYTE    0[MAX\_FILES\_OPEN] | handle: first block lifecycle (cycle value for replacement first block of commit chain) | 1 byte
 | | **Special Mode tracking**<br>**(Seeking, Circular files)**
-| hSeekPtr | WORD    NOT\_ENABLED[MAX\_FILES_OPEN] | handle: seek address within active block | 2 bytes
-| hCircularLength | WORD    NOT\_ENABLED[MAX\_FILES_OPEN] | handle: circular buffer length in max blocks | 2 bytes
+| hSeekPtr | WORD    NOT\_ENABLED[MAX\_FILES\_OPEN] | handle: seek address within active block | 2 bytes
+| hCircularLength | WORD    NOT\_ENABLED[MAX\_FILES\_OPEN] | handle: circular buffer length in max blocks | 2 bytes
 | | | | **4,238 bytes / handle**
 
 ## The Format Process [F]
@@ -359,7 +358,7 @@ The end product of this search is that all file locations are now known in addit
 
 ### [M3] Clearing blocks that no longer read correctly
 
-The final pass then clears these somehow damaged blocks by canceling each of them effectively marking each of them as free/not in use. This "clearing" is not a normal case. It only happens when the flash memory has somehow changed state (or aged). In the case of blocks being found during the mount effort and then canceled an error code **E\_BAD\_BLOCKS_REMOVED** is returned from the mount call. This is to allow an application to be able to detect if files are somehow being lost to the aging effects of the flash chip.
+The final pass then clears these somehow damaged blocks by canceling each of them effectively marking each of them as free/not in use. This "clearing" is not a normal case. It only happens when the flash memory has somehow changed state (or aged). In the case of blocks being found during the mount effort and then canceled an error code **E\_BAD\_BLOCKS\_REMOVED** is returned from the mount call. This is to allow an application to be able to detect if files are somehow being lost to the aging effects of the flash chip.
 
 ## Locating a next block to allocate to a file [L]
 
@@ -372,7 +371,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-07*
 
 ---
 

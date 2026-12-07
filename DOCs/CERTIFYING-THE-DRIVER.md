@@ -6,19 +6,22 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](../LICENSE)
 
-This page is a case study. It tells how we certified our flash driver by measuring what it puts on the flash's own bus, what that measurement showed us, and how you could do the same for a driver of your own. The driver runs on a Parallax Propeller 2 [P2 or P2X8C4M64P], on a Parallax P2 Edge Module (#P2-EC), against the 16 MB flash chip (a W25Q128JV) on the module. The page tells the story. The mechanics of the suite are in [Regression Suite Theory of Operations](../RegresssionTests/THEOPS.md), and we link there instead of repeating them.
+How we certified our flash filesystem driver by recording every command it sends to the flash chip, what that recording caught, and how you can do the same for a driver of your own.
+
+The driver runs on the Parallax Propeller 2 [P2 or P2X8C4M64P] and manages the 16 MB flash chip (a W25Q128JV) on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). **Chip Gracey** wrote it, and **Jon McPhalen** and I have added to it since. Every measurement here was made on a #P2-EC at a 320 MHz system clock, with images built by **pnut-ts** v1.55.13. The full mechanics of the test suite are in [Regression Suite Theory of Operations](../RegresssionTests/THEOPS.md).
 
 ## Table of Contents
 
 On this Page:
 
-- [The short version](#the-short-version) - what we did, in a paragraph
-- [What the measurement bought us](#what-the-measurement-bought-us) - the time saved and the strength gained, with numbers
-- [What the instrument does](#what-the-instrument-does) - the bus instrument, and the flash decoder we added to it
-- [How it is captured](#how-it-is-captured) - one window for each audited call, and the images that ship
-- [How the instrument was certified before it was trusted](#how-the-instrument-was-certified-before-it-was-trusted) - three readings that agree, and every check seen to fail
+- [Where we started](#where-we-started) - a read-back test, and the raw check that replaced it
+- [Listening to the flash chip](#listening-to-the-flash-chip) - the bus instrument, and the flash decoder we added to it
+- [Recording each call](#recording-each-call) - one window of commands for each audited call, and the seven checks made on it
+- [Making sure the instrument tells the truth](#making-sure-the-instrument-tells-the-truth) - three independent readings, and every check made to fail
+- [What it caught](#what-it-caught) - the driver mutants, and the one only the recording sees
+- [What it cost, and what it saved](#what-it-cost-and-what-it-saved) - the run times, measured
 - [What we learned](#what-we-learned) - three lessons you can carry to your own driver
-- [Doing it for your own driver](#doing-it-for-your-own-driver) - the parts to copy
+- [Doing it for your own driver](#doing-it-for-your-own-driver) - the steps to copy
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
 
 Additional pages:
@@ -30,79 +33,51 @@ Additional pages:
 - [Utilities](../UTILITIES.md) - the audit and the FSCK, which run the same checker
 - [Bus instrument host tools](../tools/bus_instrument/README.md) - the scripts that read the instrument's logs
 
-## The short version
+## Where we started
 
-A test that writes a file and reads it back asks the driver whether the driver did right. It cannot tell you what the flash holds. So our suite reads the flash raw, with a checker that shares no decoding with the driver, and proves after each call that the call changed exactly what it should and nothing else (the reasons are in [Why the suite certifies the flash](../RegresssionTests/THEOPS.md#why-the-suite-certifies-the-flash)).
+The simplest test of a filesystem writes a file and reads it back. The trouble is that the driver is reading back what the driver wrote. A write that went to the wrong block, or recorded a wrong link or length, reads back perfectly whenever the read path makes the same mistake. A read-back test tells you the driver agrees with itself, but it can't tell you what is actually on the flash.
 
-That raw check has a blind spot, and it has a cost. The blind spot is a write that leaves no mark the check reads. The cost is time: finding what changed means reading the flash. One more instrument fixed both. We record the commands the flash chip is sent (each erase, each page program, each write enable) on the chip's own pins, and the audit of each call reads the journal of those commands along with the flash.
+So for v2.2.0 we rebuilt our regression suite to read the flash raw. After each call, a checker that shares no decoding with the driver compares the blocks before and after, and the audit proves that the call changed exactly what it should have and nothing else. [Why the suite certifies the flash](../RegresssionTests/THEOPS.md#why-the-suite-certifies-the-flash) explains the reasoning.
 
-## What the measurement bought us
+That left two problems. Some writes leave nothing a before-and-after comparison can see (I'll show you one below). And reading the flash to find what changed takes time, a lot of it once the flash fills up.
 
-Two gains came from the one instrument, and they are not the same size everywhere. We report both as measured.
+We solved both by recording the commands the driver sends to the flash chip, right at the chip's pins, and having each audit read that record along with the flash. We call the record the journal.
 
-### Strength
+## Listening to the flash chip
 
-The journal names every block an erase or a page program touched, whether or not its bytes changed. A whole-flash read compares what each block holds before and after, so it cannot fail three cases that leave a block's entry unchanged: a block rewritten with the bytes it already holds, a program into the body of an erased or cancelled block, and a command that ends with the block as it was ([Reading it strictly](../RegresssionTests/THEOPS.md#reading-it-strictly) says why).
+I wrote the bus instrument, **isp_bus_monitor.spin2**, for our P2-uSD-FAT32-FS project, where it records the SPI bus of an SD card. It is released under the MIT license (copyright Iron Sheep Productions, LLC). For this project we added a flash decoder to it (`BUS_LOG_FLASH`), which teaches it the command set of a W25Q serial flash. The decoder shares the instrument's receiver, its pin rules and its record memory. The source is [RegresssionTests/instrument/isp_bus_monitor.spin2](../RegresssionTests/instrument/isp_bus_monitor.spin2), and the host tools that read its logs are in [tools/bus_instrument](../tools/bus_instrument/README.md).
 
-We made this concrete with a driver mutant: a copy of the driver that programs one extra page into the block below each block it writes. **RT_read_write_block_tests** fails at the audit of each of its one-, two- and three-block writes, and every one of its group ends passes. The group end is the suite's strongest whole-flash check, and it does not see this. Only the journal catches it.
+Here's how it works on the P2 Edge Module:
 
-It is one of 33 one-change driver mutants in the certifying run, each run against the program written to catch it. Every one failed its program, and none survived. We derived each one's first failing test from the code before the run, and 31 of the 33 failed first exactly there. The other two were caught a step earlier than we derived, by tests that the same change also reaches.
+- **No extra wiring.** The flash chip is already on P58 (DO), P59 (DI), P60 (CLK) and P61 (CS). A smart pin on the free pin P57, in synchronous receive mode, reads DI and CLK through its input selectors, and the instrument reads CS directly on P61. It drives no pin at all.
+- **One spare cog.** The decoder is a PASM image running on cog 7. A program that uses it leaves cog 7 out of `DEBUG_COGS` and moves the debugger's receive pin off P63 (`DEBUG_COGS = %0111_1111` and `DEBUG_PIN_RX = 54`).
+- **A 16-byte record for each command.** A record holds the opcode, the address bytes, the number of bytes after the address, how the transaction ended and, for a page program, a 32-bit fold (a rotate-and-add checksum) of the data bytes.
+- **Every command that can change the flash is kept.** That means each write enable (`$06`), sector erase (`$20`) and page program (`$02`). The instrument also keeps a record of any opcode the driver never sends, and a LOST record of any transaction that is cut short or carries more bytes than its opcode takes.
+- **Everything else is counted.** Reads (`$03`), status polls (`$05`) and unique-ID reads (`$4B`) are counted but not kept. The instrument also counts LOST records (whether or not there was room to keep them), runts (chip-select cycles that ended before a complete byte arrived) and records that arrived after the record memory was full.
 
-A mutant shows that the suite catches that change. It says nothing of a change nobody tried, so the count is not a coverage measure.
+The record layout and the counters are documented in the header of [flash_log.py](../tools/bus_instrument/flash_log.py), the host reader.
 
-### Time
+## Recording each call
 
-We built the journal for the strength. We measured the time afterwards, and did not assume it.
+The suite takes one window of the journal for each audited call: it arms the logger, triggers it, freezes it and then finishes the window. The window opens at the end of the last audit that passed, which we call the chain point, rather than at the call's `auditBegin()`. That way anything that touched the flash between two audits shows up in the next audit's journal.
 
-| Run, on a P2 Edge Module | Whole-flash audit | Journaled audit |
-| --- | --- | --- |
-| **RT_full_flash_tests**, the same 46 tests | about 24 min | 8 min 55 s |
-| The 30 programs | about 2 h 28 min | 2 h 07 min |
+At each `auditEnd()` the harness freezes and finishes the window, then makes seven checks on its records. The first four, J1 to J4, ask whether the logger saw the call properly: the record memory didn't overflow, no transaction was cut short, the receiver decoded a complete byte, and one known read was decoded. The last three, J5 to J7, ask whether what it saw was legal: the driver sent no opcode it never uses, a write enable came before every erase and program, and every erase and program landed inside the file system. [The bus journal for each call](../RegresssionTests/THEOPS.md#the-bus-journal-for-each-call) has the full table, the strict reading and the handling of calls too large for one window.
 
-The saving is large where the flash is full and small elsewhere. A whole-flash read grows with the blocks in use, because it reads each active block whole. **RT_full_flash_tests** audits every call on a full flash, and its run is nearly two thirds shorter. Across all 30 programs the saving is about 21 minutes. In the other programs the flash is mostly empty, the whole-flash read was already quick, and the journal's gain there is strength and not time.
+On the host, [flash_log.py](../tools/bus_instrument/flash_log.py) decodes a printed logger log, one line per record, and gives a verdict. Its `--compare` option checks a logger log against a ring-recorder capture of the same calls.
 
-**NOTE:** *The whole-flash column is an earlier run of the same programs, made before later fixes to the harness. These numbers compare runs, not builds.*
+The runner also never compiles anything during a test run. It runs only images that were built ahead of time and listed in a manifest with their md5 and size (we call them sealed), so the image that passed is exactly the image that ships. [How a run is certified](../RegresssionTests/THEOPS.md#how-a-run-is-certified) has the details.
 
-The journal sends no erase and no program of its own, so it costs the flash no wear. The certifying run was 30 programs and 3,335 tests, every one passing, with images built by pnut-ts v1.55.13 on a P2 Edge Module at a 320 MHz system clock. The log of each program's last run is committed beside it in [Regression Tests](../RegresssionTests/README.md); the log of **RT_full_flash_tests** is [here](../RegresssionTests/RT_full_flash_tests.log).
+## Making sure the instrument tells the truth
 
-## What the instrument does
+An instrument that audits your driver is more code that can be wrong. If the logger drops a command, every audit that depends on it passes on faith. So before any audit used the journal, the logger got a test program of its own, **RT_bus_log_tests**.
 
-The bus instrument is **isp_bus_monitor.spin2**, written by **Stephen M Moraco** and released under the MIT license (copyright Iron Sheep Productions, LLC). It began in our P2-uSD-FAT32-FS project, where it records the SPI bus of an SD card. Its source here is [RegresssionTests/instrument/isp_bus_monitor.spin2](../RegresssionTests/instrument/isp_bus_monitor.spin2), and its host tools are in [tools/bus_instrument](../tools/bus_instrument/README.md).
+The program drives known traffic through the driver's raw methods (a block program, a one-bit program and a block erase), and each log is checked three ways:
 
-The flash decoder (`BUS_LOG_FLASH`) is our addition to it. It makes the instrument decode the command stream of a W25Q serial flash instead of an SD card's. The decoder shares the instrument's receiver, its pin rules and its record memory.
+1. Against the commands the program issued: the records in order, with each opcode, address, byte count and fold, and the counters.
+1. Against a raw scan of the whole flash before and after the calls, in both directions. A block that changed with no record naming it is a command the logger missed. A block named by a record that didn't change is a command the logger invented or put in the wrong place.
+1. On the host, against a ring capture of the same calls taken from the wires, compared with `flash_log.py --compare`.
 
-What it does on the P2 Edge Module:
-
-- **It needs no wire.** The flash's own pins are DO P58, DI P59, CLK P60 and CS P61. One smart pin on the free pin P57, in synchronous receive mode, reads DI and CLK through its input selectors, and CS is read on P61 itself. The instrument drives no pin.
-- **It runs on a spare cog.** The decoder is its own PASM image on cog 7. A program that uses it keeps cog 7 out of `DEBUG_COGS` and moves the debugger's receive pin off P63 (`DEBUG_COGS = %0111_1111` and `DEBUG_PIN_RX = 54`).
-- **It decodes each command into a 16-byte record.** The record holds the opcode, the address bytes, the count of bytes after the address, how the transaction ended and a fold of a page program's data bytes.
-- **It keeps what changes the flash.** One record for each write enable (`$06`), sector erase (`$20`) and page program (`$02`). It also keeps one for each opcode the driver never sends, and one (a LOST record) for each transaction cut short or carrying bytes past what its opcode takes.
-- **It counts the rest.** Reads (`$03`), status polls (`$05`) and unique-ID reads (`$4B`) are counted and not kept, along with the records lost, the runts and any overflow of the record memory.
-
-The record layout and the counters are in the header of [flash_log.py](../tools/bus_instrument/flash_log.py), the host reader of its logs.
-
-## How it is captured
-
-The suite takes one window of the journal for each audited call: arm, trigger, freeze, finish. The window opens at the chain point, the end of the last passing audit, and not at the `auditBegin()` of the call. That way a change made between two audits is inside the next audit's journal and cannot hide.
-
-At each `auditEnd()` the harness freezes and finishes the window, then makes seven checks on the records. J1 to J4 ask whether the logger saw the call at all (the record memory did not overflow, no transaction was cut short, the receiver decoded a complete byte, and one known read was decoded). J5 to J7 ask whether what it saw was legal (no opcode the driver never sends, a write enable before each erase and program, each erase and program inside the file system). The table, the strict reading and the calls too large for a window are in [The bus journal for each call](../RegresssionTests/THEOPS.md#the-bus-journal-for-each-call).
-
-Two more pieces make the capture trustworthy.
-
-- **The host reader.** [flash_log.py](../tools/bus_instrument/flash_log.py) decodes a logger's printed log, one line per record, and gives a verdict. Its `--compare` option checks a logger log against a ring-recorder capture of the same calls.
-- **The sealed images.** The bench runs only images that were built, listed in a manifest with their md5 and size, and sealed. It compiles nothing. So the image that passed is exactly the image that ships ([How a run is certified](../RegresssionTests/THEOPS.md#how-a-run-is-certified)).
-
-## How the instrument was certified before it was trusted
-
-An instrument that audits your driver is one more piece of code that can be wrong. A logger that drops a command makes the audit pass on faith. So the logger has a test program of its own, **RT_bus_log_tests**, and it was run before any audit relied on it.
-
-**Three readings that agree.** The program drives known traffic through the driver's raw methods (a block program, a one-bit program, a block erase) and checks each log two ways itself, and the host checks it a third:
-
-1. against the commands the program itself issued: the records, in order, with each opcode, address, byte count and fold, and the counters;
-2. against a raw scan of the whole flash before and after the calls, in both directions: a block that changed and that no record names is a command the logger missed, and a block a record names that did not change is a command the logger made up or misplaced;
-3. on the host, against a ring capture of the same calls, read from the wires and compared by `flash_log.py --compare`.
-
-**Every negative seen to fail.** The same program sends commands that a logger must flag, and checks that it does:
+The program also sends commands that a logger must flag, and checks that it flags them:
 
 | What is sent or broken | What the logger must show |
 | --- | --- |
@@ -111,37 +86,66 @@ An instrument that audits your driver is one more piece of code that can be wron
 | A write enable carrying one byte past its opcode | a LOST record flagged EXTRA |
 | A page program a faulted flash wait leaves open | a record that ends at the freeze, with chip select still low |
 
-Two builds of the program are made to fail, so that the checks are seen to fail on real material. In one (`NEG_DEAD_RECEIVER`) the receiver gets no clock: every log's record test and counter test fails, and so does the scan test of each log that changes the flash, since a block changed and no record names it. In the other (`NEG_SMALL_DEPTH`) the record memory holds 16 records, and the two logs that give 34 fail on records and on overflow. Each build fails the tests it should and no others.
+Then we built two broken versions of the program, to watch the checks fail on real traffic. In `NEG_DEAD_RECEIVER` the receiver gets no clock. Every log's record test and counter test fails, and so does the flash-scan test of each log that changes the flash, because a block changed that no record names. In `NEG_SMALL_DEPTH` the record memory holds only 16 records, and the two logs that produce 34 records fail on records and on overflow. Each broken build failed exactly the tests it should have, and no others.
 
-**The same again, inside the audit.** We then built the journal's own checks to fail, on the board, in the full suite:
+Finally we did the same inside the full suite, on the board, against the journal checks themselves:
 
-- A logger whose receiver gets no clock: every journaled `auditEnd()` fails on J3 and J4 and on nothing else.
-- A record memory too small: the first audit of a block write fails on J1, and an audit with fewer records passes.
-- The extra-page driver mutant of [Strength](#strength): it fails where it should, and only the journal catches it.
-- A check in the checker's own program that sends an erase to the boot image's last block. It reads status register 1 first and sends the erase only while write enable is clear, so the chip ignores it and the boot image is never at risk. The journal flags it (J6 and J7), and the block's CRC is unchanged.
+- A logger whose receiver gets no clock: every journaled `auditEnd()` fails on J3 and J4, and on nothing else.
+- A record memory that is too small: the first audit of a block write fails on J1, while an audit with fewer records passes.
+- The extra-page driver mutant from [What it caught](#what-it-caught): it fails where it should, and only the journal catches it.
+- A test in the checker's program that sends an erase to the boot image's last block. It reads status register 1 first and sends the erase only while write enable is clear, so the chip ignores the erase and the boot image is never at risk. The journal flags the erase (J6 and J7), and the block's CRC is unchanged.
 
-The builds made to fail, and the driver mutants, are described in [How a check is proven able to fail](../RegresssionTests/THEOPS.md#how-a-check-is-proven-able-to-fail).
+[How a check is proven able to fail](../RegresssionTests/THEOPS.md#how-a-check-is-proven-able-to-fail) describes every broken build and every driver mutant.
 
-**What this does not cover.** J7 has no negative for a block past the end of the file system: at the default size the file system ends at the flash's last block, so no address lies past it. The journal names writes and counts reads, so a read the driver should not have made is not caught. [Its limits](../RegresssionTests/THEOPS.md#its-limits) lists the rest.
+The journal does have gaps. J7 has no negative test for a block past the end of the file system: at the default size the file system ends at the flash's last block, so there is no address beyond it to try. And since the journal keeps writes and only counts reads, it won't notice a read the driver shouldn't have made. [Its limits](../RegresssionTests/THEOPS.md#its-limits) lists the rest.
+
+## What it caught
+
+A driver mutant is a copy of the driver with one decision changed. The clearest example programs one extra page into the block below every block a write programs. When that block is free (erased or cancelled), a whole-flash comparison can't see the extra page, because the quick read of a free block reads only two longs of it and the extra page lands past them.
+
+With the journal, **RT_read_write_block_tests** fails at the audit of each of its one-, two- and three-block writes, because a command programmed a block that no expectation accounts for. Every one of the program's group ends still passes, and the group end (the check of the whole flash at the end of each group of tests) is the strongest whole-flash check in the suite.
+
+The extra page is one of three kinds of write that a whole-flash comparison misses. The other two are a block rewritten with the bytes it already holds, and a command that leaves its block exactly as it was. The journal names every block an erase or a page program touched, whether or not its bytes changed, so it catches all three. [Reading it strictly](../RegresssionTests/THEOPS.md#reading-it-strictly) explains how.
+
+The extra-page mutant was one of 33 one-change driver mutants in the final run of the v2.2.0 suite, each run against the program written to catch it. All 33 failed their programs. Before the run we worked out from the code which test each mutant should fail first, and 31 of the 33 failed exactly there. The other two were caught a step earlier, by tests the same change also reaches. A mutant only shows that the suite catches that particular change, so 33 caught is not a measure of coverage.
+
+## What it cost, and what it saved
+
+The journal itself sends no erase and no program, so it adds no wear to the flash.
+
+We built the journal to make the audit stronger. We expected it to be faster as well, since it saves reading the whole flash to find what changed, so once it worked we timed it:
+
+| Run, on a P2 Edge Module | Whole-flash audit | Journaled audit |
+| --- | --- | --- |
+| **RT_full_flash_tests**, the same 46 tests | about 24 min | 8 min 55 s |
+| The 30 programs | about 2 h 28 min | 2 h 07 min |
+
+**NOTE:** *The whole-flash times were measured with an earlier version of the test harness than the journaled times.*
+
+How much it saves depends on how full the flash is. A whole-flash read grows with the number of blocks in use, because it reads each active block whole, so **RT_full_flash_tests**, which audits every call on a full flash, gains the most. In the other programs the flash is mostly empty and the whole-flash read was already quick, so there the journal adds strength rather than speed.
+
+In that final run all 30 programs passed, 3,335 tests in all. Each program's log is committed beside it in [Regression Tests](../RegresssionTests/README.md), including [RT_full_flash_tests.log](../RegresssionTests/RT_full_flash_tests.log).
 
 ## What we learned
 
-**A check must be able to fail, and you watch it fail before you trust it.** A check that has never failed has not been shown to check. Every check in the suite has a build or a step made to fail, on real material, and we read the failure before we relied on the check. The failures also tell you what a check does not do: the dead receiver failed J3 and J4 and nothing else, which is how we knew the checks were separate.
-
-**Measure a premise before building on it.** We expected the journal to be stronger, and built it for that. We expected it to be faster, and did not assume it: we measured it afterwards. The measurement showed the saving is real on a full flash (8 min 55 s against about 24 min) and small on a mostly empty one. The page you are reading says so because the numbers say so.
-
-**Certification follows the image.** The bench runs only sealed, md5-listed images and never compiles. What passed is therefore exactly what ships, and a compile that differed by a stale file or a different compiler cannot slip in at the bench.
+1. **Watch every check fail before you trust it.** Until a check has failed on something real, you don't know that it checks anything. Every check in our suite has a build or a step made to fail it, and we read each failure before relying on the check. The failures also showed us where each check stops: the dead receiver failed J3 and J4 and nothing else, which is how we knew those checks were independent of the rest.
+1. **Measure the payoff instead of assuming it.** We expected the journal to be stronger, and it is. We also expected it to be faster, and it is much faster only on a full flash. Had we published the speed-up we expected rather than the one we measured, we would have overstated it.
+1. **Test the exact image you ship.** The runner runs only sealed images and never compiles, so a stale file or a different compiler can't slip a different binary into the results.
 
 ## Doing it for your own driver
 
-The parts that carry over, whatever your driver does:
+Here's what carries over, whatever your driver does:
 
-1. Find an oracle that reads the state your driver leaves without using your driver's decoding.
-2. Declare what each call should change, and fail on anything else it changed.
-3. If your driver talks to a device on a bus, put a recorder on the bus. A smart pin and a spare cog are enough, as here, and **isp_bus_monitor.spin2** is MIT licensed. Our flash decoder is the example to start from for another command set.
-4. Test the recorder before it audits anything: known traffic, three independent readings, and each fault seen to fail.
-5. Change one decision in your driver at a time and require the suite to fail at the test meant to catch it.
-6. Run only sealed images on the bench.
+1. Find an oracle: a way to read the state your driver leaves behind without using your driver's decoding.
+1. Write down what each call should change, and fail the test on anything else that changed.
+1. If your driver talks to a device over a bus, put a recorder on the bus. A smart pin and a spare cog were enough here, and **isp_bus_monitor.spin2** is MIT licensed, so you can start from it. Our flash decoder is a good model for decoding another command set.
+1. Test the recorder before it audits anything: known traffic, three independent readings, and every fault seen to fail.
+1. Change one decision in your driver at a time, and require the suite to fail at the test meant to catch it.
+1. Run only the images you built and listed, so the binary that passed is the binary you ship.
+
+If you put a recorder on your own driver's bus, please let me know what it finds!
+
+*Stephen*
 
 ## How to Contribute
 

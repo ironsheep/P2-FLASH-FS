@@ -1,12 +1,12 @@
 # P2-FLASH-FS - The audit and the FSCK
 
-Two programs that check the flash of a P2 Edge Module against the format rules, and one of them repairs what it finds.
+Two programs for the Parallax Propeller 2 [P2 or P2X8C4M64P] that check the flash chip against the format rules, and one of them repairs what it finds.
 
 ![Project Maintenance][maintenance-shield]
 
 [![License][license-shield]](LICENSE)
 
-This page is for you when a flash may be damaged: a power cut in the middle of a write, a file that will not open, or a `mount()` that returned `E_BAD_BLOCKS_REMOVED`. The audit tells you what the flash holds and which rules it breaks, and never writes. The FSCK audits, repairs, and audits again.
+The programs run on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) and read its flash chip. The audit reports the files and blocks the flash holds and each format rule it breaks, and it never writes. The FSCK audits the flash, repairs what it can, and audits it again. Run them after a power cut in the middle of a write, when a file will not open, or when `mount()` has returned `E_BAD_BLOCKS_REMOVED`.
 
 ## Table of Contents
 
@@ -36,9 +36,9 @@ Additional pages:
 | **flash_fs_fsck.spin2** | The FSCK. Runs the audit, repairs what it can without deleting the data of any file, and runs the audit again |
 | **flash_fs_fsck_utility.spin2** | The checker both programs share. It reads each block raw and decodes it from the rules in [THEOPSv2.md](THEOPSv2.md#checking-a-flash-v), and computes every CRC itself |
 
-Both programs need the three files and **flash_fs.spin2** in one folder. Each release zip holds all four, so there is nothing else to copy. They are programs you run, not objects you declare.
+Both programs need the three files and **flash_fs.spin2** in one folder, and each release zip holds all four. You run them as programs; they are not objects to declare in your code.
 
-A flash that `mount()` can mount is usually fine, and `mount()` already repairs what a power cut leaves. The audit goes further: it reports what `mount()` does not look at, such as two files with one name, and the FSCK repairs those too.
+A flash that `mount()` can mount is usually fine, and `mount()` already repairs what a power cut leaves; the audit also reports what `mount()` does not look at, such as two files with one name, and the FSCK repairs those.
 
 ## What the audit checks
 
@@ -59,33 +59,33 @@ Each rule has a number, which the report prints. [Theory of Operations](THEOPSv2
 | V11 | a block outside the filesystem changed (not checked, see [What they do not do](#what-they-do-not-do)) |
 | V12 | a file holds no byte |
 
-The report also lists what is not a problem. A **leftover** is an inactive block from a write that was never committed, which `mount()` removes. A **part-written** block is a program cut short, which is free. Neither counts toward the problems.
+The report also lists what is not a problem. A **leftover** is an inactive block from a write that was never committed, which `mount()` removes. A **part-written** block is a program cut short, which is free, and neither counts toward the problems.
 
 ## What the FSCK repairs
 
-The FSCK never deletes a file's data. A repair that would lose a byte is not made: the fault is left on the flash and shown. A flash on which the audit finds nothing to repair is not written at all, and the filesystem is left unmounted when the FSCK ends.
+The FSCK never deletes a file's data: when a repair would lose a byte, it leaves the fault on the flash and shows it. The FSCK does not write to a flash on which the audit finds nothing to repair, and it leaves the filesystem unmounted when it ends.
 
 | Rule | The repair |
 | --- | --- |
 | V1, V2, V3, V5, V7, a write never committed | `mount()` does it: the bad block is cancelled, the older of two copies is cancelled, a broken file is removed, a block no file reaches is cancelled. Each cancelled block is one repair |
-| V6, a block on two chains | the file whose head is at the higher address gets its own copy of its chain from the first shared block on. The other file keeps the blocks it had |
-| V4, copies the ring cannot order | `mount()` would keep one copy and cancel the others. Before it does, the FSCK makes each copy it would cancel a file of its own, named by adding `~1`, `~2` and so on to the kept file's name |
+| V6, a block on two chains | the file whose head is at the higher address gets a separate copy of its chain from the first shared block on. The other file keeps the blocks it had |
+| V4, copies the ring cannot order | `mount()` would keep one copy and cancel the others. Before it does, the FSCK makes each copy it would cancel a separate file, named by adding `~1`, `~2` and so on to the kept file's name |
 | V10, a head with a wrong filename CRC | the head is rewritten with the CRC computed from its name, its data kept |
 | V10, a head with no name | the head is named `fsck_recovered~1`, then `~2`, and so on |
 | V8, two files of one name | the second file is renamed by adding `~1`, `~2` and so on to the last part of its name |
 | V9, a file whose name is a folder of another file | the file is renamed the same way |
 
-A new name is the first one no file has, no file lies under, and no file stands for a folder of. A name already near 127 characters has its last part shortened from its end to make room for the suffix, and the folder part stays whole. The report prints the old name and the new one.
+A new name is the first one that no file has, that no file lies under, and that no file stands for a folder of. A name already near 127 characters has its last part shortened from its end to make room for the suffix, and the folder part stays whole. The report prints the old name and the new one.
 
 The repairs that copy blocks need free blocks and free IDs. When the flash has too few, or no free name is left, the FSCK stops writing and shows the fault as `LEFT:`. It never runs a `mount()` that would cancel a copy whose data is not yet saved elsewhere.
 
-A power cut during a repair leaves what `mount()` already knows how to resolve: either the files as they were, or the files as repaired. Run the FSCK again and it resumes.
+A power cut during a repair leaves what `mount()` already knows how to resolve: either the files as they were, or the files as repaired. Running the FSCK again resumes the repair.
 
 ## Building them
 
-Build both with **pnut-ts** or **FlexSpin**. The Propeller Tool and PNut cannot build them.
+Build both with **pnut-ts** or **FlexSpin**. The **Propeller Tool** and **PNut** cannot build them.
 
-The checker reads and writes blocks through the driver's raw access methods, which the driver compiles only when the symbol `FLASH_FS_INCLUDE_TEST` is defined (see [Raw access](THEOPSv2.md#raw-access)). Each program defines that symbol and passes it on to the driver itself, with `#pragma exportdef`, and the Propeller Tool and PNut have no `#pragma exportdef`. The driver you use in your own programs is unchanged, and builds with every compiler. The utility images carry the raw write methods and the driver's test controls too, and the programs never call them.
+The checker reads and writes blocks through the driver's raw access methods, which the driver compiles only when the symbol `FLASH_FS_INCLUDE_TEST` is defined (see [Raw access](THEOPSv2.md#raw-access)). Each program defines that symbol and passes it on to the driver with `#pragma exportdef`, a directive that the **Propeller Tool** and **PNut** do not have. The driver you use in your programs is unchanged and builds with every compiler. The utility images also carry the raw write methods and the driver's test controls, although the programs never call them.
 
 ```bash
 # compile with debug, in the folder that holds the three utility files and flash_fs.spin2
@@ -93,7 +93,7 @@ pnut-ts -d flash_fs_audit.spin2
 pnut-ts -d flash_fs_fsck.spin2
 ```
 
-Download the one you want to the P2 Edge and open the debug terminal: both print their report with `DEBUG`. For FlexSpin, compile with its debug option on, and the same files. The programs run the P2 at 320 MHz, as the driver is tested.
+Download the one you want to the P2 Edge Module and open the debug terminal, because both print their report with `DEBUG`. With **FlexSpin**, compile the same files with its debug option on. The programs run the P2 at 320 MHz, the clock the driver is tested at.
 
 ## Running them
 
@@ -167,9 +167,9 @@ A cancelled block is free: it held data once, and the next write that takes it e
 ## What they do not do
 
 - **V11 is not checked.** A change to a block outside the filesystem, such as the boot image, can only be seen by comparing what was there before, and a program run once has no copy from before. Each report says so.
-- **One cog, one utility at a time.** The checker's tables are one copy, and a check reads a flash that no call changes while it runs.
-- **A file that holds no byte (V12) is reported, not repaired.** The FSCK keeps the empty file and counts it as a problem left.
-- **A flash that is not a v2 flash.** The checker knows the v2 head block and the v1.4 head block, and no other format.
+- **One cog, one utility at a time.** The checker keeps one copy of its tables, and a check assumes nothing else changes the flash while it runs.
+- **A file that holds no byte (V12) is reported and left as it is.** The FSCK keeps the empty file and counts it as a problem left.
+- **A flash that is not a v2 flash is not checked.** The checker understands only the v2 head block and the v1.4 head block.
 
 ## How to Contribute
 
@@ -178,7 +178,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-06*
+*Last Updated: 2026-12-07*
 
 ---
 

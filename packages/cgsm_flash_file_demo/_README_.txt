@@ -14,8 +14,8 @@ Files:
   flash_fs.txt                 the driver's interface: every method, constant and error code
   flash_fs_audit.spin2         the audit: reads every block and reports what the flash holds
                                and any rule it breaks, never writes
-  flash_fs_fsck.spin2          the FSCK: audits, repairs what mount() and the FSCK can repair
-                               without deleting a user's data, then audits again
+  flash_fs_fsck.spin2          the FSCK: audits, repairs the flash without deleting a
+                               file's data, then audits again
   flash_fs_fsck_utility.spin2  the checker engine the audit and the FSCK both use
   jm_fullduplexserial.spin2    the demo's serial terminal
   jm_parser.spin2              the demo's command-line parsing
@@ -33,7 +33,7 @@ the commands.
 
 To run the audit or the FSCK, compile flash_fs_audit.spin2 or flash_fs_fsck.spin2 with
 debug and open the debug terminal, where each prints its report. Build them with pnut-ts
-or FlexSpin only: each defines FLASH_FS_INCLUDE_TEST for the driver itself, which PNut
+or FlexSpin only: each defines FLASH_FS_INCLUDE_TEST for the driver, which PNut
 and the Propeller Tool cannot do.
 
 "format" erases every file in the filesystem area of the flash.

@@ -73,20 +73,20 @@ OBJ { Objects Used by this Object }
 | `MAX_FILES_OPEN` | 2 | 1 or more | The number of files that can be open at one time, which is the number of handles. Each handle takes hub RAM, see [what a handle costs](#what-a-handle-costs). Below 1, `mount()`, `format()` and `can_mount()` return E_NO_HANDLE |
 | `HANDLE_BASE` | 0 | 0 or 1 | The value of the first handle `open()` returns. The handles are `HANDLE_BASE` to `HANDLE_BASE + MAX_FILES_OPEN - 1`, and every method that takes a handle takes one of these. Any other value makes `mount()`, `format()` and `can_mount()` return E_BAD_HANDLE |
 | `FIRST_BLOCK` | `$080` | | The first 4 KB block of the flash the filesystem uses. The default leaves the first 512 KB for the boot image |
-| `LAST_BLOCK` | `$FFF` | | The last block it uses. `LAST_BLOCK - FIRST_BLOCK + 1` can be no more than 4,095 blocks: a block ID is a 12-bit field, and the driver keeps one more value for its own use |
+| `LAST_BLOCK` | `$FFF` | | The last block it uses. `LAST_BLOCK - FIRST_BLOCK + 1` can be no more than 4,095 blocks: a block ID is a 12-bit field, and the driver reserves one more value |
 
-These are not constants to override:
+Two limits are fixed in the driver:
 
 - A file name is at most 127 characters (a zero terminator follows it).
 - The driver serves at most 8 cogs at once.
 
 ### What a handle costs
 
-Each handle holds a block buffer, a filename buffer and a little state, in hub RAM. The [Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#5-impact-of-max_files_open) gives the figure per handle and shows how to measure it for your own build.
+Each handle holds a block buffer, a filename buffer and a little state, in hub RAM. The [Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#5-impact-of-max_files_open) gives the figure per handle and shows how to measure it for your build.
 
 ### The handle convention
 
-`open()` and `open_circular()` return a handle, or a negative error code in its place. With the default `HANDLE_BASE` of 0, handle 0 is a good handle, so test a result with `< 0` and not `== 0`. A program that counts handles from 1, a FemtoBasic program for example, sets `HANDLE_BASE = 1`. A handle outside the range, or one that is in range and not open, returns E_BAD_HANDLE from every method that takes a handle.
+`open()` and `open_circular()` return a handle, or a negative error code in its place. With the default `HANDLE_BASE` of 0, handle 0 is a good handle, so test a result with `< 0`, since `== 0` is a good handle. A program that counts handles from 1, a FemtoBasic program for example, sets `HANDLE_BASE = 1`. A handle outside the range, or one that is in range and not open, returns E_BAD_HANDLE from every method that takes a handle.
 
 ## Step 4: Format() or Mount() the flash filesystem
 
@@ -100,7 +100,9 @@ PRI main() | status
       '... you know that some blocks were corrupted and freed ...
 ```
 
-`mount()` returns E_BAD_BLOCKS_REMOVED when it cancelled blocks that were damaged or that no file reached; the filesystem is mounted and usable either way. Other codes (E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT) mean it is not mounted. To see what a flash holds and whether it breaks any format rule, without writing to it, run the audit, and to repair what `mount()` does not, the FSCK: see [Utilities](UTILITIES.md).
+`mount()` returns E_BAD_BLOCKS_REMOVED when it cancelled blocks that were damaged or that no file reached; the filesystem is mounted and usable either way. Other codes (E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT) mean it is not mounted.
+
+The audit shows what a flash holds and whether it breaks any format rule, and it writes nothing to the flash. The FSCK repairs what `mount()` does not. Both are described in [Utilities](UTILITIES.md).
 
 If you know that the flash chip in your Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) has never been formatted then you can call format instead of mount. (The format will then do the mount for you.)
 
@@ -114,7 +116,7 @@ PRI main()
 
 ## Step 5: A complete first program
 
-This program mounts the filesystem (or formats it on a flash that has never been formatted), writes a file, reads it back and checks `error()` after each step. Every call in it is documented in [flash_fs.txt](flash_fs.txt).
+This program mounts the filesystem (or formats it on a flash that has never been formatted), writes a file, reads it back and checks `error()` after each step. Every driver call in it is documented in [flash_fs.txt](flash_fs.txt).
 
 ```spin2
 CON { timing }
@@ -198,7 +200,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-04*
+*Last Updated: 2026-12-07*
 
 ---
 

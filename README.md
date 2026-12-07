@@ -8,7 +8,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 **Latest Changes**
 
 ```text
-v2.2.0 (2026-12-02)
+v2.2.0 (2026-12-07)
 - New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
 - New: sync() and abandon() in the driver
 - New: flash_fs_audit.spin2, which reports what a flash holds and every format rule it breaks without writing, and flash_fs_fsck.spin2, which repairs a flash without deleting a file's data
@@ -24,6 +24,7 @@ On this Page:
 
 - [The Project](#the-project) - what the Flash FS is, and whether it fits your project
 - [Flash Filesystem Features](#flash-filesystem-features) - key features of this filesystem / design goals
+  - [System clock](#system-clock) - the clock range, and how long mount() takes at each clock
 - [Quick start](#quick-start) - include it, mount it, use it
 - [Known limits](#known-limits) - what the driver does not check
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
@@ -67,8 +68,8 @@ Additional pages:
 - [CHANGELOG](CHANGELOG.md) - the release history
 - [Regression Tests](./RegresssionTests/README.md) - the test programs and their results
 - [Test Coverage](./RegresssionTests/COVERAGE.md) - which program checks which method and behavior
-- [Regression Suite Theory of Operations](./RegresssionTests/THEOPS.md) - how the suite proves the flash itself is right, why it is built that way, and what it cannot see
-- [Certifying a Driver by Measuring It](./DOCs/CERTIFYING-THE-DRIVER.md) - a case study: the bus instrument on the flash's own pins, what it bought us, and how to do the same for your driver
+- [Regression Suite Theory of Operations](./RegresssionTests/THEOPS.md) - how the suite checks the flash against the format rules, and what it cannot see
+- [Certifying a Driver by Measuring It](./DOCs/CERTIFYING-THE-DRIVER.md) - a case study: the bus instrument on the flash's pins, what it bought us, and how to do the same for your driver
 - [Contributing](CONTRIBUTING.md) - how to send a clean pull request
 
 ## The Project
@@ -96,7 +97,7 @@ The following files can be found at the top level of this repository:
 | [`flash_fs_folders_demo.spin2`](./flash_fs_folders_demo.spin2) | An interactive terminal demo of the folder object
 | [`examples/`](./examples/) | Example programs: a short, non-interactive program using the folder object
 
-Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one folder, with a **_README_.txt** that lists them, the **CHANGELOG.md**, the **copyright** and the **LICENSE**:
+Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one folder, with a **\_README\_.txt** that lists them, the **CHANGELOG.md**, the **copyright** and the **LICENSE**:
 
 | Release zip | What it holds |
 | --- | --- |
@@ -108,9 +109,9 @@ Will it fit your project?
 | Question | Answer |
 | --- | --- |
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
-| How much hub RAM? | 34,468 bytes at the default of 2 open files, compiled with pnut-ts v1.55.13 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
+| How much hub RAM? | 34,468 bytes at the default of 2 open files, compiled with **pnut-ts** v1.55.13 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The P2 Edge Module; the driver uses pins P58 to P61 |
-| Which compilers? | pnut-ts v1.55.13: the driver, the folder object and the full regression suite, run on a P2 Edge; the demos and the example compile with no warning. The suite checks the flash itself: each call that changes it is audited block by block against the format rules, then read back through the API ([Regression Tests](./RegresssionTests/README.md)). FlexSpin 7.6.1: the driver, the folder object, the demos, the example, the audit and the FSCK compile with no warning or error. Propeller Tool: not tested, and it cannot build the audit or the FSCK, which need pnut-ts or FlexSpin ([Utilities](UTILITIES.md#building-them)). |
+| Which compilers? | **pnut-ts** v1.55.13: the driver, the folder object and the full regression suite, run on a P2 Edge ([Regression Tests](./RegresssionTests/README.md)); the demos and the example compile with no warning. **FlexSpin** 7.6.1: the driver, the folder object, the demos, the example, the audit and the FSCK compile with no warning or error. **Propeller Tool**: not tested, and it cannot build the audit or the FSCK, which need **pnut-ts** or **FlexSpin** ([Utilities](UTILITIES.md#building-them)). |
 
 ## Flash Filesystem Features
 
@@ -125,7 +126,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - Read-Modify-Write supported, see [Features of Note](USING.md#features-of-note)
 - Circular file writes supported, see [Features of Note](USING.md#features-of-note)
 - Supports multi-cog use, see [Multi-cog use](USING.md#multi-cog-use)
-- Bulk transfers: `read()`, `write()`, `rd_str()` and `wr_str()` move runs of bytes, not one byte per call, see [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md)
+- Bulk transfers: `read()`, `write()`, `rd_str()` and `wr_str()` move a run of bytes in each call, see [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md)
 - Handle numbers count from 0 (the default) or from 1 (`HANDLE_BASE`), see [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver)
 - `error()` is kept per cog and holds the reason for the last failed call
 - `sync()` commits every file open for writing, and `abandon()` backs out a handle's uncommitted writes
@@ -137,7 +138,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 
 The driver runs at any system clock up to 320 MHz. Its SPI timing is counted in system clocks, so it has no lower limit: a slower clock makes every operation proportionally slower. It is certified at 320 MHz on a P2 Edge.
 
-`mount()` reads every block of the flash, so it is the longest call most programs make, and the one to plan for at power-up. The time it takes for a full flash:
+`mount()` reads every block of the flash, so it is the longest call most programs make, and the one to plan for at power-up. This table gives its time for a full flash:
 
 | System clock | SPI clock | `mount()` of a full flash |
 | --- | --- | --- |
@@ -147,7 +148,15 @@ The driver runs at any system clock up to 320 MHz. Its SPI timing is counted in 
 | 80 MHz | 10 MHz | 21.6 s |
 | 20 MHz (RCFAST) | 2.5 MHz | 86.5 s |
 
-The 320 MHz figure was measured on a P2 Edge. The others are scaled from it, since every step of a mount is counted in system clocks. A flash that holds less mounts faster: `mount()` reads in full only the blocks in use, so at 320 MHz each block in use adds about 1.35 ms. A mount with 294 blocks in use took 0.46 s (measured), and a half-full flash takes about 2.7 s (interpolated between the two measurements). Rates for reading and writing are in [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md).
+The other figures are scaled from the 320 MHz measurement, since every step of a mount is counted in system clocks. A flash that holds less mounts faster, because `mount()` reads in full only the blocks in use, and at 320 MHz each block in use adds about 1.35 ms:
+
+| Blocks in use | `mount()` at 320 MHz |
+| --- | --- |
+| 294 | 0.46 s (measured) |
+| Half of the 3,968 | about 2.7 s (interpolated between the 294-block and full-flash measurements) |
+| All 3,968 | 5.4 s (measured) |
+
+Rates for reading and writing are in [SPI Performance Analysis](DOCs/SPI-PERFORMANCE-ANALYSIS.md).
 
 ## Quick start
 
@@ -198,6 +207,7 @@ The driver does not check or handle these. They are also listed in the driver's 
 
 - **Two copies of an ID, at most.** A power loss part-way through moving a block leaves two blocks with one ID, and `mount()` resolves the pair by keeping the newer. It assumes no ID is held by more than two blocks.
 - **A partial read does not check the CRC.** Every call that loads a whole block checks its CRC, and returns E_BAD_BLOCK on a damaged block without changing the flash. A call that reads only part of a block (a name lookup, a file size, a listing) does not, and the next `mount()` removes a damaged file.
+
 ## How to Contribute
 
 This is a project supporting our P2 Development Community. Please feel free to contribute to this project. You can contribute in the following ways:

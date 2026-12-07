@@ -18,7 +18,7 @@ On this Page:
 
 - [1. Background: flash\_fs and Hub RAM](#1-background-flash_fs-and-hub-ram) - why the driver is DAT-heavy
 - [2. Generating Map and Listing Files](#2-generating-map-and-listing-files) - the pnut-ts flags
-- [3. Driver Standalone: Reading the Map File](#3-driver-standalone-reading-the-map-file) - the driver's own footprint
+- [3. Driver Standalone: Reading the Map File](#3-driver-standalone-reading-the-map-file) - the driver's footprint
 - [4. DAT Section Breakdown](#4-dat-section-breakdown) - every DAT variable, by category
 - [5. Impact of MAX\_FILES\_OPEN](#5-impact-of-max_files_open) - what each handle costs
 - [6. Analyzing a Program That Uses flash\_fs](#6-analyzing-a-program-that-uses-flash_fs) - the demo program as an example
@@ -51,7 +51,7 @@ The **binary file** (.bin) includes the code/data region plus a ~6 KB P2 loader 
 
 ### Why flash\_fs is DAT-Heavy
 
-Unlike many Spin2 objects that store per-instance state in VAR, **flash_fs** stores nearly all state in DAT. This is a deliberate design choice: DAT variables are shared across all cogs and accessible via absolute addresses, which is required for the driver's LOCK-based multi-cog synchronization. The consequence is that the driver's VAR footprint is minimal (8 bytes) while its DAT footprint dominates (about 20 KB at default settings).
+Unlike many Spin2 objects that store per-instance state in VAR, **flash_fs** stores nearly all state in DAT. This is a deliberate design choice: DAT variables are shared across all cogs and accessible via absolute addresses, which suits the driver's LOCK-based multi-cog synchronization. The consequence is that the driver's VAR footprint is minimal (8 bytes) while its DAT footprint dominates (about 20 KB at default settings).
 
 ---
 
@@ -69,7 +69,7 @@ The pnut-ts compiler has two diagnostic output flags:
 The **flash_fs** object has a `PUB null()` placeholder method as entry point 0, which allows standalone compilation:
 
 ```bash
-# Driver alone -- generates map + listing + binary
+# Driver alone - generates map + listing + binary
 pnut-ts -m -l flash_fs.spin2
 ```
 
@@ -180,7 +180,7 @@ The 34,460-byte image breaks down into three regions:
 
 | Region | Size | % of Image |
 |---|---|---|
-| Method table (117 entries x 4 B: one per method, 116, and one more) | 468 B | 1.4% |
+| Method table (117 entries x 4 B: the 116 methods and one more) | 468 B | 1.4% |
 | DAT section (static data) | 20,184 B | 58.6% |
 | Bytecodes (compiled methods) | 13,808 B | 40.1% |
 | **Total** | **34,460 B** | **100%** |
@@ -295,7 +295,7 @@ Each row is a compiled map of **flash_fs.spin2** (pnut-ts v1.55.13, `-m`) in a t
 
 **NOTE:** *The one-handle image is 73 bytes smaller than the 4,264-byte step predicts, so the DAT delta at 1 handle is the measured 4,337.*
 
-The block translation tables and temporary buffer are not affected by `MAX_FILES_OPEN` - they remain at 7,452 B and 4,096 B respectively regardless of handle count.
+The block translation tables and the temporary buffer stay at 7,452 B and 4,096 B respectively whatever the value of `MAX_FILES_OPEN`.
 
 ---
 
@@ -340,7 +340,7 @@ When **flash_fs** is included as a child object in a program, the map file shows
 | flash\_fs (driver) | 34,460 B | 98.6% | Flash filesystem driver |
 | **Total** | **34,952 B** | **100%** | (includes 1 byte of alignment padding) |
 
-The driver dominates at 98.6% of code/data. The demo application adds only 491 bytes of its own code. VAR is 12 bytes in total (4 bytes for the demo and 8 for the driver).
+The driver dominates at 98.6% of code/data. The demo application adds only 491 bytes of code. VAR is 12 bytes in total (4 bytes for the demo and 8 for the driver).
 
 The binary file is 41,232 bytes (34,952 code/data plus the ~6 KB P2 loader stub).
 
@@ -348,7 +348,7 @@ The binary file is 41,232 bytes (34,952 code/data plus the ~6 KB P2 loader stub)
 
 ## 7. Calculating Total Runtime Hub RAM
 
-The binary file size is NOT your runtime memory footprint. Runtime hub RAM usage is:
+The runtime memory footprint differs from the binary file size, which includes the loader stub and leaves out the VAR region and the stacks. Runtime hub RAM usage is:
 
 ```text
 Runtime Hub RAM = Code/Data + VAR + Stacks
@@ -360,7 +360,7 @@ The map file gives you the first two directly from the SUMMARY block. Stacks mus
 
 Every cog running Spin2 code needs a stack. The top-level cog uses the remainder of hub RAM above the program as its stack. Additional cogs launched with `cogspin()` use explicitly allocated stack buffers (typically declared in DAT or VAR).
 
-The **flash_fs** driver itself does not launch any additional cogs - it runs entirely within the calling cog's context using LOCK-based synchronization. So there are no hidden stack allocations within the driver.
+The **flash_fs** driver itself does not launch any additional cogs - it runs entirely within the calling cog's context using LOCK-based synchronization, so the driver allocates no stack of its own.
 
 ### Complete Accounting Example
 
@@ -382,7 +382,7 @@ The demo program takes 34,964 of the 524,288 bytes (6.7%). Even with `MAX_FILES_
 
 ## 8. Sizing Audit Methodology
 
-This section describes a repeatable process for auditing the memory footprint of **flash_fs** in your project.
+Follow these steps to audit the memory footprint of **flash_fs** in your project:
 
 ### Step 1: Measure the Driver in Isolation
 
@@ -529,7 +529,7 @@ The object's DAT, by variable:
 | The other 8 variables | 98 B |
 | **Total DAT** | **3,298 B** |
 
-The object's own constants are `MAX_OPEN_DIRS` (default 3), which sizes `DIRDEDUP`, `DIRPREFIXTEXT` and the rest of the listing table, and the forwarded `MAX_FLASH_BUFFERS`, which sets the driver's open-file count and costs the per-handle figure of [Section 5](#5-impact-of-max_files_open). A listing takes no driver handle and no buffer. [What it costs in hub RAM](../FOLDERS.md#what-it-costs-in-hub-ram) in the folder page gives whole programs built with and without the object. To measure a folder program yourself, use the method of [Section 8](#8-sizing-audit-methodology) on a top-level object that declares **flash_fs_folders.spin2** and **flash_fs.spin2** with the same overrides.
+The object's constants are `MAX_OPEN_DIRS` (default 3), which sizes `DIRDEDUP`, `DIRPREFIXTEXT` and the rest of the listing table, and the forwarded `MAX_FLASH_BUFFERS`, which sets the driver's open-file count and costs the per-handle figure of [Section 5](#5-impact-of-max_files_open). A listing takes no driver handle and no buffer. [What it costs in hub RAM](../FOLDERS.md#what-it-costs-in-hub-ram) in the folder page gives whole programs built with and without the object. To measure a folder program yourself, use the method of [Section 8](#8-sizing-audit-methodology) on a top-level object that declares **flash_fs_folders.spin2** and **flash_fs.spin2** with the same overrides.
 
 ---
 

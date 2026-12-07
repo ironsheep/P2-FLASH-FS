@@ -2,41 +2,39 @@
 
 ## v2.2.0 (2026-12-07)
 
-Folders over the flash, `sync()`, the rule that a name is a file or a folder, never both, a CRC check on every block a call loads, and an audit and an FSCK for a flash that may be damaged.
+Folders over the flash, and an audit and an FSCK for a damaged flash.
 
 ### New Features
 
-- `flash_fs_audit.spin2` reads every block raw and reports the files on the flash and each format rule V1 to V12 it breaks. It never writes, and it does not mount the filesystem
-- `flash_fs_fsck.spin2` audits the flash, repairs it and audits it again, and never deletes a file's data. A second file of a name, or a file whose name is also a folder, is renamed by adding `~1`, `~2` and so on to its last part
-- Both utilities, and the `flash_fs_fsck_utility.spin2` checker they share, are in both release zips. Build them with pnut-ts or FlexSpin; the Propeller Tool and PNut cannot. See [UTILITIES.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/UTILITIES.md)
-- `raw_read_block()`, `raw_read_longs()`, `raw_write_block()` and `raw_clear_bits()` read and write a block straight on the flash. They exist only when `FLASH_FS_INCLUDE_TEST` is defined: a driver built without it has none
-- `flash_fs_folders.spin2`: `/`-separated paths, a current folder for each cog, `stat()`, `getcwd()` and folder listings, described in [FOLDERS.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/FOLDERS.md)
-- The folder object's `open()` and `open_circular()` return driver handles. Declare both objects from one shared open-file constant, and the compiler builds one driver
+- `flash_fs_folders.spin2`: `/`-separated paths, a current folder for each cog, `stat()`, `getcwd()` and folder listings. See [FOLDERS.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/FOLDERS.md)
+- The folder object's `open()` and `open_circular()` return driver handles. Give its `MAX_FLASH_BUFFERS` and the driver's `MAX_FILES_OPEN` one shared value, and the compiler builds one driver
 - `MAX_OPEN_DIRS` (default 3) sets how many folder listings can be open at once. A listing takes no driver handle
-- `sync()` commits every file open for writing and leaves each open. It returns the first failure
-- `abandon()` backs out a "w", "a" or "w+" handle's writes since its last commit and frees the handle. The folder object's `copyFile()` uses it when a copy fails
+- `sync()` commits every file open for writing, leaves each one open, and returns the first failure
+- `abandon()` backs out a "w", "a" or "w+" handle's writes since its last commit and frees the handle
 - New error codes: `E_NOT_A_DIR` (-22), `E_NOT_A_FILE` (-23) and `E_BAD_BLOCK` (-24)
+- `flash_fs_audit.spin2` reports the files on the flash and each format rule V1 to V12 it breaks. It never writes, and does not mount the filesystem
+- `flash_fs_fsck.spin2` repairs the flash and audits it before and after. It never deletes a file's data, and renames a clashing name by adding `~1`, `~2`
+- Build the audit and the FSCK with pnut-ts or FlexSpin; the Propeller Tool and PNut cannot build them. See [UTILITIES.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/UTILITIES.md)
+- `raw_read_block()`, `raw_read_longs()`, `raw_write_block()` and `raw_clear_bits()` read and write a block directly on the flash, in a build that defines `FLASH_FS_INCLUDE_TEST`
 - `flash_fs_folders_demo.spin2`: an interactive terminal demo of folders, with Jon McPhalen's demo commands made folder-aware, plus `cd`, `pwd` and `tree`
 - `examples/flash_fs_folders_example.spin2`: a short program that builds a folder tree, lists it, and moves, copies and renames files
 
 ### Improvements
 
-- The regression suite checks the flash itself. Each of its 30 programs reads the flash raw around every call that changes it, and proves the call changed exactly what it should and nothing else before reading the result back through the API. All 3,335 tests pass on a P2 Edge, and every one of 33 deliberate defects planted in the driver makes a program fail
-- `RegresssionTests/THEOPS.md` describes how the regression suite proves the flash itself: the raw checker it uses as its oracle, the audit of each call, the bus journal, the full check at each group end, how each check is shown able to fail, how a run is certified, and what the suite cannot see
-- `DOCs/CERTIFYING-THE-DRIVER.md` is a case study of certifying the driver by measuring it: the bus instrument that records each erase, page program and write enable on the flash's own pins, how each audited call is captured, how the instrument was itself certified, the time and strength it gave, and the parts a developer can reuse for a driver of their own
-- The driver's and the folder object's method descriptions now say what a caller needs before the first call: `mount()` reads every block, about 5.4 s for a full flash on a P2 Edge at 320 MHz, and the points where a call differs from its POSIX namesake are named (`seek()` never extends a file, `rename()` never replaces a file, `delete()` refuses an open file). No behavior changed
+- Every block a call loads is checked against its CRC, at about 205 µs per block, and a damaged block returns `E_BAD_BLOCK`
+
+### Bug Fixes
+
+- `rename()` of a v1.4 file keeps every byte. It could drop up to 4,095 leading bytes, or leave a file the next `mount()` removed. Files from v2.0.0 onward were unaffected
+- Growing a v1.4 circular file past its limit with `open_circular()` in append mode keeps the file findable by name. Files written by v2.0.0 or later were unaffected
+- `directory()` no longer lists a file two or three times while another file is open for writing past its first block
+- A block damaged after `mount()` is no longer copied or rewritten with a fresh CRC. The call returns `E_BAD_BLOCK`, and the next `mount()` removes the file
+- A handle reused after its file was left open across a flash failure, `mount()` or `format()` no longer shifts a "w" or "a" file's bytes or records a wrong length
+- `seek()` on such a reused handle no longer refuses a position inside the file
 
 ### Breaking Changes
 
 - **BREAKING**: `open()` in "w", "a" or "w+", `open_circular()`, `create_file()` and `rename()` refuse a name that is both a file and a folder, such as `a/b` beside the file `a`, with `E_NOT_A_DIR` or `E_NOT_A_FILE`. Names without `/` are unaffected; files on the flash stay readable.
-
-### Bug Fixes
-
-- `rename()` of a file written by v1.4 keeps every byte of the file. It could drop up to 4,095 leading bytes, or leave a file the next `mount()` removed. Files written by v2.0.0 or later were unaffected
-- Growing a v1.4 circular file past its limit with `open_circular()` in append mode keeps the file findable by name. Files written by v2.0.0 or later were unaffected
-- `directory()` lists each file once while another file is open for writing past its first block. Before, it could list a file two or three times
-- A block damaged after `mount()` is never copied or rewritten with a fresh CRC. The call returns `E_BAD_BLOCK`, and the next `mount()` removes the file
-- A handle reused after a file was left open across a flash failure, `mount()` or `format()` starts clean. Before, it kept the old file's position, so a "w" or "a" file written through it could have its bytes shifted and its length recorded wrong, with no error reported, and it kept the old file's size limit, so `seek()` could refuse a position inside the file. Affects v2.1.0 and earlier
 
 ## v2.1.0 (2026-11-26)
 

@@ -6,9 +6,9 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](../LICENSE)
 
-On this page you'll learn how the regression suite of our Flash FS proves that the flash is right, and what that proof does and does not cover. The suite runs on a Parallax Propeller 2 [P2 or P2X8C4M64P], on a Parallax P2 Edge Module (#P2-EC), against the 16 MB flash chip (a W25Q128JV) on the module. If you maintain or extend the suite, this page says how each part works and why it is built that way. If you want to know what "certified" means for this driver, read [How a run is certified](#how-a-run-is-certified), [The wins](#the-wins) and [Its limits](#its-limits).
+On this page you'll learn how the regression suite of our Flash FS proves that the flash is right, and what that proof does and does not cover. The suite runs on the Parallax Propeller 2 [P2 or P2X8C4M64P] and tests the 16 MB flash chip (a W25Q128JV) on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). Every run reported here was made on a #P2-EC. If you want to know what "certified" means for this driver, read [How a run is certified](#how-a-run-is-certified), [The wins](#the-wins) and [Its limits](#its-limits).
 
-The format rules the suite checks against are in [Checking a flash](../THEOPSv2.md#checking-a-flash-v), and this page builds on that section without repeating it. The test programs and their results are in [Regression Tests](README.md), and the pattern for writing one is in [Adding a test](../CONTRIBUTING.md#adding-a-test).
+The format rules the suite checks against are in [Checking a flash](../THEOPSv2.md#checking-a-flash-v). The test programs and their results are in [Regression Tests](README.md), and the pattern for writing one is in [Adding a test](../CONTRIBUTING.md#adding-a-test).
 
 ## Table of Contents
 
@@ -21,7 +21,7 @@ On this Page:
 - [The bus journal for each call](#the-bus-journal-for-each-call) - what the flash was sent, the checks J1 to J7, strict reading
 - [The group end](#the-group-end) - the full tier, the tables, and mount and unmount changing nothing
 - [How a check is proven able to fail](#how-a-check-is-proven-able-to-fail) - self-tests, builds made to fail, driver mutants
-- [How a run is certified](#how-a-run-is-certified) - the manifest, the sealed images and the bench that compiles nothing
+- [How a run is certified](#how-a-run-is-certified) - the manifest, the sealed images and the runner that compiles nothing
 - [The wins](#the-wins) - what the method catches that a read-back suite cannot
 - [Its limits](#its-limits) - what no check here can see
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
@@ -33,7 +33,7 @@ Additional pages:
 - [Test Coverage](COVERAGE.md) - which program checks which method and behavior
 - [Theory of Operations](../THEOPSv2.md) - block formats, life cycles, and the rules V1 to V12 the suite checks
 - [Utilities](../UTILITIES.md) - the audit and the FSCK, which run the same checker
-- [Certifying a Driver by Measuring It](../DOCs/CERTIFYING-THE-DRIVER.md) - the bus journal as a case study, for a developer certifying a driver of their own
+- [Certifying a Driver by Measuring It](../DOCs/CERTIFYING-THE-DRIVER.md) - the bus journal as a case study, for a developer certifying another driver
 - [Contributing](../CONTRIBUTING.md) - how to send a clean pull request, and how to add a test
 
 ## Concepts
@@ -50,31 +50,31 @@ Additional pages:
 
 **A snapshot**: a copy of the checker's block table and file table, taken at a begin.
 
-**The chain**: a passing audit end keeps the checker's tables as the snapshot the next `auditBegin()` starts from, so the flash is scanned once for each audited call and not twice.
+**The chain**: a passing audit end keeps the checker's tables as the snapshot the next `auditBegin()` starts from, so the flash is scanned once for each audited call instead of twice.
 
-**The journal**: a record of the erase, page program and write enable commands the flash is sent, made by the bus logger on the flash's own pins. **The window** is the stretch of bus activity one journal holds.
+**The journal**: a record of the erase, page program and write enable commands the flash is sent, made by the bus logger on the flash's pins. **The window** is the stretch of bus activity one journal holds.
 
 **A seed**: the number that fixes every byte of a file the suite writes. The bytes are regenerated from it when they are checked, never stored.
 
 **The group end**: `auditGroupEnd()`, the full tier at the end of a group of tests.
 
-**A sealed image**: a compiled program whose md5 and size are listed in the manifest. The bench runs sealed images and compiles nothing.
+**A sealed image**: a compiled program whose md5 and size are listed in the manifest. The runner runs only sealed images and compiles nothing.
 
 ## Why the suite certifies the flash
 
-A test that writes a file and then reads it back through `open()` and `read()` asks the driver whether the driver did right. It shows that the driver answers consistently with itself. It cannot show that the flash holds what the format says it should hold. A driver can program a wrong CRC, leave a stale copy of a block, write one block too many or spend an erase on a block that did not need one, and still return every byte it was given.
+A test that writes a file and then reads it back through `open()` and `read()` asks the driver whether the driver did right. It shows only that the driver answers consistently with itself, and cannot show that the flash holds what the format says it should hold. A driver can program a wrong CRC, leave a stale copy of a block, write one block too many or spend an erase on a block that did not need one, and still return every byte it was given.
 
-So the suite takes no call on the driver's word. For each call that changes the flash, a test reads the flash raw, before and after, proves what changed against the format rules, and only then reads the result back through the API. The read back still has a job: it checks the API's own answers, against a flash already proved right. A state the API cannot make, such as a damaged block, a power cut's leftovers or a file written by v1.4, is planted raw. Raw writes, and raw commands sent on the flash's bus, serve only to plant a state or a fault that a check must then find.
+For that reason the suite does not accept a call on the driver's word. For each call that changes the flash, a test reads the flash raw, before and after, proves what changed against the format rules, and only then reads the result back through the API. The read back still has a job, which is to check the answers the API gives against a flash already proved right. A state the API cannot make, such as a damaged block, a power cut's leftovers or a file written by v1.4, is planted raw. Raw writes, and raw commands sent on the flash's bus, serve only to plant a state or a fault that a check must then find.
 
 ## The raw checker is the source of truth
 
-The checker is the one oracle. Four choices make it independent of the driver:
+The checker is the suite's one oracle, and four choices make it independent of the driver:
 
 | Choice | Why |
 | --- | --- |
-| It reads the flash only through the driver's `raw_read_block()` and `raw_read_longs()`, and calls no driver method that decodes a block | The driver's own decoding is the thing under test. A checker that used it would agree with the driver by construction |
+| It reads the flash only through the driver's `raw_read_block()` and `raw_read_longs()`, and calls no driver method that decodes a block | The driver's decoding is what is under test. A checker that used it would agree with the driver by construction |
 | It decodes each block from [Checking a flash](../THEOPSv2.md#checking-a-flash-v), and computes every CRC itself with `GETCRC` | A misreading of the format has to be made twice, in two pieces of code that share no constant, to go unseen |
-| The harness holds its own copy of the format constants and decoders, apart from the names the driver and the checker use | A checker that misreads the format cannot agree with a test by sharing a constant |
+| The harness holds a separate copy of the format constants and decoders, apart from the names the driver and the checker use | A checker that misreads the format cannot agree with a test by sharing a constant |
 | A test computes every expected value from the format and from the bytes it wrote. `data_crc()` is the one checker method an expected value is computed with, and the checker's contract for it is the reason | The expected value never comes from the thing being checked |
 
 The checker has two tiers, and both apply V1 to V10 and V12:
@@ -82,7 +82,7 @@ The checker has two tiers, and both apply V1 to V10 and V12:
 | Tier | Method | What it reads | What it cannot see |
 | --- | --- | --- | --- |
 | Fast | `check()` | the first long and the long at `$FFC` of every block, and the whole of each block those two class active, or inactive and not erased | a byte written in the body of an erased or a cancelled block: nothing in either body decides a rule or a class of this tier |
-| Full | `check_full()` | every block whole, proves each erased block all `$FF`, digests every block, computes every file's data CRC | nothing inside the file system that the fast tier sees; it reads every block, so it takes some seconds |
+| Full | `check_full()` | every block whole, which takes some seconds: proves each erased block all `$FF`, digests every block, computes every file's data CRC | nothing in the file system; V11 lies outside it, and the engine never reports it |
 
 The engine never reads outside the file system, so it never reports V11. A program proves V11 by comparing what it reads there before and after.
 
@@ -128,19 +128,15 @@ Basically, this figure shows that the checks wrap the call and that the read bac
 
 An audit with no expectation fails, so a call that changes nothing declares `expectNoChange()`. A call that must be refused is audited the same way, and its audit is the proof that it changed no block.
 
-A block **changed** when its first long, its stored CRC, its class or the checker's verdict on its block CRC reads differently from the snapshot. An expectation **accounts for** a block when it names the block and has proved the block's new state. Every block an expectation accounts for is read with `raw_read_block()` and decoded with the harness's own copy of the format. Each finding prints as one line, with the rule or expectation, the block address and the file name, and the values found and expected on the line after it.
+A block **changed** when its first long, its stored CRC, its class or the checker's verdict on its block CRC reads differently from the snapshot. An expectation **accounts for** a block when it names the block and has proved the block's new state. Every block an expectation accounts for is read with `raw_read_block()` and decoded with the harness's copy of the format. Each finding prints as one line, with the rule or expectation, the block address and the file name, and the values found and expected on the line after it.
 
-`auditEnd()` and `auditGroupEnd()` return TRUE or FALSE and keep no counts. The test records the verdict with its own **RT_utilities** counts, and can expect FALSE where it shows that a wrong expectation fails.
+`auditEnd()` and `auditGroupEnd()` return TRUE or FALSE and keep no counts. The test records the verdict with the **RT_utilities** counts, and can expect FALSE where it shows that a wrong expectation fails.
 
 ### Seeded data
 
 A file the suite writes holds the bytes of one seed. `patternByte()` gives the byte at each file offset, and the audit regenerates every byte a file should hold from the seed and compares it, one by one, with the bytes it read raw. Bytes written in more than one run are declared with `expectRun()` and `expectRunFill()`. Each expectation is printed as it is declared, with its seed, so a run can be repeated.
 
-Three reasons for seeds:
-
-- Nothing is stored, so a file of 1 MB costs the suite no RAM and the comparison covers every byte.
-- A byte in the wrong place reads wrong. The pattern mixes in each file offset, so a block written at the wrong offset, or the bytes of another file, do not match.
-- A case that is written twice gets a seed of its own each time. A block that the second write programs with the very bytes it already holds would otherwise read the same at the end as at the begin, and the whole-flash audit would not see it.
+Because nothing is stored, a file of 1 MB costs the suite no RAM and the comparison covers every byte. The pattern mixes in each file offset, so a byte in the wrong place reads wrong: a block written at the wrong offset, or the bytes of another file, do not match. A case that is written twice gets a different seed each time, because a block that the second write programs with the bytes it already holds would otherwise read the same at the end as at the begin, and the whole-flash audit would not see it.
 
 The write helpers, `writeFile()`, `appendFile()`, `writeAndClose()`, `writePattern()`, `closeFile()` and `rewriteAt()`, write in chunks of at most one body block's data bytes, 4,088. A chunk then crosses at most one block end and makes at most one allocation.
 
@@ -158,7 +154,7 @@ The harness header states nine rules for how blocks written inside an audit are 
 | R2 | a block's first copy is programmed for lifecycle 011, and each rewrite moves the copy one step on round the ring 011, 101, 110 and cancels the copy before it |
 | R3 | a move inside the audit is counted, and the count must equal the moves the test declares |
 | R4 | an old copy that a move took again, in a trimming close, is proved byte by byte |
-| R5 | a head that a `rename()` took for itself is proved from the exact copy the move left |
+| R5 | a head that a `rename()` took is proved from the exact copy the move left |
 | R6 | a block of the begin that is moved twice stays under the bound a test declares |
 | R7 | with a writer open, `expectNoChange()` means no block differs, a head copy or a body block included |
 | R8 | a fork of the begin that `abandon()` cancels is proved cancelled, every block of it, every byte |
@@ -166,7 +162,7 @@ The harness header states nine rules for how blocks written inside an audit are 
 
 ### The chain
 
-`auditBegin()` of a chained audit scans nothing. That is the point of the chain: one flash scan for each audited call. It has a cost, which the design pays for in two ways. The copied snapshot would hide a change made between two audits, so:
+The `auditBegin()` of a chained audit scans nothing, which is the point of the chain: one flash scan for each audited call. The cost is that the copied snapshot would hide a change made between two audits, and the design guards against that in two ways:
 
 - a program calls `auditForget()` after it changes the flash outside any audit by anything but the harness's write helpers (setup writes it does not audit, raw plants, a `format()` it does not prove, a `mount()` that repairs), and the next begin then scans;
 - a change that is not forgotten shows at the next `auditEnd()` as a block no expectation accounts for, with a note that the begin was chained, and the bus journal names it as well (see [The bus journal for each call](#the-bus-journal-for-each-call)).
@@ -177,26 +173,26 @@ A `format()` is proved by `auditFormatted()`, called straight after it. Its one 
 
 ### Faulted flash and damaged flash
 
-Two more begins serve the states the API cannot make:
+The states the API cannot make are audited with two more begins:
 
 - `auditBeginFaulted()`, with the filesystem not mounted, records the violations a planted flash shows. The test declares one `expectRepair()` for each, then calls `mount()`, and `auditEnd()` proves that `mount()` cancelled exactly those blocks and changed nothing else.
-- A call made over a damaged block is audited as any other, with one `expectDamaged()` for each violation the damage shows. The call must leave them in place, and a block that did not change is proved so in every byte, by a CRC of all 4,096 bytes kept at the begin, since the checker's own comparison cannot see a byte written in a block whose CRC fails before and after.
+- A call made over a damaged block is audited as any other, with one `expectDamaged()` for each violation the damage shows. The call must leave them in place, and a block that did not change is proved so in every byte, by a CRC of all 4,096 bytes kept at the begin, since the checker's comparison cannot see a byte written in a block whose CRC fails before and after.
 
 ### Read back, last
 
-After a passing audit the program reads the result through the API: the sizes, the seeks, the typed reads, the error codes. These checks run against a flash the audit has already proved, so a wrong answer is the API's and not the flash's.
+After a passing audit the program reads the result through the API: the sizes, the seeks, the typed reads, the error codes. These checks run against a flash the audit has already proved, which makes a wrong answer the API's.
 
 ## The bus journal for each call
 
-The audit proves what the flash holds. The journal says what the flash was sent. The two are independent witnesses of one call, and the audit uses the second to read less and to see more.
+The audit proves what the flash holds, and the journal records what the flash was sent. The two are independent witnesses of one call, and the audit uses the journal to read less of the flash and to see more of what happened to it.
 
 ### What records the journal
 
-The journal is made by the bus instrument, **Stephen M Moraco's** object **isp_bus_monitor.spin2**, with a flash decoder added for this suite (`BUS_LOG_FLASH`). Its source is in [RegresssionTests/instrument](instrument/isp_bus_monitor.spin2), and its host tools are in [tools/bus_instrument](../tools/bus_instrument/README.md). The logger runs on cog 7. It reads the flash's own DI, CLK and CS pins (P59, P60 and P61) through a receiver on the free pin P57, so it needs no wire and drives no pin. It keeps one 16-byte record for each write enable (`$06`), sector erase (`$20`) and page program (`$02`), and for each opcode the driver never sends, and for each transaction cut short or carrying bytes past what its opcode takes (a LOST record). It counts the reads (`$03`), the status polls (`$05`) and the unique-ID reads (`$4B`) and keeps none of them.
+The journal is made by the bus instrument, my object **isp_bus_monitor.spin2**, with a flash decoder added for this suite (`BUS_LOG_FLASH`). Its source is in [RegresssionTests/instrument](instrument/isp_bus_monitor.spin2), and its host tools are in [tools/bus_instrument](../tools/bus_instrument/README.md). The logger runs on cog 7. It reads the flash's DI, CLK and CS pins (P59, P60 and P61) through a receiver on the free pin P57, so it needs no wire and drives no pin. It keeps one 16-byte record for each write enable (`$06`), sector erase (`$20`) and page program (`$02`), and for each opcode the driver never sends, and for each transaction cut short or carrying bytes past what its opcode takes (a LOST record). It counts the reads (`$03`), the status polls (`$05`) and the unique-ID reads (`$4B`) and keeps none of them.
 
-The logger is trusted only because it has its own test. **RT_bus_log_tests** drives known traffic through the driver's raw methods and checks each journal three ways: against the commands the program issued, against a raw scan of the whole flash before and after (the blocks that changed must be exactly the blocks the journal names), and, for the malformed commands it sends on purpose, against the alarm record each must give.
+The logger is trusted on the strength of a test program written for it. **RT_bus_log_tests** drives known traffic through the driver's raw methods and checks each journal three ways: against the commands the program issued, against a raw scan of the whole flash before and after (the blocks that changed must be exactly the blocks the journal names), and, for the malformed commands it sends on purpose, against the alarm record each must give.
 
-The harness gives the logger 16,384 bytes of record memory: 1,024 records. A block the driver programs is 36 records: a write enable and an erase, sixteen pairs of write enable and page program, and a write enable and the activation. A margin of 64 records is kept free, so a window holds the commands of 26 blocks. A file of more than 106,156 bytes is more than one window holds.
+The harness gives the logger 16,384 bytes of record memory: 1,024 records. A block the driver programs is 36 records: a write enable and an erase, sixteen pairs of write enable and page program, and a write enable and the activation. A margin of 64 records is kept free, so a window holds the commands of 26 blocks, and a file of more than 106,156 bytes does not fit in one window.
 
 A program that uses the journal sets `DEBUG_COGS = %0111_1111` and `DEBUG_PIN_RX = 54` in its top CON, so that cog 7 takes no debug interrupt and P63 is not the debugger's receive pin.
 
@@ -204,7 +200,7 @@ A program that uses the journal sets `DEBUG_COGS = %0111_1111` and `DEBUG_PIN_RX
 
 The window opens at each **chain point**: a passing `auditEnd()`, `auditGroupEnd()` or `auditFormatted()`, and the scan of a begin that does not chain. It does not open at `auditBegin()`.
 
-Why: a chained `auditBegin()` scans nothing. A change made after the last passing end and before the begin would be missed by a window armed at the begin, and the copied snapshot would hide it for the rest of the run. A window armed at the chain point holds every command since the last chain point, so an unaudited change is in the audit's journal. Wherever the chain is dropped, the window is closed and its records discarded, so the chain holds only while a window is open.
+A chained `auditBegin()` scans nothing, so a change made after the last passing end and before the begin would be missed by a window armed at the begin, and the copied snapshot would hide it for the rest of the run. A window armed at the chain point holds every command since the last chain point, so an unaudited change is in the audit's journal. Wherever the chain is dropped, the window is closed and its records discarded, so the chain holds only while a window is open.
 
 ### The checks
 
@@ -220,7 +216,7 @@ A journaled `auditEnd()` reads one long of block 0, so that every window carries
 | J6 | an erase or a page program has no write enable before it |
 | J7 | an erase or a page program is outside the file system: below `FIRST_BLOCK` (the boot image) or past the last block |
 
-J1 to J4 say whether the logger saw the call. A journal that fails any of them names no block that can be trusted, and `auditEnd()` then reads the whole flash with `check()`, as it does for an audit with no journal. A flash with a dead receiver therefore fails the audit, and does not pass it on faith.
+J1 to J4 say whether the logger saw the call. A journal that fails any of them names no block that can be trusted, and `auditEnd()` then reads the whole flash with `check()`, as it does for an audit with no journal. A flash with a dead receiver therefore fails the audit.
 
 ### Reading it strictly
 
@@ -228,7 +224,7 @@ The blocks that the erases and page programs name are read and classed by `check
 
 The journal is also read in the other direction, and strictly. A block that a command erased or programmed, and that no expectation accounts for, is a finding **whether or not its bytes changed**. The reverse, an expectation that accounts for a block no command named, is shown as a note when the audit fails: the block's entry is the snapshot's, so the proof that needed it changed has already failed on it.
 
-Why strict: this is where the journal is stronger than a whole-flash read, and not only cheaper. Three cases leave a block's entry unchanged, so a comparison of entries cannot fail them, and a command still names the block: an identical rewrite, a program into the body of an erased or a cancelled block (the fast tier reads two longs and misses it), and a command that ends with the block as it was. Without the strict reading the journal would save time and add nothing else.
+The strict reading is where the journal is stronger than a whole-flash read, as well as cheaper. Three cases leave a block's entry unchanged, so a comparison of entries cannot fail them, and a command still names the block: an identical rewrite, a program into the body of an erased or a cancelled block (the fast tier reads two longs and misses it), and a command that ends with the block as it was.
 
 ### Calls too large for the window
 
@@ -241,7 +237,7 @@ A program that defines and exports `AUDIT_NO_JOURNAL` audits with the whole-flas
 - **RT_read_write_8cog_tests** starts a worker on every other cog;
 - **RT_mount_state_tests** starts a worker on every other cog, and takes every free hub lock.
 
-Their audits are as strong as the whole-flash read, and no stronger: see [Its limits](#its-limits).
+Their audits are as strong as the whole-flash read: see [Its limits](#its-limits).
 
 ## The group end
 
@@ -261,23 +257,23 @@ With the journal, the group end reads the window since the last verdict as well.
 
 ## How a check is proven able to fail
 
-A check that has never failed has not been shown to check. The suite proves each of its checks able to fail in three ways, each stronger and slower than the last.
+The suite shows that each of its checks can fail, in three ways, each stronger and slower than the last.
 
 ### The self-tests
 
-**RT_fsck_utility_tests** runs the harness on fresh flash. Each expectation passes the operation it describes, and a wrong expectation of that kind must fail: a length one byte short, one block too many rewritten, a replacement declared as a new file, a rename to another name, a move not declared, one data byte different, a file changed that no expectation names. A step that declares its operation wrongly passes only when `auditEnd()` returns FALSE. The findings that print above such a verdict are the expected ones, and the step's own comment names them.
+**RT_fsck_utility_tests** runs the harness on fresh flash. Each expectation passes the operation it describes, and a wrong expectation of that kind must fail: a length one byte short, one block too many rewritten, a replacement declared as a new file, a rename to another name, a move not declared, one data byte different, a file changed that no expectation names. A step that declares its operation wrongly passes only when `auditEnd()` returns FALSE. The findings that print above such a verdict are the expected ones, and the step's comment names them.
 
-The journal has nine steps of its own. Each declares `expectNoChange()` or the exact operation and must fail:
+The journal is tested by nine more steps. Each declares `expectNoChange()` or the exact operation and must fail:
 
 | Step | What it does to the flash | Fails on |
 | --- | --- | --- |
 | a bit cleared in the body of a cancelled block | one raw program, no entry changes | the block a command named that no expectation accounts for |
-| a cancelled block erased and programmed again with its own bytes | no byte changes | the same |
+| a cancelled block erased and programmed again with the bytes it held | no byte changes | the same |
 | the JEDEC ID read | no byte changes | J5 |
 | a file made outside any audit, then the group end | one erase and programs | the group end's journal since the last verdict |
 | a sector erase cut short after two address bytes | the chip erases nothing | J2 |
 | a sector erase with no write enable | the chip erases nothing | J6, and the named block |
-| a sector erase of the boot image's last block, with no write enable | the chip erases nothing | J7 |
+| a sector erase of the boot image's last block, with no write enable | the chip erases nothing | J6 and J7 |
 | a delete with the journal made to miss the head's frame | the file is deleted | `JOURNAL_MISSED` at the head |
 | a delete outside any audit, the journal made to miss the head's frame, then the group end | the file is deleted | the head differing from the last verdict's tables |
 
@@ -291,11 +287,11 @@ A symbol builds a program so that a check must fail on real material:
 | --- | --- | --- |
 | `AUDIT_JOURNAL_DEAD_RECEIVER` | any journaled program | the receiver's clock pad moved to P56 and held low: it sees no edge, and the first journaled `auditEnd()` fails |
 | `AUDIT_JOURNAL_SMALL` | any journaled program | a record memory of 16 records, too few for one block: the first journaled audit of a block write fails on J1 |
-| `NEG_DEAD_RECEIVER`, `NEG_SMALL_DEPTH` | **RT_bus_log_tests** | the same two faults for the logger's own test, each failing the tests it should |
+| `NEG_DEAD_RECEIVER`, `NEG_SMALL_DEPTH` | **RT_bus_log_tests** | the same two faults for the logger's test, each failing the tests it should |
 | `FSCK_TESTS_STOP_AT_FIRST_FAIL` | **RT_fsck_utility_tests** | a run that ends at its first failing group: for a build that must fail, such as a copy of the checker with one decision changed |
 | `FULL_FLASH_STOP_AT_FIRST_FAIL` | **RT_full_flash_tests** | the same, so a mutant run does not spend the whole fill |
 
-The variants are sealed into the manifest like any image, so the bench runs them without compiling.
+The variants are sealed into the manifest like any image, so they run without compiling.
 
 On the board, each journal build fails only on the checks it targets. With the dead receiver, every journaled `auditEnd()` fails on J3 and J4 and on nothing else. With the small record memory, the first audit of a block write fails on J1, and an audit with fewer records passes.
 
@@ -303,19 +299,19 @@ On the board, each journal build fails only on the checks it targets. With the d
 
 A mutant is a copy of the driver with one decision changed: a block not cancelled, a lifecycle one step too far, a name copied one character short. It is built with `--driver` and sealed with `--add-variant`, and the suite must fail on it at the test that checks that decision. Each mutant names the test it must fail at, and a mutant the suite lets through is a hole in the suite. One of them programs one extra page into the block below each block a write programs. When that block is free (erased, or cancelled), the whole-flash read cannot see it: the fast tier reads two longs of such a block, and the extra page lands past them. The journal names the block. **RT_read_write_block_tests** fails at the audit of each of its one-, two- and three-block writes, with the finding that a command programmed a block no expectation accounts for, and every one of its group ends passes. The journal alone catches this mutant.
 
-The certifying run built 33 one-change driver mutants, each against the program written to catch it, and every one failed its program; none survived. Before the run, each mutant's first failing test was derived from the code, and in 31 of the 33 the run failed first exactly there. In one, two earlier tests that the same change reaches failed first, then the derived test. In the other, `format()` itself reported the damage: the format left the top block active, its own mount removed that block, and `format()` returned `E_BAD_BLOCKS_REMOVED` where the test expects `SUCCESS`, so the run ended at that test.
+The final run of the v2.2.0 suite built 33 one-change driver mutants, each against the program written to catch it, and every one failed its program, so none survived. Before the run we derived from the code which test each mutant should fail first, and in 31 of the 33 the run failed first exactly there. The other two differed. In the first, two earlier tests that the same change reaches failed first, and the derived test failed after them. In the second, `format()` itself reported the damage: the format left the top block active, the mount inside it removed that block, and `format()` returned `E_BAD_BLOCKS_REMOVED` where the test expects `SUCCESS`, so the run ended at that test.
 
-A mutant shows that the suite catches that change. It says nothing of a change nobody tried, and the count of mutants is not a coverage measure.
+A mutant shows only that the suite catches that change.
 
 ## How a run is certified
 
-**tools/run_tests.sh** builds and runs the suite. A certification is a run of sealed images:
+**tools/run_tests.sh** builds and runs the suite. A certified run is a run of sealed images, made and used in three steps:
 
 1. A `--compile-only` run compiles every program against the shipped **flash_fs.spin2** with `-D FLASH_FS_INCLUDE_TEST`, and writes **RegresssionTests/build/bin/MANIFEST.md5**: one line for each image, with its md5, its size, its program and its options (`drivertag`, `settag`, `defines`, and the v1.4 fixture where it applies).
 2. A variant (a `--set`, a `--define` or a `--driver` build, including a mutant) is added with `--add-variant`. The lines already in the manifest stay as they were, and the run refuses if an image is missing or changed, or if the manifest already lists the program with those options.
 3. `--prebuilt` compiles nothing. It checks the md5 and size of every image the manifest lists, then downloads and runs the images asked for. It refuses on a missing manifest, a missing image, a changed image or a program the manifest does not list with the options given.
 
-Why the bench compiles nothing: the image that was built, reviewed and sealed is the image that runs. A compile on the bench could differ from it by a changed file, a different compiler or a stale copy of the driver, and nothing would show it. The runner also deletes every generated copy of the driver before each build, and refuses a build when a `flash_fs.spin2` it did not place is ahead of the shipped one.
+The runner compiles nothing during a test run because the image that was built and sealed is then the image that runs. A compile at that point could differ from it by a changed file, a different compiler or a stale copy of the driver. The runner also deletes every generated copy of the driver before each build, and refuses a build when a **flash_fs.spin2** it did not place is ahead of the shipped one.
 
 The shipped driver is the file built without the symbol. A change to the test region must leave that no-symbol build byte-identical, so that what is tested is the code that ships. The v1.4 files that **RT_read_circular_compat_tests** reads are written by the v1.4.0 driver itself, taken from its tag by the runner, and audited against the old format before they are read.
 
@@ -323,7 +319,7 @@ The same rule holds for the checker. Its journaled entry, `check_journaled()`, i
 
 A program passes when its log holds a `RESULT: PASS` line whose counts agree. The runner marks a log FAIL for any `BAD TEST COUNTS` line, for a `RESULT: FAIL` line, for a compiler message other than the banner lines, or for a timeout, and UNKNOWN for a log with no usable summary. The log of each program's last plain run is committed beside it, and [Regression Tests](README.md) gives its counts.
 
-The certifying run: 30 programs and 3,335 tests, every one passing, with images built by pnut-ts v1.55.13, on a Parallax P2 Edge Module at a 320 MHz system clock.
+The final run of the v2.2.0 suite covered 30 programs and 3,335 tests, every one passing, with images built by **pnut-ts** v1.55.13 on a #P2-EC at a 320 MHz system clock.
 
 ## The wins
 
@@ -344,51 +340,53 @@ What the release says it fixed is in the [CHANGELOG](../CHANGELOG.md). The renam
 
 ### Time and wear
 
-The journal changes what an audit reads. A fast `check()` is two short raw reads for each of the 3,968 blocks (7,936 reads), and a whole read of each block it classes active, or inactive and not erased. A journaled `auditEnd()` reads the named blocks whole, any block whose entry is not clean, and the first 34 longs of each active head. It sends no erase and no program of its own, and the window adds one 4-byte read.
+The journal changes what an audit reads. A fast `check()` is two short raw reads for each of the 3,968 blocks (7,936 reads), and a whole read of each block it classes active, or inactive and not erased. A journaled `auditEnd()` reads the named blocks whole, any block whose entry is not clean, and the first 34 longs of each active head. It sends no erase and no program, and the window adds one 4-byte read.
 
 | Run, on the P2 Edge Module | Whole-flash audit | Journaled audit |
 | --- | --- | --- |
 | **RT_full_flash_tests**, the same 46 tests | about 24 min | 8 min 55 s |
 | The 30 programs | about 2 h 28 min | 2 h 07 min |
 
-A whole-flash read grows with the blocks in use, because it reads each active block whole, so the time the journal saves is largest on a full flash. **RT_full_flash_tests** audits every call on a full flash, and that is where the saving shows: nearly two thirds of its run. In the other programs the flash is mostly empty, the whole-flash read is already quick, and the journal's gain there is strength, not time. The journal sends no erase and no program of its own, so it costs the flash no wear. (The whole-flash column is an earlier run of the same programs, before later fixes to the harness, so it compares runs, not builds.)
+**NOTE:** *The whole-flash times were measured with an earlier version of the test harness than the journaled times.*
+
+A whole-flash read grows with the blocks in use, because it reads each active block whole, so the time the journal saves is largest on a full flash. **RT_full_flash_tests** audits every call on a full flash, and its run is nearly two thirds shorter. In the other programs the flash is mostly empty and the whole-flash read is already quick, so the journal's gain there is strength rather than time.
 
 ### The result gate
 
-Two rules keep a test from passing on a result nobody looked at. **tools/check_style.sh** enforces them over the regression sources, with no allow-list:
+**tools/check_style.sh** keeps a test from passing on a result nobody looked at, with two rules over the regression sources and no allow-list:
 
 | Rule | Fails when |
 | --- | --- |
 | L3 | a statement is only a call of a method declared with a return value: the value is dropped, so a failed call passes |
 | L4 | an `evaluate` call compares a value with itself, or two constants: such a check cannot fail |
 
-A method whose result has no use declares no return value. A third rule, L5, forbids a method call in an arm of a ternary in those sources: Spin2 evaluates both arms and then selects, so `x ? f() : g()` calls both. Every result is compared with the value the test intends, never with the driver's own answer. In **RT_utilities** a program's `RESULT:` line says PASS only when no test failed and the counts agree, and the runner turns any `BAD TEST COUNTS` into a FAIL.
+A method whose result has no use declares no return value. A third rule, L5, forbids a method call in an arm of a ternary in those sources: Spin2 evaluates both arms and then selects, so `x ? f() : g()` calls both. Every result is compared with the value the test intends, which is never the driver's answer. In **RT_utilities** a program's `RESULT:` line says PASS only when no test failed and the counts agree, and the runner turns any `BAD TEST COUNTS` into a FAIL.
 
 ## Its limits
 
-The suite certifies the flash against the rules of [Checking a flash](../THEOPSv2.md#checking-a-flash-v), on the hardware it runs on. These are the things it cannot see, stated so that no one reads more into a pass than is there.
+The suite certifies the flash against the rules of [Checking a flash](../THEOPSv2.md#checking-a-flash-v), on the hardware it runs on. The suite cannot see the following.
 
-**The rules are the driver's own contract.** The rules V1 to V12 come from what the driver writes, call by call. A flaw in the intended format is not a violation of the format. The checker and the driver also share the one SPI read, through the raw methods. A block read wrongly shows as a CRC failure, which is a check, but a misread a CRC accepts would not show.
+**The rules are the driver's contract.** The rules V1 to V12 come from what the driver writes, call by call, so a flaw in the intended format is not reported as a violation. The checker and the driver also share one SPI read, through the raw methods. A block read wrongly shows up as a CRC failure, which the checker reports, but a misread that a CRC accepts would not show.
 
-**J7's second arm has no negative.** J7 fails an erase or a program below the file system, and past it. The step for the boot image sends an erase that the chip ignores, so the check is shown to fail and the boot image is never at risk. No step exercises the arm for a block past the file system: at the default `LAST_BLOCK` the file system ends at the flash's last block, so no 24-bit address lies past it. No test sends an erase or a program that reaches the chip outside the file system. The driver's own range check is tested separately, by handing its programming primitives a block below the file system, which they must refuse.
+**J7's second arm has no negative.** J7 fails an erase or a program below the file system, and past it. The step for the boot image sends an erase that the chip ignores, so the check is shown to fail and the boot image is never at risk. No step exercises the arm for a block past the file system: at the default `LAST_BLOCK` the file system ends at the flash's last block, so no 24-bit address lies past it. No test sends an erase or a program that reaches the chip outside the file system. The driver's range check is tested separately, by handing its programming primitives a block below the file system, which they must refuse.
 
-**The fast tier is blind to the body of an erased or cancelled block.** `check()` reads two longs of such a block. Without the journal, a program into its body shows only in the full tier's digest, which `auditGroupEnd()` compares across the unmount and mount, and not against the audits before it. A snapshot taken by the fast tier cannot tell the body changed. Where the journal runs, it names the block. If the logger misses the frame, nothing later does.
+**The fast tier is blind to the body of an erased or cancelled block.** `check()` reads two longs of such a block. Without the journal, a program into its body shows only in the full tier's digest, which `auditGroupEnd()` compares across the unmount and mount, and not against the audits before it. A snapshot taken by the fast tier cannot tell the body changed. Where the journal runs, it names the block, but if the logger misses the frame, nothing later does.
 
-**Some audits read the whole flash and not the journal.** These are the two programs that opt out, every call too large for the window (a file of more than 106,156 bytes, the fill of a full flash), and `auditFormatted()`. The whole-flash read is the fast tier, with the same blind spot. The harness header says of a block cancelled at the begin that the call programs with the very bytes it held and cancels again: it reads as it read at the begin in every byte, and no rule sees it. Seeds of their own for each case are the defense, and only where the journal runs is that case named.
+**Some audits read the whole flash instead of the journal.** These are the two programs that opt out, every call too large for the window (a file of more than 106,156 bytes, the fill of a full flash), and `auditFormatted()`. The whole-flash read is the fast tier, with the same blind spot. The harness header describes a block that is cancelled at the begin, programmed by the call with the bytes it held and cancelled again: it reads as it read at the begin in every byte, and no rule sees it. A separate seed for each case is the defense, and only where the journal runs is that case named.
 
-**The journal names writes, and reads only by count.** Its records are the erase, the page program and the write enable, and the opcodes the driver never sends. The reads are counted, not kept: J4 needs one read decoded, and no check names a read the driver should not have made. The journal also names a command and not its effect: an erase the chip ignores is in it, and what the chip did is proved only by the raw read.
+**The journal names writes, and reads only by count.** Its records are the erase, the page program and the write enable, and the opcodes the driver never sends. The reads are counted, not kept: J4 needs one read decoded, and no check names a read the driver should not have made. The journal also names the command rather than its effect: an erase the chip ignores is in it, and what the chip did is proved only by the raw read.
 
-**One cog audits at a time, and one cog owns the journal.** A program with several cogs audits at the join of the cogs, so the outcome of a race is proved and the interleavings between joins are not. The journal is the owner cog's alone, and it holds cog 7 and a hub lock, which is why the two programs above do not use it.
+**One cog audits at a time, and one cog owns the journal.** A program with several cogs audits at the join of the cogs, so the outcome of a race is proved but the interleavings between joins are not. Only the owner cog uses the journal, and the journal holds cog 7 and a hub lock, which is why the two programs above do not use it.
 
-**Moves are counted round a ring of three.** A block moved more than once in one audit leaves a lifecycle that tells its moves only modulo three, so for more than three unnamed allocations one block's count can fall short of its moves, though its bytes are proved. Three moves of one block return it to the lifecycle of the begin, and no expectation accepts that, so the audit fails and nothing is passed in error. A first block with no body block on the flash is not marked a fork by the checker, and once cancelled its bytes are not compared.
+**Moves are counted round a ring of three.** A block moved more than once in one audit leaves a lifecycle that tells its moves only modulo three, so for more than three unnamed allocations one block's count can fall short of its moves, though its bytes are proved. Three moves of one block return it to the lifecycle of the begin, and no expectation accepts that, so the audit fails rather than passing in error. A first block with no body block on the flash is not marked a fork by the checker, and once cancelled its bytes are not compared.
 
 **The pattern repeats every 65,536 bytes.** `patternByte()` mixes in the offset divided by 256 and takes the low byte, so bytes displaced by a multiple of 65,536 read the same. A shift of that size in the driver would pass the data check, though the blocks, links and lengths of the file would fail it.
 
-**A power cut is simulated.** The leftovers of a power cut are planted raw, and a flash timeout is injected at each step of a commit. No test cuts the power.
+**A power cut is simulated.** The leftovers of a power cut are planted raw, and a flash timeout is injected at each step of a commit, but no test cuts the power.
 
-**One board, one flash.** The suite runs on a P2 Edge Module at 320 MHz with a W25Q128JV, and the images it runs are built with pnut-ts. A FlexSpin build of the driver, the utilities and the folder object compiles, and the suite is not run from FlexSpin images.
+**One board, one flash.** The suite has been run on one board and one flash, a #P2-EC at 320 MHz with a W25Q128JV, with images built by **pnut-ts**. A **FlexSpin** build of the driver, the utilities and the folder object compiles, but the suite has not been run from FlexSpin images.
 
-**Capacity.** An audit holds 20 expectations, 128 data runs and 32 recorded violations, and shows the first 24 findings. More expectations, runs or violations than that fail the audit, so none is dropped silently, and the findings past 24 are counted, not shown.
+**Capacity.** An audit holds 20 expectations, 128 data runs and 32 recorded violations, and shows the first 24 findings. More expectations, runs or violations than that fail the audit, so none is dropped silently, and the findings past 24 are counted but not shown.
 
 ## How to Contribute
 

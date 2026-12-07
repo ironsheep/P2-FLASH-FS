@@ -5,7 +5,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](LICENSE)
 
-This page covers **flash_fs_folders.spin2**, the object that adds `/`-separated folders, a current folder for each cog and directory listings to the Flash FS: how to declare it beside the driver, how paths and folders behave, every method with what it returns, the error names, the rule that a name is a file or a folder, and what changes for a program written for flash_fs alone or for the dual SD/flash driver.
+**flash_fs_folders.spin2** is the object that adds `/`-separated folders, a current folder for each cog and directory listings to the Flash FS. You declare it beside the driver, and a program written for flash_fs alone or for the dual SD/flash driver moves over to it with the changes listed under Migrating below.
 
 The Flash FS runs on the Parallax Propeller 2 [P2 or P2X8C4M64P] on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). Both modules carry the W25Q128JV flash chip on P58-P61.
 
@@ -37,16 +37,17 @@ Additional pages:
 - [Migrating](MIGRATING.md) - what a program written for an earlier release may notice
 - [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
 - [API Reference](flash_fs.txt) - every public method of the driver, with its parameters and error codes
+- [Utilities](UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
 
 ## What the object is
 
-**flash_fs_folders.spin2** sits beside **flash_fs.spin2** and adds only what needs folders. The driver keeps everything else: it mounts, unmounts and formats the flash, and every call on an open file (`read()`, `write()`, `seek()`, `flush()`, `sync()`, `close()` and the `rd_` and `wr_` calls) is the driver's, on the driver's own handles. The object gives the folder half of the flash API of the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver, under that driver's names where a call has one, without its `dev` parameter.
+**flash_fs_folders.spin2** sits beside **flash_fs.spin2** and adds only what needs folders. The driver keeps everything else: it mounts, unmounts and formats the flash, and every call on an open file (`read()`, `write()`, `seek()`, `flush()`, `sync()`, `close()` and the `rd_` and `wr_` calls) is the driver's, made on the driver's handles. The object gives the folder half of the flash API of the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver, under that driver's names where a call has one, without its `dev` parameter.
 
-- **Folders are part of a file's name.** The flash holds files only. A file called `logs/today/note.txt` is stored under exactly that name, and the folders `logs` and `logs/today` exist because a file lies in them. The on-flash format does not change, so a flash written through the object reads through flash_fs, and the other way round.
-- **`open()` returns the driver's handle.** The object resolves the path, then calls the driver. You read, write, seek and close that handle with the driver, and no handle table, translation or second set of file calls sits between.
-- **No cog is started.** Every call runs in the cog that makes it. The object keeps one hub lock of its own, for its listing table, created by the first `openDirectory()`; the driver keeps its lock for the flash.
+- **Folders are part of a file's name.** The flash holds files only, so a file called `logs/today/note.txt` is stored under exactly that name, and the folders `logs` and `logs/today` exist because a file lies in them. The on-flash format does not change, so a flash written through the object reads through flash_fs, and a flash written through flash_fs reads through the object.
+- **`open()` returns the driver's handle.** The object resolves the path and then calls the driver, so you read, write, seek and close that handle with the driver's calls, and the folder object adds no handle table or second set of file calls.
+- **No cog is started.** Every call runs in the cog that makes it. The object keeps one hub lock for its listing table, created by the first `openDirectory()`, and the driver keeps a separate lock for the flash.
 - **Each cog has its own current folder, `error()` and current directory entry.** See [Handles and cogs](#handles-and-cogs).
-- **The object documents itself.** Its header and the doc comments on each method are complete without this page; this page gathers them. The source is [flash_fs_folders.spin2](flash_fs_folders.spin2).
+- **The source.** The header and doc comments of [flash_fs_folders.spin2](flash_fs_folders.spin2) describe each method.
 
 | | flash_fs | flash_fs_folders |
 | --- | --- | --- |
@@ -54,15 +55,15 @@ Additional pages:
 | Calls that take a name | `open()`, `open_circular()`, `create_file()`, `exists()`, `file_size()`, `file_size_unused()`, `rename()`, `delete()` | the same calls with a path (`deleteFile()` for `delete()`), and `stat()`, `moveFile()` and `copyFile()` |
 | Listing | `directory()` lists every file with its stored name | `directory()` lists the files in the current folder; `openDirectory()` lists files and subfolders |
 | File handles | `HANDLE_BASE` to `HANDLE_BASE + MAX_FILES_OPEN - 1` | the same handles: `open()` returns the driver's |
-| Listing handles | none | 0 to `MAX_OPEN_DIRS` - 1, a table of their own |
+| Listing handles | none | 0 to `MAX_OPEN_DIRS` - 1, in a separate table |
 | Mount, unmount, format, `stats()` | the driver's | the driver's: the object has none |
-| `error()` | the driver's | the object's own, for each cog |
+| `error()` | the driver's | the object's, kept for each cog |
 
-The object's own version is the constant `OBJECT_VERSION`, 2_02_00 (2.2.0). The driver's `version()` returns 220.
+The object's version is the constant `OBJECT_VERSION`, 2_02_00 (2.2.0). The driver's `version()` returns 220.
 
 ## Adding the object
 
-1. **Get the two files.** Download **flash_fs_folders.zip** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases) and copy the **flash_fs_folders.spin2** and **flash_fs.spin2** it holds into your project. The zip also holds both interface documents and the interactive folder demo.
+1. **Get the two files.** Download **flash_fs_folders.zip** from the [latest release](https://github.com/ironsheep/P2-FLASH-FS/releases) and copy the **flash_fs_folders.spin2** and **flash_fs.spin2** it holds into your project. Besides those two files the zip holds both interface documents, the interactive folder demo, the audit and the FSCK (**flash_fs_fsck_utility.spin2**, **flash_fs_audit.spin2** and **flash_fs_fsck.spin2**, see [Utilities](UTILITIES.md)), a **\_README\_.txt**, CHANGELOG.md, copyright and LICENSE.
 2. **Declare both objects** in your top-level file, from one shared constant for the number of files that can be open:
 
    ```spin2
@@ -76,7 +77,7 @@ The object's own version is the constant `OBJECT_VERSION`, 2_02_00 (2.2.0). The 
        flash : "flash_fs" | MAX_FILES_OPEN = FILES_OPEN                ' mounting, and every call on an open file
    ```
 
-   The object declares the driver itself. Giving your own declaration the same values makes the two one driver: one copy of its code, its block tables, its handles and its lock. [Matching overrides](#matching-overrides-one-driver-or-two) says what happens when they differ.
+   The object declares the driver as well. When your declaration gives the same values, the two are one driver, with one copy of its code, its block tables, its handles and its lock. [Matching overrides](#matching-overrides-one-driver-or-two) says what happens when they differ.
 3. **Mount the flash through the driver.** Call `flash.mount()` when your program starts, or `flash.format()` once on a flash that has never been formatted (it mounts for you). The folder object has no `mount()`: it checks that the driver is mounted and returns E_NOT_MOUNTED when it is not.
 
 The object's defaults are the driver's: `MAX_FLASH_BUFFERS` is 2. [Declaring the object](#declaring-the-object) lists every constant, and [What it costs in hub RAM](#what-it-costs-in-hub-ram) what the object adds to a program.
@@ -158,13 +159,13 @@ PRI showError(pCaller, errorCode)
 
 Set `NEVER_FORMATTED` to FALSE after the first run, so that the next run keeps your files.
 
-The [folder example](examples/flash_fs_folders_example.spin2) takes the next steps in one run: it builds a small folder tree, lists every folder, and renames, moves, copies and deletes files between folders. It erases the flash first.
+The [folder example](examples/flash_fs_folders_example.spin2) takes the next steps in one run: it builds a small folder tree, lists every folder, and renames, moves, copies and deletes files between folders, and it erases the flash first.
 
 The [folder demo](flash_fs_folders_demo.spin2) lets you try each step yourself. It is an interactive terminal at 230,400 baud on the programming port, with the commands of Jon McPhalen's flash file demo made folder-aware, and `cd`, `pwd`, `tree`, `write` and `unmount` added. Its `mv` works as on Unix: to a new name, to a name in another folder, or into a folder, keeping the file's name. A name ending in `/` is a folder, even one that holds no file yet. The prompt shows the current folder. Type `help`, then `mount`, then `demo` to write a small tree of folders and files, and try `tree /`, `cd logs/2026`, `dir` and `mv feb.txt /archive/`.
 
-The demo changes nothing on the flash until a command does: `format` erases every file, after it asks.
+In the demo, `format` erases every file on the flash, after it asks you to agree.
 
-To list a folder, open it, read entries until `readDirectoryHandle()` returns 0, and close it. A subfolder is an entry of its own, listed once however many files lie in it. A return of 0 is the end of the folder or a failure, and `error()` tells which:
+To list a folder, open it, read entries until `readDirectoryHandle()` returns 0, and close it. A subfolder is a single entry, listed once however many files lie in it. A return of 0 means either the end of the folder or a failure, and `error()` tells which:
 
 ```spin2
 PRI listFolder(p_folder) | handle, p_entry
@@ -197,7 +198,7 @@ The position in an open file and its end are the driver's calls, and the folder 
 
 ## Paths
 
-Every call that takes a name or a folder takes a path.
+Every call that takes a name or a folder takes a path, which is resolved by these rules.
 
 | Rule | What happens |
 | --- | --- |
@@ -236,7 +237,7 @@ The calls that take a path keep their name buffers on the calling cog's stack, 1
 
 ## Folders
 
-A flash that stores files only has no folder records, so a folder is whatever the file names say it is.
+A flash that stores files only has no folder records, so a folder is a name that files lie under.
 
 - **Folders are implicit.** A folder exists while a file lies in it, and it is gone with its last file.
 - **There is no `mkdir`.** A folder is made by its first file: `changeDirectory()` to it (this succeeds whether or not it exists) and create the file there.
@@ -245,7 +246,7 @@ A flash that stores files only has no folder records, so a folder is whatever th
 - **A name is a file or a folder, never both.** [The next section](#a-name-is-a-file-or-a-folder) says how that is kept.
 - **`open()` in mode "w" replaces the file of that name when it is closed**, and a file closed with nothing written leaves no file. [Using the API](USING.md#what-each-open-mode-does) has the rules for each mode.
 
-Two calls list a folder:
+`directory()` and `openDirectory()` both list a folder, and they differ in what they return:
 
 | Call | What it lists |
 | --- | --- |
@@ -289,7 +290,7 @@ The calls that create a name, and the name each checks:
 - **The object names the reason for a read.** A name opened with `open()` or `open_circular()` for reading that has no file returns E_FILE_NOT_FOUND from the driver. Through the object it returns E_NOT_A_FILE when the name is a folder, and E_NOT_A_DIR when the name lies below a file.
 - **`changeDirectory()` returns E_NOT_A_DIR** for a name that is a file, and `stat()` names which one it is.
 
-The codes are the driver's own: the object defines them as `E_NOT_A_DIR` and `E_NOT_A_FILE` and returns them unchanged. A program that uses no `/` in its names sees no change.
+The codes are the driver's: the object defines them as `E_NOT_A_DIR` and `E_NOT_A_FILE` and returns them unchanged. A program that uses no `/` in its names sees no change.
 
 ## Handles and cogs
 
@@ -300,9 +301,9 @@ A file handle is the driver's. `open()` returns `FS_HANDLE_BASE` to `FS_HANDLE_B
 | `MAX_FLASH_BUFFERS` files are open | E_NO_HANDLE from `open()` and `open_circular()`. A listing can still be opened |
 | `MAX_OPEN_DIRS` listings are open | E_NO_HANDLE from `openDirectory()`. A file can still be opened |
 | A listing handle that is out of range, not open or already closed | E_BAD_HANDLE, from `readDirectoryHandle()` and `closeDirectoryHandle()` |
-| A file handle given to a directory call | The call treats the number as a listing handle. Pass each kind of handle only to its own calls |
+| A file handle given to a directory call | The call treats the number as a listing handle. Pass each kind of handle only to the calls that take it |
 
-A file handle and a listing handle can have the same value. They do not interfere: closing one never closes the other.
+A file handle and a listing handle can have the same value. They do not interfere, because closing one never closes the other.
 
 | State | Kept |
 | --- | --- |
@@ -315,11 +316,11 @@ A file handle and a listing handle can have the same value. They do not interfer
 
 ### Using several cogs
 
-- **Every call is exclusive where it needs to be.** The driver takes its own lock for each call. The listing calls take the object's lock around the listing table, and a listing call that reads the flash takes the object's lock and then the driver's, never the other way round.
+- **The locks.** The driver takes its lock for each call. The listing calls take the object's lock around the listing table, and a listing call that reads the flash takes the object's lock first and then the driver's.
 - **Create names from any cog.** The file-or-folder rule is checked under the driver's lock, so a clash between two cogs, one through the driver and one through the object, is refused in one of them.
 - **Stop a cog that uses the file system only between its calls.** Do not `COGSTOP` or `COGINIT` a cog while it is inside a call: stopping a cog frees the lock it holds, and a call cut off part-way leaves the driver's tables half changed for the next cog that takes the lock.
 - **A handle used by one cog while another cog closes it, or unmounts the flash, is the program's race**, as with flash_fs handles. That holds for a listing handle too.
-- **The object's lock is one hub lock more** than the driver's own. The first `openDirectory()` creates it, and it is kept until reset or power-off. A program that never lists a folder never creates it.
+- **The object's lock is one hub lock more** than the driver's. The first `openDirectory()` creates it and it is kept until reset or power-off, so a program that never lists a folder never creates it.
 
 [Using the API](USING.md#multi-cog-use) has the driver's lock contract and what a long call costs the other cogs.
 
@@ -348,7 +349,7 @@ OBJ { Objects Used by this Object }
 | `FS_HANDLE_BASE` | 0 | The driver's `HANDLE_BASE`, 0 or 1: the value of the first file handle |
 | `MAX_OPEN_DIRS` | 3 | The listings open at one time. The listing handles are 0 to `MAX_OPEN_DIRS` - 1. This one is not forwarded: the driver has no listings |
 
-The compiler checks none of the values. The driver's `mount()` and `format()` check `MAX_FILES_OPEN` (1 or more) and `HANDLE_BASE` (0 or 1) when they run, and return E_NO_HANDLE or E_BAD_HANDLE for a build outside them. The block limits are the driver's: `FS_LAST_BLOCK - FS_FIRST_BLOCK + 1` can be no more than 4,095 blocks.
+The compiler checks none of these values. The driver's `mount()` and `format()` check `MAX_FILES_OPEN` (1 or more) and `HANDLE_BASE` (0 or 1) when they run, and return E_NO_HANDLE or E_BAD_HANDLE for a build outside them. The block limits are the driver's: `FS_LAST_BLOCK - FS_FIRST_BLOCK + 1` can be no more than 4,095 blocks.
 
 The object also defines the names a program uses with its calls:
 
@@ -357,16 +358,16 @@ The object also defines the names a program uses with its calls:
 | `FILEMODE_READ`, `FILEMODE_WRITE`, `FILEMODE_APPEND`, `FILEMODE_READ_EXTENDED`, `FILEMODE_WRITE_EXTENDED` | The open modes "r", "w", "a", "r+" and "w+", for a compiler that does not take the `%"r+"` form |
 | `DIR_ATTR_DIRECTORY`, `DIR_ATTR_ARCHIVE` | The attribute `stat()` and `attributes()` return for a folder and for a file |
 | `FL_FILENAME_SIZE` | The bytes that hold a stored name: 127 characters and the zero |
-| `OBJECT_VERSION` | The object's own version |
+| `OBJECT_VERSION` | The object's version |
 | The error names | See [Errors](#errors) |
 
 The seek origins `SK_FILE_START` and `SK_CURRENT_POSN` and the flash geometry (`BLOCK_SIZE` and the others) are the driver's: use `flash.SK_CURRENT_POSN`.
 
 ### Matching overrides: one driver or two
 
-**WARNING:** *Your declaration of flash_fs must carry the overrides the object forwards: `MAX_FILES_OPEN = MAX_FLASH_BUFFERS`, `FIRST_BLOCK = FS_FIRST_BLOCK`, `LAST_BLOCK = FS_LAST_BLOCK` and `HANDLE_BASE = FS_HANDLE_BASE`, each at its value. If any one differs, the compiler builds a second copy of the driver, with its own block tables and its own lock, over the one flash chip. It gives no warning.*
+**WARNING:** *Your declaration of flash_fs must carry the overrides the object forwards: `MAX_FILES_OPEN = MAX_FLASH_BUFFERS`, `FIRST_BLOCK = FS_FIRST_BLOCK`, `LAST_BLOCK = FS_LAST_BLOCK` and `HANDLE_BASE = FS_HANDLE_BASE`, each at its value. If any one differs, the compiler builds a second copy of the driver, with separate block tables and a separate lock, over the one flash chip, and it gives no warning.*
 
-Declarations that agree share one driver. Declarations that disagree build two, and neither knows what the other has written or holds open, and the lock of one does not hold off the other. A program built that way is not safe to run on a flash that holds files.
+Declarations that agree share one driver. When they disagree the compiler builds two, and neither knows what the other has written or holds open, and the lock of one does not hold off the other, so a program built that way is not safe to run on a flash that holds files.
 
 A declaration whose overrides equal the driver's defaults builds the same image as one with no overrides, so you can leave out an override that is at its default. Declaring both objects from one shared constant, as above, is the way to keep them equal.
 
@@ -377,11 +378,11 @@ OBJ { Objects Used by this Object }
     flash : "flash_fs"         | MAX_FILES_OPEN = 4, FIRST_BLOCK = $100, LAST_BLOCK = $FFF, HANDLE_BASE = 0
 ```
 
-The same holds for the object itself: every declaration of **flash_fs_folders.spin2** in one program, in any of your objects, must give the same overrides. Otherwise the program builds two copies of the object, each with its own listing table and current folders, over the one driver.
+The same holds for the object itself: every declaration of **flash_fs_folders.spin2** in one program, in any of your objects, must give the same overrides. Otherwise the program builds two copies of the object, each with a separate listing table and separate current folders, over the one driver.
 
 ## What it costs in hub RAM
 
-Measured with pnut-ts 1.55.13 and its `-m` map. Each program is a top-level object with a `main()` that mounts the flash and opens one file, built at the defaults unless the row says otherwise. The parts, from the map of each image:
+Measured with **pnut-ts** v1.55.13 and its `-m` map. Each program is a top-level object with a `main()` that mounts the flash and opens one file, built at the defaults unless the row says otherwise. The parts, from the map of each image:
 
 | Part | Bytes |
 | --- | --- |
@@ -402,7 +403,7 @@ The same measurement, program by program:
 | The folder demo, `flash_fs_folders_demo.spin2` | 1 | 51,060 | 988 | 52,048 |
 | The folder example, `examples/flash_fs_folders_example.spin2` | 1 | 46,312 | 24 | 46,336 |
 
-Declaring the object beside the driver adds 6,188 bytes of code and DAT and 12 bytes of VAR, at either open-file count. The two declarations of the driver are one image, so a program that agrees holds one driver. The mismatched build holds a whole second copy of it. A listing takes no driver handle and no 4 KB buffer; the listing table is part of the object's DAT.
+Declaring the object beside the driver adds 6,188 bytes of code and DAT and 12 bytes of VAR, at either open-file count. The two declarations of the driver are one image, so a program whose declarations agree holds one driver, while the mismatched build holds a whole second copy of it. A listing takes no driver handle and no 4 KB buffer; the listing table is part of the object's DAT.
 
 ## The methods
 
@@ -420,7 +421,7 @@ The calls below are the folder object's. Every call except `error()` and `string
 
 | Method | Returns |
 | --- | --- |
-| `exists(p_filename) : bFound` | TRUE when the file exists. FALSE when it does not, which is an answer and not an error (`error()` is SUCCESS), or when the call could not be made (`error()` holds E_NOT_MOUNTED or E_BAD_FILENAME). A name that only has files below it is a folder, so it does not exist |
+| `exists(p_filename) : bFound` | TRUE when the file exists. FALSE when it does not (that is an answer, and `error()` is SUCCESS), or when the call could not be made (`error()` holds E_NOT_MOUNTED or E_BAD_FILENAME). A name that only has files below it is a folder, so it does not exist |
 | `stat(p_name) : attr` | `DIR_ATTR_ARCHIVE` when a file has the name, `DIR_ATTR_DIRECTORY` when files lie under it (the root always), or 0 when neither; or a code: E_NOT_MOUNTED, E_BAD_FILENAME or the driver's code for the listing. A name is never both |
 | `file_size(p_filename) : size_in_bytes` | The size in bytes as it is on the flash, not counting bytes an open handle has yet to write (the driver's `file_size_for_handle()` counts them). E_NOT_MOUNTED, E_BAD_FILENAME or E_FILE_NOT_FOUND in place of a size |
 | `file_size_unused(p_filename) : size_unused` | The bytes not yet written in the last block the file uses, or a code as `file_size()` returns them |
@@ -439,7 +440,7 @@ The calls below are the folder object's. Every call except `error()` and `string
 | `openDirectory(p_folder) : handle` | The listing handle, or E_NOT_MOUNTED, E_BAD_FILENAME, E_NO_HANDLE (`MAX_OPEN_DIRS` listings are open) or E_NO_LOCK_AVAIL. `""` and `.` are the current folder and `/` is the root. A listing takes no driver handle |
 | `readDirectoryHandle(handle) : p_entry` | The address of the entry's name, which is also what `fileName()` returns; or 0 at the end of the folder (`error()` is SUCCESS) or when the call fails (`error()` holds E_NOT_MOUNTED, E_BAD_HANDLE or the driver's code for the listing). A file is listed with its size and the attribute `DIR_ATTR_ARCHIVE`. A subfolder is listed once, with size 0 and the attribute `DIR_ATTR_DIRECTORY`, however many files lie in it |
 | `closeDirectoryHandle(handle)` | Nothing. A handle that is not an open listing is not closed: `error()` holds E_BAD_HANDLE |
-| `fileName() : p_name` | The address of the name of the calling cog's current entry: the one `readDirectoryHandle()` last returned to this cog, as a name relative to the folder that was listed. The string is the cog's own, and the cog's next `readDirectoryHandle()` replaces it. It is empty before the cog has read an entry |
+| `fileName() : p_name` | The address of the name of the calling cog's current entry: the one `readDirectoryHandle()` last returned to this cog, as a name relative to the folder that was listed. The string belongs to the calling cog, and that cog's next `readDirectoryHandle()` replaces it. It is empty before the cog has read an entry |
 | `fileSize() : size_in_bytes` | The size of the current entry in bytes (0 for a subfolder) |
 | `attributes() : attr_byte` | `DIR_ATTR_ARCHIVE` for a file, or `DIR_ATTR_DIRECTORY` for a subfolder |
 
@@ -447,14 +448,14 @@ The calls below are the folder object's. Every call except `error()` and `string
 
 | Method | Returns |
 | --- | --- |
-| `error() : status` | The code of the most recent call the calling cog made to this object. SUCCESS means no error. A call on the driver sets the driver's `error()`, not this one |
+| `error() : status` | The code of the most recent call the calling cog made to this object. SUCCESS means no error. A call on the driver sets the driver's `error()` and leaves this one alone |
 | `string_for_error(status) : p_interpretation` | The address of a zstring that describes a code, in the form "E_NAME: text". Every code of this object is the driver's, so the text is the driver's, and a code the driver does not define gives its text for an unknown code. Does not change `error()` |
 
 ## Errors
 
-Use the names. The values are not part of the interface, and a program that compares a result with a number in place of a name is not supported.
+Use the names: the values are not part of the interface, and a program that compares a result with a number in place of a name is not supported.
 
-Every code is the driver's. The object defines the names its calls return, as the driver's names with the driver's values, and passes each code through unchanged. It has no code of its own, and one error has one name.
+Every code is the driver's: the object defines the names its calls return, as the driver's names with the driver's values, and passes each code through unchanged. It adds no code, and each error has one name.
 
 | Name | Text from `string_for_error()` |
 | --- | --- |
@@ -475,7 +476,7 @@ Every code is the driver's. The object defines the names its calls return, as th
 | E_NOT_A_FILE | The name is a folder, not a file |
 | E_BAD_BLOCK | A block of the file fails its CRC check; nothing was changed |
 
-SUCCESS is also defined, with the text "SUCCESS: No error". In the object, E_BAD_FILENAME also means a path that names a folder where a file is needed. E_NO_HANDLE means that `MAX_FLASH_BUFFERS` files are open, or that `MAX_OPEN_DIRS` listings are. The driver's other codes (E_END_OF_FILE, E_FILE_SEEK, E_BAD_SEEK_ARG, E_BAD_BLOCKS_REMOVED and E_INCOMPLETE_STRING) come from its own calls, and a program names them through the driver: `flash.E_END_OF_FILE`.
+SUCCESS is also defined, with the text "SUCCESS: No error". In the object, E_BAD_FILENAME also means a path that names a folder where a file is needed. E_NO_HANDLE means that `MAX_FLASH_BUFFERS` files are open, or that `MAX_OPEN_DIRS` listings are. The driver's other codes (E_END_OF_FILE, E_FILE_SEEK, E_BAD_SEEK_ARG, E_BAD_BLOCKS_REMOVED and E_INCOMPLETE_STRING) come from the driver's calls, and a program names them through the driver: `flash.E_END_OF_FILE`.
 
 ## Migrating from flash_fs alone
 
@@ -562,7 +563,7 @@ Each call the dual driver offered for the flash goes to the call below. A call o
 
 ### Error names, old to new
 
-The dual driver gave some errors a second name, and the object defines one name for each error: the driver's. A program that names the dual driver's flash names changes each to the name here:
+The dual driver gave some errors a second name, and the object defines only the driver's name for each error. A program that names the dual driver's flash names changes each to the name here:
 
 | Dual driver | Now |
 | --- | --- |
@@ -582,7 +583,7 @@ The dual driver gave some errors a second name, and the object defines one name 
 | E_INVALID_PARAM, for a path that cannot be stored | E_BAD_FILENAME |
 | E_NOT_A_DIR_HANDLE | None: a file handle and a listing handle are separate, as [Handles and cogs](#handles-and-cogs) says |
 
-The names a program reads through the driver (`flash.E_END_OF_FILE` and the rest) are the driver's, and the folder object defines those its own calls return.
+The names a program reads through the driver (`flash.E_END_OF_FILE` and the rest) are the driver's, and the folder object defines those that its calls return.
 
 ### Methods and constants not provided
 
@@ -605,7 +606,7 @@ The error names that report no error a flash program can receive are not defined
 | The flash names of errors the driver never returns | E_FLASH_FILE_WRITING, E_FLASH_FILE_READING |
 | The SD card and worker codes | E_TIMEOUT, E_NO_CARD, E_NOT_FAT32, E_DISK_FULL, E_ASYNC_BUSY, E_DEVICE_NOT_MOUNTED, E_STACK_OVERFLOW |
 
-Where a left-out name had a flash meaning, the flash meaning has a name here. A full flash is E_DRIVE_FULL, a handle that is not open is E_BAD_HANDLE, and a path that cannot be stored is E_BAD_FILENAME. The driver's E_FILE_WRITING, E_FILE_READING and E_SHORT_TRANSER are reserved names the driver never returns, and the object does not define them.
+For each left-out name that meant something on the flash, the object reports under another name. A full flash is E_DRIVE_FULL, a handle that is not open is E_BAD_HANDLE, and a path that cannot be stored is E_BAD_FILENAME. The driver's E_FILE_WRITING, E_FILE_READING and E_SHORT_TRANSER are reserved names the driver never returns, and the object does not define them.
 
 ### What now reports an error
 
@@ -625,7 +626,7 @@ The dual driver let these failures pass without a code. Each is reported here, b
 
 ### What now works as documented
 
-These calls did something other than what they said. They now do what they say:
+These calls did something other than what they said, and they now do what they say:
 
 | Call | The dual driver | Now |
 | --- | --- | --- |
@@ -633,13 +634,13 @@ These calls did something other than what they said. They now do what they say:
 | Paths | Several paths produced a broken current folder or a wrong stored name, and an overflow was reported as SUCCESS | Paths are normalised as [Paths](#paths) says. A path that cannot be stored returns E_BAD_FILENAME, and so does a file call on a path that names a folder |
 | Names | A name could be a file and a folder at once | A name is a file or a folder: [the rule](#a-name-is-a-file-or-a-folder) refuses the call that would make it both |
 | `directory()` | Read one byte past its 128-byte name buffer | The name buffer is 128 bytes and is not overrun |
-| `stats()` | Its note said the file count was for the current folder, and it returned the count for the whole flash | `flash.stats()` says what it does: `file_count` counts every file on the flash |
+| `stats()` | Its note said the file count was for the current folder, and it returned the count for the whole flash | `flash.stats()` reports `file_count` as every file on the flash |
 | `fileName()` | Gave an 8.3 name, padded with spaces, from one buffer shared by every cog | Gives the full name relative to the listed folder, with no padding, from a buffer for each cog |
 | A listing | Past about 28 folders, folders were repeated | Each folder is listed once, however many there are |
-| `readDirectoryHandle()` and `closeDirectoryHandle()` | Accepted a file handle, and the close freed it without closing the file | A listing handle is a table entry of its own. A file handle is never read or closed as a listing, because the file's state is the driver's and the listing table holds none of it |
+| `readDirectoryHandle()` and `closeDirectoryHandle()` | Accepted a file handle, and the close freed it without closing the file | A listing handle is an entry in the listing table, and a file handle is never read or closed as a listing, because the file's state is the driver's and the listing table holds none of it |
 | `moveFile()` | Overran its 128-byte buffer when the moved name was long | A moved name over 127 characters returns E_BAD_FILENAME |
 
-The dual driver's `directory()` and `openDirectory()` calls keep their shapes.
+The dual driver's `directory()` and `openDirectory()` calls keep their shapes in the object.
 
 ## Known limits
 

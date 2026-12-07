@@ -5,7 +5,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](LICENSE)
 
-This page is for Parallax Propeller 2 [P2 or P2X8C4M64P] programs that already use an earlier release of the driver. If you are starting a new project, you do not need it: start at [Adding to Your Project](DEVELOP.md).
+If your Parallax Propeller 2 [P2 or P2X8C4M64P] program already uses an earlier release of the driver, the sections below list what you may notice in a newer one. If you are starting a new project you can skip them and begin at [Adding to Your Project](DEVELOP.md).
 
 Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2** together with **flash_fs.spin2**. They keep the dual driver's names for the folder calls and drop its `dev` parameter, which chose the SD card or the flash. [Migrating from the dual SD/flash driver](FOLDERS.md#migrating-from-the-dual-sdflash-driver) in [Folders](FOLDERS.md) maps each call and error name.
 
@@ -23,10 +23,11 @@ Additional pages:
 - [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, and a complete first program
 - [Using the API](USING.md) - next: the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
 - [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
+- [Utilities](UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
 
 ## Migration from v2.1 to v2.2
 
-A program that uses no `/` in its names needs no change, and neither does the flash it wrote: the driver's calls behave as in v2.1. The changes below are what a v2.1 program may notice.
+A program that uses no `/` in its names needs no change, and neither does the flash it wrote. The changes below are what a v2.1 program may notice.
 
 1. **A name is a file or a folder, never both.** A `/` in a name makes a folder of what is before it. A call that creates a name returns E_NOT_A_DIR (-22) when a folder of the name is a file (`a/b` beside the file `a`), and E_NOT_A_FILE (-23) when files lie under the name (`a` beside the file `a/b`). The calls are `open()` in mode `"w"`, `"a"` or `"w+"` on a new name, `open_circular()` on a new name, `create_file()` and the new name of `rename()`. The names of files open for writing count. A program that stored such a pair in v2.1 can no longer create the second name. Files already on the flash stay readable, and open, delete and read are not checked. [A name is a file or a folder](FOLDERS.md#a-name-is-a-file-or-a-folder) has the rule.
 2. **Three new error codes.** E_NOT_A_DIR (-22), E_NOT_A_FILE (-23) and E_BAD_BLOCK (-24). Existing codes keep their values. E_BAD_BLOCK comes from a call that loads a block whose CRC no longer matches: a read, a seek, an open for reading, appending or "r+", a rewrite, a "w+" commit, `rename()` or a circular trim. The call changes nothing, and the next `mount()` removes the damaged file with E_BAD_BLOCKS_REMOVED.
@@ -36,7 +37,7 @@ A program that uses no `/` in its names needs no change, and neither does the fl
 
 ## Migration from v2.0 to v2.1
 
-A program that relies on what v2.0 documented keeps working. The changes below are a program's visible difference, in two groups: fixes, where v2.0 did something other than what it documented or what C does, and additions. The one return-value change is `rd_long()` on its error path (item 9).
+A program that relies on what v2.0 documented keeps working. The changes below are a program's visible difference, in two groups: fixes, where v2.0 did something other than what it documented or what C does, and additions. The one change to the bytes a read call returns is `rd_long()` on its error path (item 9).
 
 ### Behavior fixes
 
@@ -45,10 +46,10 @@ A program that relies on what v2.0 documented keeps working. The changes below a
 3. `create_file(..., byte_count)` with a count of 0 or less returns E_BAD_FILE_LENGTH and creates nothing, where v2.0 wrote an empty file.
 4. `close()` and `flush()` report their errors, `can_mount()` is TRUE when the filesystem is mounted, and a full drive returns E_DRIVE_FULL, where v2.0 could write blocks over the boot area. A `"w"` or `"a"` writer fills a block only while a spare block is left for the block after it, so for a new file E_DRIVE_FULL comes from `write()` and `close()` always has room to commit. A writer that replaces or appends to an existing file can still get E_DRIVE_FULL from `close()` if other writes have used the free blocks since it was opened.
 5. `wr_word()`, `wr_long()` and `wr_str()` report a short write, where v2.0 returned SUCCESS.
-6. `"r+"` grows the file when it is written at or past its end, as C does. The v2.0 notes promised this.
+6. `"r+"` grows the file when it is written at or past its end, as C does, which the v2.0 notes had promised.
 7. An empty name, a NULL pointer and a name of 128 or more characters return E_BAD_FILENAME from every call that takes a name, where v2.0 mishandled them.
 8. A device failure (E_FLASH_TIMEOUT) leaves the filesystem unmounted until `mount()` is called, where v2.0 hung forever.
-9. `rd_long()` returns 0 when it fails, where v2.0 returned the bytes it had read. This is the one return-value change in the release, and it is on the error path only: the v2.0 doc comment already said to check `error()` for SUCCESS before using the value.
+9. `rd_long()` returns 0 when it fails, where v2.0 returned the bytes it had read. The change is on the error path only: the v2.0 doc comment already said to check `error()` for SUCCESS before using the value.
 10. `mount()` reports E_BAD_BLOCKS_REMOVED for a cancelled bad-CRC block too, where v2.0 cancelled such a block without reporting it.
 11. `seek()`: the end of an empty file is position 0, and `SK_CURRENT_POSN` counts from the handle's true file offset.
 12. `directory()` sets the file size to 0 at the end of the list, where v2.0 left the size holding the previous call's value.
@@ -66,7 +67,7 @@ A program that relies on what v2.0 documented keeps working. The changes below a
 
 ### Additions and new limits
 
-These are not fixes; each is new in v2.1 or a limit you may meet.
+Each item here is new in v2.1 or is a limit you may meet.
 
 - Two new error codes: `E_BAD_FILENAME` (-20) and `E_FLASH_TIMEOUT` (-21). Existing codes keep their values.
 - A negative count to `read()`, `write()` or `rd_str()` returns E_BAD_FILE_LENGTH and transfers nothing.
@@ -130,7 +131,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-02*
+*Last Updated: 2026-12-07*
 
 ---
 
