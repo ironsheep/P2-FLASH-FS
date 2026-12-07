@@ -20,6 +20,7 @@ Additional pages:
 - [README](README.md) - the top page, with every page by topic
 - [Regression Tests](RegresssionTests/README.md) - the test programs and their results
 - [Test Coverage](RegresssionTests/COVERAGE.md) - which program checks which method and behavior
+- [Regression Suite Theory of Operations](RegresssionTests/THEOPS.md) - how the suite proves the flash is right, and what it cannot see
 - [Utilities](UTILITIES.md) - the audit and the FSCK, which the tests use as their checker
 - [CHANGELOG](CHANGELOG.md) - the release history
 
@@ -94,7 +95,7 @@ Running a program needs a P2 Edge on a serial port of the computer. `--compile-o
 
 #### Adding a test
 
-The suite does not take the driver's word that a call worked. For each call that changes the flash, a test reads the flash raw, proves the call changed exactly what it should and nothing else, and only then reads the result back through the API. The harness for that is **RegresssionTests/RT_audit_utilities.spin2**, which sits on the checker, **flash_fs_fsck_utility.spin2**, and is shared by the driver programs and the folder programs. A new test follows this pattern:
+The suite does not take the driver's word that a call worked. For each call that changes the flash, a test reads the flash raw, proves the call changed exactly what it should and nothing else, and only then reads the result back through the API. The harness for that is **RegresssionTests/RT_audit_utilities.spin2**, which sits on the checker, **flash_fs_fsck_utility.spin2**, and is shared by the driver programs and the folder programs. [Regression Suite Theory of Operations](RegresssionTests/THEOPS.md) explains the audit, the chain between audits, the seeded data and the bus journal that a new test relies on. A new test follows this pattern:
 
 1. Format the flash when the program starts, and write the files a test reads through the harness's write helpers, with a seed. Every byte a test writes is regenerated from its seed, never stored, so the harness can compare each byte of the flash with what it should hold.
 2. Around each call that changes the flash, call `auditBegin()`, make the call, declare what it should have changed, and call `auditEnd()`. It fails on any rule the flash breaks, any expectation not met, and any block that changed which no expectation accounts for.
