@@ -5,10 +5,13 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](../LICENSE)
 
-On this page you'll learn how to work out how much hub RAM the **flash_fs** driver consumes - the method table, the DAT buffers, the bytecodes and the total runtime footprint - using the pnut-ts compiler's `-m` (map) and `-l` (listing) output files.
+On this page you'll learn how to work out how much hub RAM the **flash_fs** driver and the optional **flash_fs_folders** object consume - the method table, the DAT buffers, the bytecodes, the stack a call takes and the total runtime footprint - using the **pnut-ts** compiler's `-m` (map) and `-l` (listing) output files.
 
-- **Compiler**: pnut-ts v1.55.13 (every figure below was measured with it)
+The figures below are for the driver alone, except [Section 10](#10-the-folder-object), which covers the folder object, and the folder rows of What You Pay and of Sections 5, 7 and 9.
+
+- **Compiler**: **pnut-ts** v1.55.13 (every measured figure below was made with it)
 - **Driver**: flash\_fs v2.2.0
+- **Folder object**: flash\_fs\_folders v2.2.0
 
 ---
 
@@ -16,28 +19,52 @@ On this page you'll learn how to work out how much hub RAM the **flash_fs** driv
 
 On this Page:
 
+- [What You Pay](#what-you-pay) - the figures most programs need, in one table
 - [1. Background: flash\_fs and Hub RAM](#1-background-flash_fs-and-hub-ram) - why the driver is DAT-heavy
 - [2. Generating Map and Listing Files](#2-generating-map-and-listing-files) - the pnut-ts flags
 - [3. Driver Standalone: Reading the Map File](#3-driver-standalone-reading-the-map-file) - the driver's footprint
 - [4. DAT Section Breakdown](#4-dat-section-breakdown) - every DAT variable, by category
-- [5. Impact of MAX\_FILES\_OPEN](#5-impact-of-max_files_open) - what each handle costs
+- [5. Impact of MAX\_FILES\_OPEN](#5-impact-of-max_files_open) - what each file handle costs, and what each folder listing costs
 - [6. Analyzing a Program That Uses flash\_fs](#6-analyzing-a-program-that-uses-flash_fs) - the demo program as an example
-- [7. Calculating Total Runtime Hub RAM](#7-calculating-total-runtime-hub-ram) - code, VAR and stacks
+- [7. Calculating Total Runtime Hub RAM](#7-calculating-total-runtime-hub-ram) - code, VAR and stacks, with a driver program and a folder program worked through
 - [8. Sizing Audit Methodology](#8-sizing-audit-methodology) - a repeatable process for your own project
-- [9. Quick Reference](#9-quick-reference) - commands, formulas and the key figures
-- [10. The Folder Layer](#10-the-folder-layer) - the folder object's image and DAT, and the listing table it adds
+- [9. Quick Reference](#9-quick-reference) - commands, formulas and the key figures, for the driver and the folder object
+- [10. The Folder Object](#10-the-folder-object) - the folder object's image and DAT, its per-cog state and whole programs with and without it
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
 
 Additional pages:
 
 - [README](../README.md) - the top page, with every page by topic
-- [SPI Performance Analysis](./SPI-PERFORMANCE-ANALYSIS.md) - where the time goes in a read, a write and a mount
+- [Adding to Your Project](../DEVELOP.md) - download, include, configure, mount, a first program
+- [Folders](../FOLDERS.md) - the folder object: paths, folders, handles and its methods
+- [SPI Performance](./SPI-PERFORMANCE-ANALYSIS.md) - where the time goes in a read, a write and a mount
+- [Theory of Operations](../THEOPSv2.md) - block formats, life cycles, mount, wear leveling and the rules V1 to V12
+
+---
+
+## What You Pay
+
+These are the figures most programs need, measured with **pnut-ts** v1.55.13 (`-m`) at the defaults: 2 open files and the whole flash window, `$080` to `$FFF`. Add your own code and VAR on top.
+
+| What | Hub RAM | Condition |
+|---|---|---|
+| The driver | 34,460 B of code and data, plus 8 B of VAR | the defaults; 7,452 B of it is the block tables and 8,448 B the two handles' buffers |
+| Each open file handle | 4,264 B | `MAX_FILES_OPEN`: a 4,096 B block buffer, a 128 B filename buffer and 40 B of state |
+| The block tables | 7,452 B | 3,968 blocks; a smaller flash window shrinks them by about 1.875 B per block ([Section 4](#block-translation-tables-7452-bytes-at-the-default-3968-blocks)) |
+| The folder object (optional) | 6,188 B of code and data (image 6,178 B), plus 12 B of VAR | beside the driver, with the same overrides on both declarations; 2,120 B of it is fixed per-cog state for 8 cogs |
+| Each folder listing | 390 B | `MAX_OPEN_DIRS`, default 3 |
+| The stack of a cog that calls the folder object | up to 640 B, before the driver's frames | derived from the source (`copyFile()`), not measured; the driver's frames are not measured |
+| Below your program in hub RAM | 6,280 B | the hub base `$01888` ([Section 3](#summary)) |
+
+The driver's buffers and the folder object's per-cog state do not shrink when you use less of them. And a program that gives the folder object and the driver different counts gets a second copy of the driver, 38,724 B larger in the measured case ([Section 10](#10-the-folder-object)).
 
 ---
 
 ## 1. Background: flash\_fs and Hub RAM
 
 The Parallax Propeller 2 [P2 or P2X8C4M64P] has **512 KB of hub RAM**. Every Spin2 program must fit within this space along with its runtime data. The **flash_fs** driver is a single monolithic object that manages the 16 MB W25Q128JV SPI flash chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) as a block-based filesystem. Both modules carry the flash chip on P58-P61. Because all driver state - translation tables, per-handle buffers and a temporary block buffer - lives in DAT (static data), the driver has a significant and predictable memory footprint.
+
+A program that also declares the folder object **flash_fs_folders.spin2** gets a second image beside the driver's. [Section 10](#10-the-folder-object) has its figures, and the sections between say where it changes a number.
 
 A compiled Spin2 program consists of three memory regions loaded into hub RAM:
 
@@ -109,6 +136,8 @@ Compiling **flash_fs.spin2** standalone with `-m` produces a map file showing th
 ```
 
 The driver consumes **34,468 bytes** of hub RAM in total: 34,460 bytes of code/data (in the binary) plus 8 bytes of VAR (allocated at load time). The image itself is 34,460 bytes; the code/data figure is the image rounded up to a whole number of longs, and here the image is already a whole number of longs.
+
+The **hub base**, `$01888` (6,280 bytes), is where the program's bytes start in hub RAM. The map's addresses are offsets from the first byte of the top object, and a hub address is the offset plus the hub base. The 6,280 bytes below it are the stub the binary carries ahead of the program, which is why the binary (40,740 bytes) is 6,280 bytes larger than the code/data (34,460 bytes). Those bytes are in use at run time, and [Section 7](#7-calculating-total-runtime-hub-ram) takes them out of the free hub RAM.
 
 ### Memory Layout
 
@@ -210,9 +239,9 @@ The 34,460-byte image breaks down into three regions:
 | `fsSkipCreateChecks` | LONG | 4 B | Test flag, off in normal operation |
 | `fsTargetBlock` | LONG | 4 B | Test flag, off in normal operation |
 
-#### Block Translation Tables (7,452 bytes)
+#### Block Translation Tables (7,452 bytes at the default 3,968 blocks)
 
-These tables map the filesystem's 3,968 logical block IDs (the 4 KB blocks at flash addresses `$080` to `$FFF`) to physical flash addresses and track block states:
+These tables map the filesystem's 3,968 logical block IDs (the 4 KB blocks at flash addresses `$080` to `$FFF`, the defaults of `FIRST_BLOCK` and `LAST_BLOCK`) to physical flash addresses and track block states:
 
 | Variable | Type | Size | Purpose |
 |---|---|---|---|
@@ -223,7 +252,25 @@ These tables map the filesystem's 3,968 logical block IDs (the 4 KB blocks at fl
 | `BlockStates` | BYTE[] | 992 B | 2-bit state per block (free/temp/head/body) |
 | `BlockState` | LONG | 4 B | Field pointer for 2-bit access |
 
-The translation tables are fixed-size - they always cover all `BLOCKS` (= `LAST_BLOCK - FIRST_BLOCK + 1` = 3,968) regardless of how many files exist.
+The translation tables do not depend on how many files exist. They cover every block of the flash window, `BLOCKS` (= `LAST_BLOCK - FIRST_BLOCK + 1`, which is 3,968 at the defaults), and 7,452 bytes is the figure at that size. Each block takes 12 + 1 + 2 = 15 bits across the three tables, each table rounded up to a whole word or byte, plus three 4-byte field pointers (from the `ID_TO_BLOCKS_SZ`, `FLAGS_SIZE` and `STATES_SIZE` constants in the source):
+
+```text
+IDToBlocks   = 2 x ceil(BLOCKS x 12 / 16)   = 5,952 B at 3,968 blocks
+IDValids     = ceil(BLOCKS / 8)             =   496 B
+BlockStates  = ceil(BLOCKS x 2 / 8)         =   992 B
+Field pointers (3 x 4 B)                    =    12 B
+                                              -------
+Block tables                                = 7,452 B   (about 1.875 B per block)
+```
+
+A program that gives the driver a smaller window with `FIRST_BLOCK` and `LAST_BLOCK` shrinks only these tables. Two **pnut-ts** v1.55.13 `-m` builds of the driver:
+
+| Window | Block tables | Driver image |
+|---|---|---|
+| 3,968 blocks (the defaults) | 7,452 B | 34,460 B |
+| 1,920 blocks (`LAST_BLOCK = $7FF`) | 3,612 B | 30,550 B |
+
+The 3,910 bytes saved are the tables' 3,840 plus 70 bytes of code. The buffers do not shrink: the 4,096-byte buffer of each handle and the 4,096-byte temporary buffer cost the same at any window size. `BLOCKS` can be no more than 4,095.
 
 #### Per-Handle State (80 bytes for 2 handles, 40 bytes each)
 
@@ -267,7 +314,7 @@ The per-handle block buffers are the largest scaling component. Each open file h
 | Category | Size | % of DAT |
 |---|---|---|
 | Driver state (per-cog + global) | 108 B | 0.5% |
-| Block translation tables | 7,452 B | 36.9% |
+| Block translation tables (at 3,968 blocks) | 7,452 B | 36.9% |
 | Per-handle state (2 handles) | 80 B | 0.4% |
 | Per-handle buffers (2 handles) | 8,448 B | 41.9% |
 | Temporary block buffer | 4,096 B | 20.3% |
@@ -283,7 +330,7 @@ The `MAX_FILES_OPEN` constant (default: 2) controls how many files can be open s
 
 **Each handle takes 4,264 bytes of hub RAM**: the 4,096-byte block buffer, the 128-byte filename buffer and 40 bytes of state. The figure is the growth of the image between a build with `MAX_FILES_OPEN = 2` and one with 3 in the map, and the image grows by the same amount from 3 to 4 and by twice it from 4 to 6.
 
-| MAX\_FILES\_OPEN | Handle Buffers | Handle State | DAT Delta | Total Code/Data |
+| MAX\_FILES\_OPEN | Handle Buffers | Handle State | DAT Delta | Driver Image |
 |---|---|---|---|---|
 | 1 | 4,224 B | 40 B | -4,337 B | 30,123 B |
 | 2 (default) | 8,448 B | 80 B | baseline | 34,460 B |
@@ -293,9 +340,38 @@ The `MAX_FILES_OPEN` constant (default: 2) controls how many files can be open s
 
 Each row is a compiled map of **flash_fs.spin2** (pnut-ts v1.55.13, `-m`) in a top-level object that declares the driver with `MAX_FILES_OPEN` set to that value on its OBJ line, the same way as the driver figure in [Section 3](#3-driver-standalone-reading-the-map-file).
 
+The last column is the driver's image as the map's MEMORY LAYOUT gives it, and an image is not rounded to a whole long: the one-handle image is 30,123 bytes. A program's Code/DAT figure is the sum of its images rounded up to whole longs, so a program holding that image reads 30,124 bytes for it when the rest is a whole number of longs (a 40-byte top-level object and this image gave 30,164).
+
 **NOTE:** *The one-handle image is 73 bytes smaller than the 4,264-byte step predicts, so the DAT delta at 1 handle is the measured 4,337.*
 
+A program that declares the folder object sets this count on the object, as `MAX_FLASH_BUFFERS`, which is the driver's `MAX_FILES_OPEN` under another name (both default to 2). The driver's declaration must carry the same value, as [Section 10](#10-the-folder-object) explains.
+
 The block translation tables and the temporary buffer stay at 7,452 B and 4,096 B respectively whatever the value of `MAX_FILES_OPEN`.
+
+### The Folder Object's MAX\_OPEN\_DIRS
+
+The folder object has a count, `MAX_OPEN_DIRS` (default 3): the folder listings `openDirectory()` can hold open at once. It is not forwarded to the driver, because a listing takes no driver handle and no 4 KB buffer. **Each listing takes 390 bytes** of the object's DAT:
+
+| Variable | Per Listing | Purpose |
+|---|---|---|
+| `dirInUse` | 1 B | Nonzero while the listing is open |
+| `dirPrefixText` | 128 B | The folder the listing lists |
+| `dirCursor` | 4 B | The block ID cursor, one past the file last read |
+| `dirDedup` | 256 B | The folder names listed so far |
+| `dirOverflow` | 1 B | Set when a folder name did not fit the 256 bytes |
+| **Total** | **390 B** | |
+
+The figure is the growth of the object's image, and it is the same at every step in the map:
+
+| MAX\_OPEN\_DIRS | Object DAT | Object Image | Image Delta |
+|---|---|---|---|
+| 1 | 2,518 B | 5,398 B | -780 B |
+| 2 | 2,908 B | 5,788 B | -390 B |
+| 3 (default) | 3,298 B | 6,178 B | baseline |
+| 6 | 4,468 B | 7,348 B | +1,170 B |
+| 10 | 6,028 B | 8,908 B | +2,730 B |
+
+Each row is a compiled map (pnut-ts v1.55.13, `-m`) of **flash_fs_folders.spin2** in a top-level object that declares it with `MAX_OPEN_DIRS` set to that value on its OBJ line, beside **flash_fs.spin2** at its defaults (a 34,460-byte image in every row). The object's DAT is the size from its first variable to its first method, read off the map as in [Section 3](#3-driver-standalone-reading-the-map-file). A listing costs under a tenth of a file handle's 4,264 bytes, and the rest of the object does not change with the value.
 
 ---
 
@@ -360,7 +436,36 @@ The map file gives you the first two directly from the SUMMARY block. Stacks mus
 
 Every cog running Spin2 code needs a stack. The top-level cog uses the remainder of hub RAM above the program as its stack. Additional cogs launched with `cogspin()` use explicitly allocated stack buffers (typically declared in DAT or VAR).
 
-The **flash_fs** driver itself does not launch any additional cogs - it runs entirely within the calling cog's context using LOCK-based synchronization, so the driver allocates no stack of its own.
+The **flash_fs** driver itself does not launch any additional cogs - it runs entirely within the calling cog's context using LOCK-based synchronization, so the driver allocates no stack. Its calls and the folder object's calls do run on the stack of the cog that makes them, and the figures below are what they put there.
+
+#### The Driver's Calls
+
+No driver method declares an array local. Every local is a single long, and the largest frame by the parameter, result and local count in the source is 15 longs (60 bytes), in `create_file()` and `walk_file_bytes()`. The driver's 4 KB buffers are in DAT ([Section 4](#4-dat-section-breakdown)), not on your stack. A driver call nests several of these small frames, and the source does not give their total, so the depth of a driver call is for you to measure on your own cog.
+
+#### The Folder Object's Calls
+
+The folder object keeps its name buffers on the stack. A stored name is 128 bytes (the driver's `FILENAME_SIZE`), and a method that resolves a path declares its buffer as a local. The table gives the deepest path through the object's methods for each call that holds a buffer. **These figures are derived from the source, not measured on a running cog.** Each parameter, result and local of a Spin2 method is a long on the stack and an array local takes what it declares, so they are added up from the method signatures in **flash_fs_folders.spin2**, following the object's helpers (the path resolver, the name check and the listing helpers) to the deepest one.
+
+| Call | Name Buffers (128 B each) | Frames on the Deepest Path |
+|---|---|---|
+| `moveFile()` | 3 (the third is 132 B) | 472 B |
+| `copyFile()` | 2, plus the 256 B copy buffer | 640 B |
+| `readDirectoryHandle()` | 2 | 432 B |
+| `open_circular()` | 2 | 364 B |
+| `open()` | 2 | 360 B |
+| `stat()` | 2 | 340 B |
+| `rename()` | 2 | 316 B |
+| `directory()` | 1 | 200 B |
+| `create_file()` | 1 | 192 B |
+| `exists()`, `file_size()`, `file_size_unused()`, `openDirectory()` | 1 | 188 B |
+| `deleteFile()`, `changeDirectory()` | 1 | 184 B |
+| `getcwd()` and the other calls | 0 | 16 B or less |
+
+Four of the rows hold a second buffer only on one path. `open()`, `open_circular()` and `copyFile()` reach their second name buffer only when a read finds no file and the object works out whether the name is a folder. `readDirectoryHandle()` reaches its second only after a listing has met more folder names than its 256-byte list holds (otherwise it is 220 B with one buffer). The table gives those deepest cases, because the stack has to hold them.
+
+The figures leave out two things: whatever the interpreter keeps for each call's return, which the source does not show, and the driver's frames below each call (see the driver paragraph above). Read each one as the least the stack must hold.
+
+A cog you start with `cogspin()` runs these calls on the stack you hand it, so that stack has to hold the deepest of them that the cog makes, the driver's frames below it and your own methods above it. A worker that only calls `copyFile()` has 640 bytes to find before the driver's frames. The top-level cog uses the remainder of hub RAM above the program and is not a concern.
 
 ### Complete Accounting Example
 
@@ -373,10 +478,46 @@ VAR:                     12 bytes   (from map: VAR bytes)
 Program Total:       34,964 bytes
 
 P2 Hub RAM:         524,288 bytes   (512 KB)
-Available:          489,324 bytes   (for main cog stack + other uses)
+Below the program:    6,280 bytes   (hub base $01888, from the map)
+Available:          483,044 bytes   (for main cog stack + other uses)
 ```
 
-The demo program takes 34,964 of the 524,288 bytes (6.7%). Even with `MAX_FILES_OPEN` set to 6 (51,516 bytes for the driver alone), the total program would consume under 10% of hub RAM.
+The 489,324 bytes you get by taking only the program from the 524,288 leave out the 6,280 bytes below it ([Section 3](#summary)), so 483,044 is the figure to plan with. It is arithmetic on the map, not a measurement of free memory on a running cog. A build with debug enabled (`-d`) was not measured, and whatever it reserves is not taken out here.
+
+The demo program's share of the 524,288 bytes of hub RAM:
+
+| `MAX_FILES_OPEN` | Program | % of hub RAM | With the 6,280 B below it | % of hub RAM |
+|---|---|---|---|---|
+| 2 (default) | 34,964 B | 6.7% | 41,244 B | 7.9% |
+| 6 (derived) | about 52,020 B | 9.9% | 58,300 B | 11.1% |
+
+The 6-handle row is derived: the demo's 491 and 12 bytes added to the measured 6-handle driver image (51,516 bytes).
+
+### Complete Accounting Example With the Folder Object
+
+For **flash_fs_folders_example.spin2** in the `examples` folder, which declares both objects from one `FILES_OPEN` of 3 (pnut-ts v1.55.13, `-m`):
+
+| Object | Code/Data |
+|---|---|
+| flash\_fs\_folders\_example (top-level) | 1,408 B |
+| flash\_fs\_folders (folder object, `MAX_OPEN_DIRS` 3) | 6,178 B |
+| flash\_fs (driver, 3 open files) | 38,724 B |
+| **Total** | **46,312 B** (includes 2 bytes of alignment padding) |
+
+```text
+Code/Data:           46,312 bytes   (from map: Code/DAT bytes)
+VAR:                     24 bytes   (from map: VAR bytes)
+                    ---------
+Program Total:       46,336 bytes
+
+P2 Hub RAM:         524,288 bytes   (512 KB)
+Below the program:    6,280 bytes   (hub base $01888, from the map)
+Available:          471,672 bytes   (for main cog stack + other uses)
+```
+
+The program takes 46,336 bytes (8.8% of hub RAM), 52,616 bytes (10.0%) with the 6,280 below it. The driver is one image used by two instances, so it is counted once in the code/data and has one VAR block for each instance: the VAR is 24 bytes, 4 for the example, 4 for the folder object, and 8 for each of the two instances of the driver. The folder demo **flash_fs_folders_demo.spin2**, built the same way, is 51,060 bytes of code/data and 988 bytes of VAR (52,048 bytes, 9.9%); 968 of those VAR bytes are the demo's. Both figures match the program table in [Section 10](#10-the-folder-object).
+
+Add the stack of each cog you start, from [the stack figures above](#stack-estimation).
 
 ---
 
@@ -431,6 +572,8 @@ Record:
 - VAR total (from map)
 - Runtime hub RAM = Code/Data + VAR
 
+If the program declares **flash_fs_folders.spin2** as well, read the OBJECT TREE first: the driver should appear once as an image, with the same overrides on both declarations. A second driver image in MEMORY LAYOUT means the overrides differ ([Section 10](#10-the-folder-object) has the cost).
+
 ### Step 5: Automate for Repeatability
 
 For projects with many programs, create a benchmark script:
@@ -473,7 +616,11 @@ Binary File Size    = Code/Data + P2 Loader Stub (~6 KB)
 Runtime Hub RAM     = Code/Data + VAR + Stack allocations
 Object Code/Data    = Method Table + DAT Section + Bytecodes
 DAT Variable Size   = (next variable offset) - (this variable offset)
-Available RAM       = 524,288 - Runtime Hub RAM
+Available RAM       = 524,288 - 6,280 (hub base) - Runtime Hub RAM
+Block tables        = 2 x ceil(BLOCKS x 12 / 16) + ceil(BLOCKS / 8) + ceil(BLOCKS x 2 / 8) + 12, with BLOCKS = LAST_BLOCK - FIRST_BLOCK + 1 (7,452 B at 3,968)
+Program with folders = top-level + folder object (6,178 B at MAX_OPEN_DIRS 3) + driver (34,460 B at 2 open files)
+Folder object image = 6,178 B + 390 B x (MAX_OPEN_DIRS - 3)
+Driver image        = 34,460 B + 4,264 B x (MAX_FILES_OPEN - 2), for 2 or more open files
 ```
 
 ### flash\_fs Driver Quick Reference
@@ -492,7 +639,7 @@ Available RAM       = 524,288 - Runtime Hub RAM
 
 | Category | Size | Scales With |
 |---|---|---|
-| Block translation tables | 7,452 B | BLOCKS (fixed at 3,968) |
+| Block translation tables | 7,452 B | BLOCKS = LAST\_BLOCK - FIRST\_BLOCK + 1 (3,968 at the defaults), about 1.875 B per block; the buffers do not shrink |
 | Per-handle buffers | 8,448 B | MAX\_FILES\_OPEN (default 2) |
 | Temporary block buffer | 4,096 B | Fixed |
 | Per-handle state | 80 B | MAX\_FILES\_OPEN (default 2) |
@@ -505,11 +652,32 @@ Available RAM       = 524,288 - Runtime Hub RAM
 Additional handle = 4,096 B (block buffer) + 128 B (filename) + 40 B (state) = 4,264 B
 ```
 
+### flash\_fs\_folders Object Quick Reference
+
+Defaults, with the driver at its defaults (pnut-ts v1.55.13, `-m`):
+
+| Metric | Value |
+|---|---|
+| Object image (`MAX_OPEN_DIRS` 3) | 6,178 B |
+| Object DAT | 3,298 B |
+| Per-cog state (current folder, entry text, error and entry values, 8 cogs) | 2,120 B, fixed |
+| Listing table | 1,170 B (390 B for each of `MAX_OPEN_DIRS`) |
+| Object lock and candidate | 8 B |
+| Added to a program's VAR | 12 B (4 for the object, 8 for the driver instance it declares) |
+| Added to a program's code/data, beside the driver | 6,188 B |
+| Stack, deepest call | `copyFile()`: 640 B before the driver's frames (derived from the source) |
+
+[Section 10](#10-the-folder-object) splits the DAT by variable and gives whole programs. The 6,188 B is the measured difference between a program with both objects and one with the driver alone, at the same open-file count.
+
 ---
 
-## 10. The Folder Layer
+## 10. The Folder Object
 
-**flash_fs_folders.spin2** is the folder object, and it declares the driver itself. A program declares the object beside the driver with the same overrides on both, so the compiler builds one driver image and the object's image beside it. The figures below are from pnut-ts v1.55.13 `-m` on **flash_fs_folders.spin2** as the top-level object, with its overrides at their defaults:
+**flash_fs_folders.spin2** is the folder object, and it declares the driver itself. A program declares the object beside the driver with the same overrides on both, so the compiler builds one driver image and the object's image beside it.
+
+**WARNING:** *Give the two declarations the same counts. The object forwards `MAX_FLASH_BUFFERS`, `FS_FIRST_BLOCK`, `FS_LAST_BLOCK` and `FS_HANDLE_BASE` to its driver as `MAX_FILES_OPEN`, `FIRST_BLOCK`, `LAST_BLOCK` and `HANDLE_BASE`, and your declaration of **flash_fs.spin2** has to carry the same four values. One that differs builds a second driver, with separate block tables and lock over the one flash chip, and the compiler gives no warning. It costs a whole extra image: 79,416 B for a program whose two counts differ (3 on the object, 2 on the driver) against 40,692 B for the same program with matching counts, 38,724 B more (the table below has both rows). Read the OBJECT TREE in the map, as [Section 8](#step-4-measure-your-application) describes: the driver is one image when the declarations agree.*
+
+The figures below are from pnut-ts v1.55.13 `-m` on **flash_fs_folders.spin2** as the top-level object, with its overrides at their defaults:
 
 | Part | Bytes |
 |---|---|
@@ -520,16 +688,49 @@ Additional handle = 4,096 B (block buffer) + 128 B (filename) + 40 B (state) = 4
 
 The object's DAT, by variable:
 
-| Variable | Size |
-|---|---|
-| `CWDPATH` | 1,024 B |
-| `ENTRYTEXT` | 1,024 B |
-| `DIRDEDUP` | 768 B |
-| `DIRPREFIXTEXT` | 384 B |
-| The other 8 variables | 98 B |
-| **Total DAT** | **3,298 B** |
+| Variable | Size | Scales with |
+|---|---|---|
+| `CWDPATH` | 1,024 B | fixed: 8 cogs x 128 B |
+| `ENTRYTEXT` | 1,024 B | fixed: 8 cogs x 128 B |
+| `DIRDEDUP` | 768 B | `MAX_OPEN_DIRS` x 256 B |
+| `DIRPREFIXTEXT` | 384 B | `MAX_OPEN_DIRS` x 128 B |
+| The other 8 variables | 98 B | 18 B with `MAX_OPEN_DIRS` (6 B per listing), 80 B fixed |
+| **Total DAT** | **3,298 B** | |
 
-The object's constants are `MAX_OPEN_DIRS` (default 3), which sizes `DIRDEDUP`, `DIRPREFIXTEXT` and the rest of the listing table, and the forwarded `MAX_FLASH_BUFFERS`, which sets the driver's open-file count and costs the per-handle figure of [Section 5](#5-impact-of-max_files_open). A listing takes no driver handle and no buffer. [What it costs in hub RAM](../FOLDERS.md#what-it-costs-in-hub-ram) in the folder page gives whole programs built with and without the object. To measure a folder program yourself, use the method of [Section 8](#8-sizing-audit-methodology) on a top-level object that declares **flash_fs_folders.spin2** and **flash_fs.spin2** with the same overrides.
+The object's constants are `MAX_OPEN_DIRS` (default 3), which sizes `DIRDEDUP`, `DIRPREFIXTEXT` and the rest of the listing table, and the forwarded `MAX_FLASH_BUFFERS`, which sets the driver's open-file count and costs the per-handle figure of [Section 5](#5-impact-of-max_files_open). A listing takes no driver handle and no buffer, and [Section 5](#the-folder-objects-max_open_dirs) has what each listing does cost.
+
+### Per-Cog State: a Fixed Cost
+
+The object keeps a current folder for each cog, so `changeDirectory()` in one cog does not move another's paths. The table is indexed by cog and `COG_SLOTS` is 8, so it is always 8 entries whether your program runs one cog or all eight:
+
+| Variable | Size | Holds |
+|---|---|---|
+| `cwdPath` | 8 x 128 B = 1,024 B | One stored folder name for each cog, empty for the root |
+| `entryText` | 8 x 128 B = 1,024 B | The name `readDirectoryHandle()` last returned to each cog |
+| `cogError` | 8 x 4 B = 32 B | The last code of each cog's call, for `error()` |
+| `entrySizeValue` | 8 x 4 B = 32 B | The size of each cog's current entry |
+| `entryAttrValue` | 8 x 1 B = 8 B | The attribute of each cog's current entry |
+| **Total** | **2,120 B** | 265 B for each of the 8 cogs |
+
+`cwdPath` and `entryText` are the two largest variables in the object's DAT, and none of this changes with `MAX_OPEN_DIRS`, `MAX_FLASH_BUFFERS` or the number of cogs you start. A program that never calls `changeDirectory()` still carries it. The rest of the 3,298 bytes is the listing table (1,170 B at the default, [Section 5](#the-folder-objects-max_open_dirs)) and the object's two lock variables (8 B).
+
+### Whole Programs, With and Without the Folder Object
+
+Measured with pnut-ts v1.55.13 and its `-m` map. Each program is a top-level object with a `main()` that mounts the flash and opens one file, built at the defaults unless the row says otherwise:
+
+| Program | Drivers built | Code and DAT | VAR | Total |
+|---|---|---|---|---|
+| flash_fs alone, default 2 open files | 1 | 34,504 | 12 | 34,516 |
+| flash_fs alone, 3 open files | 1 | 38,768 | 12 | 38,780 |
+| Both objects, defaults (2 open files) | 1 | 40,692 | 24 | 40,716 |
+| Both objects, `FILES_OPEN` = 3 in both declarations | 1 | 44,956 | 24 | 44,980 |
+| Both objects, 3 open files on the object and 2 on the driver (mismatched) | 2 | 79,416 | 24 | 79,440 |
+| The folder demo, `flash_fs_folders_demo.spin2` | 1 | 51,060 | 988 | 52,048 |
+| The folder example, `examples/flash_fs_folders_example.spin2` | 1 | 46,312 | 24 | 46,336 |
+
+Declaring the object beside the driver adds 6,188 bytes of code and DAT and 12 bytes of VAR, at either open-file count. The two declarations of the driver are one image, so a program whose declarations agree holds one driver, while the mismatched build holds a whole second copy of it. A listing takes no driver handle and no 4 KB buffer; the listing table is part of the object's DAT. The two rows for the demo and the example are the programs of [Section 7](#complete-accounting-example-with-the-folder-object).
+
+To measure a folder program yourself, use the method of [Section 8](#8-sizing-audit-methodology) on a top-level object that declares **flash_fs_folders.spin2** and **flash_fs.spin2** with the same overrides.
 
 ---
 

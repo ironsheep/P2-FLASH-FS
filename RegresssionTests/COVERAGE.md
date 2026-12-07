@@ -6,15 +6,16 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](../LICENSE)
 
-The regression tests exercise each of the driver's methods in both the normal and the error or exception cases, and they prove on the flash what each call that changes it did. Each expectation comes from the documented contract and the format rules. To check it, a program reads the flash raw, proves that a call changed exactly what it should and nothing else, and only then reads the result back through the API. The five **RT_folders_** programs listed in [Regression Tests](README.md) cover the folder object.
+The regression tests exercise each of the driver's methods in both the normal and the error or exception cases, and they prove on the flash what each call that changes it did. Each expectation comes from the documented contract and the format rules. To check it, a program reads the flash raw, proves that a call changed exactly what it should and nothing else, and only then reads the result back through the API. The five **RT_folders_** programs listed in [Regression Tests](README.md) cover the folder object, method by method, in [Folder object coverage](#folder-object-coverage).
 
-The tests run on the Parallax Propeller 2 [P2 or P2X8C4M64P], on a Parallax P2 Edge Module (#P2-EC).
+The tests run on the Parallax Propeller 2 [P2 or P2X8C4M64P], on a Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). Every run reported here was made on a #P2-EC.
 
 ## Table of Contents
 
 On this Page:
 
-- [Test Coverage](#test-coverage) - which programs exercise which method and mode
+- [Test Coverage](#test-coverage) - which programs exercise which method and mode of the driver
+- [Folder object coverage](#folder-object-coverage) - the same for the methods of the folder object
 - [Behaviors the programs check](#behaviors-the-programs-check) - the rules, and the program that holds each
 - [What each program certifies on the flash](#what-each-program-certifies-on-the-flash) - the blocks and bytes each proves, read raw
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
@@ -22,9 +23,13 @@ On this Page:
 Additional pages:
 
 - [README](../README.md) - the top page, with every page by topic
-- [Regression Tests](./README.md) - the test programs and their results
-- [Contributing](../CONTRIBUTING.md) - how to send a clean pull request
-- [Regression Suite Theory of Operations](THEOPS.md) - how the suite proves the flash is right, and what it cannot see
+- [API Reference](../flash_fs.txt) - every driver method, its parameters and error codes
+- [Folders](../FOLDERS.md) - the folder object: paths, folders, handles and its methods
+- [Folder API Reference](../flash_fs_folders.txt) - every method of the folder object
+- [Utilities](../UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
+- [Contributing](../CONTRIBUTING.md) - how to send a pull request, and run or extend the tests
+- [Regression Tests](README.md) - the test programs, their logs and counts
+- [Regression Suite Theory of Operations](THEOPS.md) - how the suite checks the flash against the format rules, and what it cannot see
 
 ## Test Coverage
 
@@ -54,6 +59,7 @@ The table lists the test programs that call each public method and, for the open
 | PUB flush(handle) : status | "a", "w", "w+", "r+", circular | `RT_write_append_tests`, `RT_rmw_extended_tests`, `RT_full_flash_tests`, `RT_power_loss_tests`, `RT_error_paths_tests`, `RT_mount_handle_basics_tests` | a flush that finds no free block, then a later close that commits, is in `RT_full_flash_tests` |
 | PUB sync() : status | not mounted; no file open for writing; a read handle open; "w" and "a" files open, both committed and left open; a full flash (the first failure, then success once a block is free) | `RT_error_paths_tests`, `RT_full_flash_tests` | |
 | PUB close(handle) : status | every mode, a handle closed twice, a handle never opened | every program that opens a file | the double close is in `RT_error_paths_tests` |
+| PUB abandon(handle) : status | "w", "a" and "w+" (blocks given back, the file as at its last commit), "r" (closes as `close()` does), "r+" and a committed "w+" (E\_FILE\_MODE), a bad handle, not mounted, a damaged block | `RT_abandon_tests`, `RT_mount_handle_basics_tests`, `RT_fsck_utility_tests` | `RT_abandon_tests` holds every mode; `RT_fsck_utility_tests` abandons the writer whose fork the audit's R8 proves |
 | PUB rename(p\_old\_filename, p\_new\_filename) : status | mounted, not mounted, new name taken, old name missing, open file, full flash | `RT_rename_delete_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_filename_tests`, `RT_mount_handle_basics_tests` | the order of the checks is in `RT_rename_delete_tests` |
 | PUB delete(p\_filename) : status | mounted, not mounted, file open, file missing | `RT_rename_delete_tests`, `RT_error_paths_tests`, `RT_filename_tests`, `RT_mount_handle_basics_tests` | |
 | PUB create\_file(p\_filename, fill\_value, byte\_count) : status | lengths at the block edges, length 0 or less, full flash, name in use | `RT_boundary_size_tests`, `RT_read_write_tests`, `RT_full_flash_tests`, `RT_error_paths_tests`, `RT_power_loss_tests`, `RT_filename_tests`, `RT_mount_handle_basics_tests` | |
@@ -77,6 +83,35 @@ The table lists the test programs that call each public method and, for the open
 
 Coverage here means the call sites in the programs. [Regression Tests](README.md) gives the number of checks each program makes.
 
+## Folder object coverage
+
+A program appears where its source calls the method, or calls the audited helper of **RT_folders_utilities.spin2** that wraps it (`createFile()`, `renameFile()`, `deleteFile()`, `moveFile()`, `copyFile()`, `auditedOpen()` and `auditedOpenCircular()`). The folder programs also call the driver's methods on the handles the object opens, and the driver's table counts those. **RT_folders_api_tests** is the program that takes each method on its success path and on each of its error paths.
+
+| Public Method | Mode or case | Programs | Notes |
+| --- | --- | --- | --- |
+| PUB open(p\_filename, mode) : handle | every mode; a mode it does not know; a file that is missing or open; every driver handle in use | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests`, `RT_folders_dirhandle_tests`, `RT_folders_8cog_tests` | |
+| PUB open\_circular(p\_filename, mode, max\_file\_length) : handle | "r" and "a"; mode "w" (E\_FILE\_MODE); a length of zero or less; a file that is missing or open | `RT_folders_api_tests` | |
+| PUB create\_file(p\_filename, fill\_value, byte\_count) : status | a new file; a file that exists or is open; a length of zero or less; before the mount | `RT_folders_api_tests`, `RT_folders_fixes_tests` | |
+| PUB exists(p\_filename) : result | a file; a path that names no file; a path that does not name a file (E\_BAD\_FILENAME); before the mount | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests`, `RT_folders_8cog_tests` | |
+| PUB stat(p\_name) : attr | a file, a folder, the root from the root and from a folder, a name that is nothing, the folder forms (trailing `/`, `.`, `..`, `g/..`), a null pointer or a name over 127 characters, before the mount | `RT_folders_api_tests` | |
+| PUB file\_size(p\_filename) : size\_in\_bytes | a file; a file that is missing; a path that does not name a file; before the mount | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests` | |
+| PUB file\_size\_unused(p\_filename) : size\_in\_bytes\_unused | a file; a file that is missing; a path that does not name a file; before the mount | `RT_folders_api_tests` | |
+| PUB rename(p\_old\_name, p\_new\_name) : status | a new name; into another folder; an open file, a name in use, a file that is missing; a path that does not name a file | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests` | each call audited as a head rewritten under its new name |
+| PUB deleteFile(p\_filename) : status | a file; an open file; a file that is missing; a path that does not name a file | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests` | |
+| PUB moveFile(p\_filename, p\_dest\_folder) : status | another folder; the root (an empty destination); a destination from the root whatever the current folder is; a name of exactly 127 characters, and one over; an open file, a name in use, a file that is missing | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests` | audited as a rename |
+| PUB copyFile(p\_src, p\_dst) : status | a new target; a file over one block; a target that exists; a source that is missing or open; onto itself; every driver handle in use; a copy that fails part way | `RT_folders_api_tests`, `RT_folders_fixes_tests` | a failed copy leaves its destination as it was: `RT_folders_fixes_tests` |
+| PUB changeDirectory(p\_folder) : status | a folder; `..`, `/`, `.`, `''` and `dirA/..`; a folder with no file in it; a file (E\_NOT\_A\_DIR); a null pointer or a name over 127 characters; a refused call leaves the current folder as it was | every `RT_folders_` program | the current folder of each cog is in `RT_folders_8cog_tests` |
+| PUB getcwd(p\_buffer, size) : p\_path | the root; a nested folder; a buffer that fits exactly, one byte short, 1 or 2 bytes at the root, a null buffer; before the mount | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_8cog_tests` | the harness also calls it to resolve every relative path |
+| PUB directory(p\_block\_id, p\_filename, p\_file\_size) : status | the files directly in a folder, by bare name; a folder with no file; the end of the list, and again on the next call; before the mount | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests`, `RT_folders_8cog_tests` | |
+| PUB openDirectory(p\_folder) : handle | each folder of a fixture tree; `''` and `.`; relative and absolute paths; two listings at once; a file (E\_NOT\_A\_DIR); a full table (E\_NO\_HANDLE); before the mount | `RT_folders_api_tests`, `RT_folders_dirhandle_tests`, `RT_folders_cwd_tests`, `RT_folders_fixes_tests`, `RT_folders_8cog_tests` | |
+| PUB readDirectoryHandle(handle) : p\_entry | each entry; the end of the folder (0, with `error()` SUCCESS); no listing open or a bad handle (E\_BAD\_HANDLE) | `RT_folders_api_tests`, `RT_folders_dirhandle_tests`, `RT_folders_cwd_tests`, `RT_folders_fixes_tests`, `RT_folders_8cog_tests` | |
+| PUB closeDirectoryHandle(handle) | a listing closed and its slot reused; no listing open or a bad handle (E\_BAD\_HANDLE) | `RT_folders_api_tests`, `RT_folders_dirhandle_tests`, `RT_folders_cwd_tests`, `RT_folders_fixes_tests`, `RT_folders_8cog_tests` | |
+| PUB fileName() : p\_name | the current entry; an empty entry before any listing | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests`, `RT_folders_dirhandle_tests` | |
+| PUB fileSize() : size\_in\_bytes | the size of the current entry | every `RT_folders_` program | |
+| PUB attributes() : attr\_byte | a file (`DIR_ATTR_ARCHIVE`); a folder (`DIR_ATTR_DIRECTORY`); an empty entry | every `RT_folders_` program | every cog's own entry is in `RT_folders_8cog_tests` |
+| PUB error() : status | the code of the latest call, left alone by `string_for_error()`; each cog's own code | every `RT_folders_` program | each cog's own code is in `RT_folders_8cog_tests` |
+| PUB string\_for\_error(status) : p\_interpretation | the driver's codes, E\_NOT\_A\_DIR and E\_NOT\_A\_FILE included, and an unknown code | `RT_folders_api_tests` | the harness uses it for every failure line |
+
 ## Behaviors the programs check
 
 | Behavior | Program |
@@ -94,19 +129,26 @@ Coverage here means the call sites in the programs. [Regression Tests](README.md
 | `mount()` changes no byte of a good flash: every group of every program ends with the flash checked whole, then unmounted and mounted again, with the full-flash digest as before | every program, through `auditGroupEnd()` |
 | A block damaged while mounted: each call that loads, copies or rewrites it returns E\_BAD\_BLOCK and changes nothing; planted copies of one ID, with their outcome recorded | `RT_bad_block_tests` |
 | `abandon()` gives every block the handle wrote back, read from the flash as cancelled, and changes nothing else | `RT_abandon_tests` |
-| A refused call changes no block (`expectNoChange()`) | `RT_error_paths_tests`, `RT_mount_handle_basics_tests`, `RT_filename_tests`, `RT_rename_delete_tests`, `RT_full_flash_tests`, `RT_single_handle_smoke_tests`, `RT_folders_cwd_tests`, `RT_folders_dirhandle_tests`, `RT_folders_api_tests` and `RT_folders_8cog_tests` |
+| A refused call changes no block (`expectNoChange()`) | `RT_error_paths_tests`, `RT_mount_handle_basics_tests`, `RT_filename_tests`, `RT_rename_delete_tests`, `RT_full_flash_tests`, `RT_single_handle_smoke_tests`, `RT_folders_cwd_tests`, `RT_folders_dirhandle_tests`, `RT_folders_api_tests`, `RT_folders_fixes_tests` and `RT_folders_8cog_tests` |
 | The raw methods refuse an address outside the filesystem and send nothing to the flash | `RT_mount_handle_basics_tests` |
 | Files written by v1.4 are audited against the old block format; `rename()` of one, and the trim of a circular one, keep the head valid | `RT_read_circular_compat_tests` |
 | The checker finds each rule V1 to V10 and V12 at the block that breaks it and nothing else, passes a flash the driver wrote in every shape a file takes, and the FSCK's repairs leave every file's data and a clean flash unwritten | `RT_fsck_utility_tests` |
+| The flash outside the file system is left as it was (V11, which the checker never reports): the CRC of the sector just below the file system is read before the run and compared at the end of every case, and the boot image's last block is read before and after a sector erase the chip ignores | `RT_full_flash_tests` (its fixed mode), `RT_fsck_utility_tests` |
 | Mount state, the lock, and the handle pool across the open modes; `mount()` and `unmount()` from several cogs | `RT_mount_state_tests`, `RT_read_write_8cog_tests` |
 | `rd_str()` with a buffer one and two bytes short of the string, exactly as long, 1 or 2 bytes, and a string cut off by the end of the file | `RT_rd_str_boundary_tests` |
 | A driver built with `MAX_FILES_OPEN` of 1 works; one built with 0 refuses to mount | `RT_single_handle_smoke_tests` |
 | A circular file written by v1.4 reads through its window | `RT_read_circular_compat_tests` |
 | Timing of reads, writes, opens, seeks, mount, `can_mount()` and `format()`, in system clock ticks and µs; the flash audited after each timed step, outside the window | `RT_performance_baseline` |
+| A name is a file or a folder, never both, through the folder object: `open()`, `open_circular()`, `create_file()`, `rename()`, `copyFile()` and `moveFile()` refuse a name below a file with E\_NOT\_A\_DIR and the name of a folder with E\_NOT\_A\_FILE, from the root and from a folder, counting the name an open "w" handle holds | `RT_folders_api_tests` |
+| A path resolves to one stored name (`.` and empty segments dropped, `..` removing one segment); a path that names a folder where a file is needed, a null pointer, and a name over 127 characters are E\_BAD\_FILENAME; a name of exactly 127 characters works | `RT_folders_api_tests`, `RT_folders_fixes_tests`, `RT_folders_cwd_tests` |
+| The current folder of each cog, its directory entry and its `error()` code are its own; two cogs that create names that clash see exactly one win, and more cogs than listing slots opening a listing together | `RT_folders_8cog_tests` |
+| The listing table: a full table is E\_NO\_HANDLE, a freed slot is reused, and the listing slots and the driver's handles are counted apart | `RT_folders_dirhandle_tests`, `RT_folders_api_tests` |
+| A `copyFile()` that fails leaves its destination as it was, and every route to E\_DRIVE\_FULL on a full flash is checked on the flash | `RT_folders_fixes_tests` |
+| The navigation and listing calls change no block | `RT_folders_cwd_tests`, `RT_folders_dirhandle_tests` |
 
 ## What each program certifies on the flash
 
-Each program below audits every call it makes that changes the flash, as [Regression Tests](README.md) describes, and then reads the result back through the API. The table gives what the audit proves on the flash for the calls each program makes.
+Each program below audits every call it makes that changes the flash, as [Regression Tests](README.md) describes, and then reads the result back through the API.
 
 | Program | What it certifies on the flash |
 | --- | --- |

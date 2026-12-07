@@ -5,7 +5,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](LICENSE)
 
-This page applies to v1.x.x versions. For the most recent versions see [Theory of Operation v2.x.x](./THEOPSv2.md)
+The theory of operations of the v1.x versions, kept for history. The current design is in the [Theory of Operations](THEOPSv2.md), which applies to v2 and above.
 
 On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) of a Parallax Propeller 2 [P2 or P2X8C4M64P]: block formats, life cycles, the mount process and how blocks are chosen.
 
@@ -30,8 +30,8 @@ On this Page:
 
 Additional pages:
 
-- [README](README.md) - the top page of this project
-- [v2.x Theory of Operations](THEOPSv2.md) - the current theory of operations
+- [README](README.md) - the top page, with every page by topic
+- [Theory of Operations](THEOPSv2.md) - block formats, life cycles, mount, wear leveling and the rules V1 to V12
 - [SPI FLASH Datasheet](./DOCs/W25Q128JV-210823.pdf) - the W25Q128JV flash chip
 
 ## Flash Filesystem Features

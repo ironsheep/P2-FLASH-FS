@@ -13,7 +13,7 @@ Folders over the flash, and an audit and an FSCK for a damaged flash.
 - `abandon()` backs out a "w", "a" or "w+" handle's writes since its last commit and frees the handle
 - New error codes: `E_NOT_A_DIR` (-22), `E_NOT_A_FILE` (-23) and `E_BAD_BLOCK` (-24)
 - `flash_fs_audit.spin2` reports the files on the flash and each format rule V1 to V12 it breaks. It never writes, and does not mount the filesystem
-- `flash_fs_fsck.spin2` repairs the flash and audits it before and after. It never deletes a file's data, and renames a clashing name by adding `~1`, `~2`
+- `flash_fs_fsck.spin2` repairs the flash and audits it before and after. It adds `~1`, `~2` to a clashing file's name, and removes only what `mount()` removes
 - Build the audit and the FSCK with pnut-ts or FlexSpin; the Propeller Tool and PNut cannot build them. See [UTILITIES.md](https://github.com/ironsheep/P2-FLASH-FS/blob/main/UTILITIES.md)
 - `raw_read_block()`, `raw_read_longs()`, `raw_write_block()` and `raw_clear_bits()` read and write a block directly on the flash, in a build that defines `FLASH_FS_INCLUDE_TEST`
 - `flash_fs_folders_demo.spin2`: an interactive terminal demo of folders, with Jon McPhalen's demo commands made folder-aware, plus `cd`, `pwd` and `tree`
@@ -21,14 +21,14 @@ Folders over the flash, and an audit and an FSCK for a damaged flash.
 
 ### Improvements
 
-- Every block a call loads is checked against its CRC, at about 205 µs per block, and a damaged block returns `E_BAD_BLOCK`
+- Each block of a file that a call loads is checked against its CRC (about 205 µs per block), and a damaged one returns `E_BAD_BLOCK`
 
 ### Bug Fixes
 
 - `rename()` of a v1.4 file keeps every byte. It could drop up to 4,095 leading bytes, or leave a file the next `mount()` removed. Files from v2.0.0 onward were unaffected
 - Growing a v1.4 circular file past its limit with `open_circular()` in append mode keeps the file findable by name. Files written by v2.0.0 or later were unaffected
 - `directory()` no longer lists a file two or three times while another file is open for writing past its first block
-- A block damaged after `mount()` is no longer copied or rewritten with a fresh CRC. The call returns `E_BAD_BLOCK`, and the next `mount()` removes the file
+- A block damaged after `mount()` is no longer copied or rewritten with a fresh CRC, and the next `mount()` removes the file
 - A handle reused after its file was left open across a flash failure, `mount()` or `format()` no longer shifts a "w" or "a" file's bytes or records a wrong length
 - `seek()` on such a reused handle no longer refuses a position inside the file
 

@@ -10,10 +10,11 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 ```text
 v2.2.0 (2026-12-07)
 - New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
+- New: flash_fs_folders.zip, a second release zip, which holds the driver, the folder object and its demo
 - New: sync() and abandon() in the driver
-- New: flash_fs_audit.spin2, which reports what a flash holds and every format rule it breaks without writing, and flash_fs_fsck.spin2, which repairs a flash without deleting a file's data
+- New: flash_fs_audit.spin2, which reports what a flash holds and every format rule it breaks without writing, and flash_fs_fsck.spin2, which repairs a flash and keeps every file it can save
 - New: raw_read_block(), raw_read_longs(), raw_write_block() and raw_clear_bits(), built into the driver only when FLASH_FS_INCLUDE_TEST is defined
-- Changed: a name is a file or a folder, never both
+- BREAKING: a name is a file or a folder, never both; a call that would make it both returns E_NOT_A_DIR or E_NOT_A_FILE
 - Fixed: a damaged block is never copied or rewritten; the call returns E_BAD_BLOCK
 - Upgrading from v2.1? See MIGRATING.md
 ```
@@ -33,44 +34,45 @@ Additional pages:
 
 **Getting started**
 
-- [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, and a complete first program
-- [Migrating](MIGRATING.md) - what a program written for v2.1, v2.0 or v1.4 may notice
+- [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, a first program
+- [Migrating](MIGRATING.md) - what a program written for an earlier release, or for the dual SD/flash driver, may notice
 
 **Using the driver**
 
-- [Using the API](USING.md) - the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
-- [API Reference](flash_fs.txt) - every public method, with its parameters and error codes
+- [Using the API](USING.md) - open modes, where we differ from C, circular files, read-modify-write, several cogs
+- [API Reference](flash_fs.txt) - every driver method, its parameters and error codes
 
 **Using the folder object**
 
-- [Folders](FOLDERS.md) - adding the object, a first program, paths, folders, the file-or-folder rule, every method, and the move from flash_fs alone or from the dual SD/flash driver
-- [Folder API Reference](flash_fs_folders.txt) - every public method of the folder object, with its parameters and error codes
+- [Folders](FOLDERS.md) - the folder object: paths, folders, handles and its methods
+- [Folder API Reference](flash_fs_folders.txt) - every method of the folder object
 - [Folder demo](flash_fs_folders_demo.spin2) - an interactive terminal demo: the flash file demo's commands, with folders, `cd`, `pwd` and `tree`
 - [Folder example](examples/README.md) - a short program that builds a folder tree, lists it, and moves, copies and renames files between folders
 
 **A flash that may be damaged**
 
-- [Utilities](UTILITIES.md) - the audit and the FSCK: what each checks and repairs, how to build and run them, and what they print
+- [Utilities](UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
 
 **Sizing and speed**
 
-- [Memory Sizing Guide](./DOCs/MEMORY-SIZING-GUIDE.md) - what the driver costs in hub RAM
-- [SPI Performance Analysis](./DOCs/SPI-PERFORMANCE-ANALYSIS.md) - where the time goes in a read, a write and a mount
+- [Memory Sizing Guide](./DOCs/MEMORY-SIZING-GUIDE.md) - what the driver and the folder object cost in hub RAM, and how to measure it
+- [SPI Performance](./DOCs/SPI-PERFORMANCE-ANALYSIS.md) - where the time goes in a read, a write and a mount
 
 **How it works**
 
-- [Theory of Operations](THEOPSv2.md) - block formats, life cycles, mount and wear-leveling
-- [v1.x Theory of Operations](THEOPSv1.md) - the v1 archive, kept for earlier versions
+- [Theory of Operations](THEOPSv2.md) - block formats, life cycles, mount, wear leveling and the rules V1 to V12
+- [v1.x Theory of Operations](THEOPSv1.md) - the v1.x design, kept for history
 - [SPI FLASH Datasheet](./DOCs/W25Q128JV-210823.pdf) - the W25Q128JV flash chip
 
 **The project**
 
-- [CHANGELOG](CHANGELOG.md) - the release history
-- [Regression Tests](./RegresssionTests/README.md) - the test programs and their results
+- [Change Log](CHANGELOG.md) - what each release changed
+- [Contributing](CONTRIBUTING.md) - how to send a pull request, and run or extend the tests
+- [Regression Tests](./RegresssionTests/README.md) - the test programs, their logs and counts
 - [Test Coverage](./RegresssionTests/COVERAGE.md) - which program checks which method and behavior
 - [Regression Suite Theory of Operations](./RegresssionTests/THEOPS.md) - how the suite checks the flash against the format rules, and what it cannot see
-- [Certifying a Driver by Measuring It](./DOCs/CERTIFYING-THE-DRIVER.md) - a case study: the bus instrument on the flash's pins, what it bought us, and how to do the same for your driver
-- [Contributing](CONTRIBUTING.md) - how to send a clean pull request
+- [Certifying a Driver by Measuring It](./DOCs/CERTIFYING-THE-DRIVER.md) - a case study: certifying a driver with a bus instrument
+- [Bus instrument host tools](tools/bus_instrument/README.md) - the scripts that read the instrument's logs
 
 ## The Project
 
@@ -78,26 +80,22 @@ Provide a ready-to-use object, easily incorporated into your own code, that give
 
 An optional second object, the folder object **flash_fs_folders.spin2**, sits beside the driver and adds `/`-separated paths, a current folder for each cog and directory listings. Each object comes with an interactive demo that you drive from a terminal, and the [examples](examples/README.md) show the folder calls in a short program.
 
-The following files can be found at the top level of this repository:
+The top level of the repository holds these files and folders:
 
 | Key Files | Description |
 | --- | --- |
 | [`flash_fs.spin2`](./flash_fs.spin2) | The complete FLASH driver object
 | [`flash_fs_folders.spin2`](./flash_fs_folders.spin2) | The folder object: `/`-separated paths and a current folder for each cog, over the FLASH driver
-| [`flash_fs.txt`](./flash_fs.txt) | Object Interface Document for the FLASH driver
-| [`flash_fs_folders.txt`](./flash_fs_folders.txt) | Object Interface Document for the folder object
-| [`FOLDERS.md`](./FOLDERS.md) | The folder object's page: its methods, its errors and the move from flash_fs alone or from the dual SD/flash driver
 | [`flash_fs_audit.spin2`](./flash_fs_audit.spin2) | The audit: a program that reads every block and reports the files and each format rule the flash breaks, and never writes
-| [`flash_fs_fsck.spin2`](./flash_fs_fsck.spin2) | The FSCK: a program that audits, repairs what it can without deleting a file's data, and audits again
+| [`flash_fs_fsck.spin2`](./flash_fs_fsck.spin2) | The FSCK: a program that audits, repairs the flash keeping every file it can save, and audits again
 | [`flash_fs_fsck_utility.spin2`](./flash_fs_fsck_utility.spin2) | The checker the audit and the FSCK share
-| [`UTILITIES.md`](./UTILITIES.md) | The audit's and the FSCK's page: what they check and repair, building and running them
-| [`CHANGELOG.md`](./CHANGELOG.md) | What changed in each release
-| [`packages/cgsm_flash_file_demo/`](./packages/cgsm_flash_file_demo/) | Jon McPhalen's Interactive Filesystem Demo
+| [`packages/cgsm_flash_file_demo/`](./packages/cgsm_flash_file_demo/) | Jon McPhalen's Interactive Filesystem Demo, and the **\_README\_.txt** of the cgsm_flash_file_demo.zip release
+| [`packages/flash_fs_folders/`](./packages/flash_fs_folders/) | The **\_README\_.txt** of the flash_fs_folders.zip release; the zip's other files come from the top level
 | [`flash_fs_demo.spin2`](./flash_fs_demo.spin2) | Chip's original light-weight non-interactive demo
 | [`flash_fs_folders_demo.spin2`](./flash_fs_folders_demo.spin2) | An interactive terminal demo of the folder object
 | [`examples/`](./examples/) | Example programs: a short, non-interactive program using the folder object
 
-Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one folder, with a **\_README\_.txt** that lists them, the **CHANGELOG.md**, the **copyright** and the **LICENSE**:
+Each [release](https://github.com/ironsheep/P2-FLASH-FS/releases) offers two zips. Each holds its files in one directory, with a **\_README\_.txt** that lists them, the **CHANGELOG.md**, the **copyright** and the **LICENSE**:
 
 | Release zip | What it holds |
 | --- | --- |
@@ -109,7 +107,7 @@ Will it fit your project?
 | Question | Answer |
 | --- | --- |
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
-| How much hub RAM? | 34,468 bytes at the default of 2 open files, compiled with **pnut-ts** v1.55.13 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
+| How much hub RAM? | The driver compiled by itself, at the default of 2 open files, takes 34,468 bytes: 34,460 of code and data and 8 of VAR, built with **pnut-ts** v1.55.13 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). Your program's code comes on top of that, and each open file beyond 2 adds 4,264 bytes. The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The P2 Edge Module; the driver uses pins P58 to P61 |
 | Which compilers? | **pnut-ts** v1.55.13: the driver, the folder object and the full regression suite, run on a P2 Edge ([Regression Tests](./RegresssionTests/README.md)); the demos and the example compile with no warning. **FlexSpin** 7.6.1: the driver, the folder object, the demos, the example, the audit and the FSCK compile with no warning or error. **Propeller Tool**: not tested, and it cannot build the audit or the FSCK, which need **pnut-ts** or **FlexSpin** ([Utilities](UTILITIES.md#building-them)). |
 
@@ -120,7 +118,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - Wear-leveling write mechanism
 - Writes are structured to facilitate recovery of file structure after unplanned power failure
 - Block identification is independent of a block's physical location
-- Filenames are 1 to 127 characters (plus the zero terminator)
+- Filenames are 1 to 127 characters (plus the zero terminator). With the folder object, the whole stored name counts toward the 127: its folders, and the calling cog's current folder when the path is relative, see [Paths](FOLDERS.md#paths)
 - Seeks supported
 - File Append supported
 - Read-Modify-Write supported, see [Features of Note](USING.md#features-of-note)
@@ -131,14 +129,14 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 - `error()` is kept per cog and holds the reason for the last failed call
 - `sync()` commits every file open for writing, and `abandon()` backs out a handle's uncommitted writes
 - A name is a file or a folder, never both: a call that would make it both returns E_NOT_A_DIR or E_NOT_A_FILE, see [A name is a file or a folder](FOLDERS.md#a-name-is-a-file-or-a-folder)
-- **Folders:** `/`-separated paths with a current folder for each cog, and directory listings, with the folder calls of the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver. They come from the optional **flash_fs_folders.spin2** object, which sits beside the driver: see [Folders](FOLDERS.md)
+- **Folders:** `/`-separated paths, a current folder for each cog and directory listings, from the optional **flash_fs_folders.spin2** object, which sits beside the driver: see [Folders](FOLDERS.md). The object keeps the names of the folder calls of the [P2 Dual uSD FAT32 and FLASH FS](https://github.com/ironsheep/P2-Dual-uSD-FAT32-n-FLASH-FS) driver, and a program written for that driver moves over as [Migrating](MIGRATING.md#from-the-dual-sdflash-driver) describes
 - Runs at any system clock up to 320 MHz, see [System clock](#system-clock)
 
 ### System clock
 
 The driver runs at any system clock up to 320 MHz. Its SPI timing is counted in system clocks, so it has no lower limit: a slower clock makes every operation proportionally slower. It is certified at 320 MHz on a P2 Edge.
 
-`mount()` reads every block of the flash, so it is the longest call most programs make, and the one to plan for at power-up. This table gives its time for a full flash:
+`mount()` reads the first byte of every block, and each block in use whole, so it is the longest call most programs make, and the one to plan for at power-up. This table gives its time for a full flash:
 
 | System clock | SPI clock | `mount()` of a full flash |
 | --- | --- | --- |
@@ -168,13 +166,15 @@ OBJ { Objects Used by this Object }
     flash  : "flash_fs"    ' the Flash Filesystem
 ```
 
-Then mount the filesystem at the start of your application. On a flash chip that has never been formatted, call `flash.format()` once instead (it mounts for you):
+Then mount the filesystem at the start of your application:
 
 ```spin2
-PRI main() | status
+PUB main() | status
 
     status := flash.mount()                 ' start up the FLASH filesystem
 ```
+
+On a flash chip that has never been formatted, every byte is erased, so `mount()` finds no block in use and mounts an empty filesystem, and returns SUCCESS. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, and an active block that no file reaches, which writes that block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted. You call `flash.format()` only when you want every file gone: it cancels every block in use and mounts for you.
 
 [Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). To see the driver at work first, run Jon McPhalen's interactive demo, **cgsm_flash_file_demo.spin2**, which the zip also holds.
 
@@ -190,21 +190,22 @@ OBJ { Objects Used by this Object }
     dfs   : "flash_fs_folders" | MAX_FLASH_BUFFERS = FILES_OPEN     ' names and folders
     flash : "flash_fs" | MAX_FILES_OPEN = FILES_OPEN                ' mounting, and every call on an open file
 
-PRI main() | status
+PUB main() | status
 
     status := flash.mount()                     ' start up the FLASH filesystem
     status := dfs.changeDirectory(@"logs")      ' relative names are now in logs/
 ```
 
-[Adding the object](FOLDERS.md#adding-the-object) and the first program after it take it from there. To see folders at work first, run the interactive folder demo, **flash_fs_folders_demo.spin2**, which the zip also holds. The [examples](examples/README.md) show the folder calls in a short program.
+[Adding the object](FOLDERS.md#adding-the-object) and the first program after it take it from there. Coming from the dual SD/flash driver? [Migrating](MIGRATING.md#from-the-dual-sdflash-driver) maps each of its calls and error names to these. To see folders at work first, run the interactive folder demo, **flash_fs_folders_demo.spin2**, which the zip also holds. The [examples](examples/README.md) show the folder calls in a short program.
 
 Please Enjoy!  
 *Stephen*
 
 ## Known limits
 
-The driver does not check or handle these. They are also listed in the driver's header.
+The driver does not check or handle these. The driver's header lists the last two of them too. The folder object has limits too: see [Known limits](FOLDERS.md#known-limits).
 
+- **Another user of the flash pins.** The driver owns P58 to P61 (the flash's chip select, clock, data in and data out) and does not check whether another cog or object drives them. Keep them to the driver.
 - **Two copies of an ID, at most.** A power loss part-way through moving a block leaves two blocks with one ID, and `mount()` resolves the pair by keeping the newer. It assumes no ID is held by more than two blocks.
 - **A partial read does not check the CRC.** Every call that loads a whole block checks its CRC, and returns E_BAD_BLOCK on a damaged block without changing the flash. A call that reads only part of a block (a name lookup, a file size, a listing) does not, and the next `mount()` removes a damaged file.
 

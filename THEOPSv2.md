@@ -6,16 +6,17 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 [![License][license-shield]](LICENSE)
 
-This page applies to v2 and above. For earlier versions see [Theory of Operation v1.x.x](./THEOPSv1.md)
+This page applies to v2 and above. For earlier versions see the [v1.x Theory of Operations](THEOPSv1.md)
 
-On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) of a Parallax Propeller 2 [P2 or P2X8C4M64P]: block formats, life cycles, the mount process, how blocks are chosen, locking and device faults, and the rules a program uses to check a flash.
+On this page you'll learn the theory behind our Flash FS, a filesystem for the FLASH chip on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) of a Parallax Propeller 2 [P2 or P2X8C4M64P]: block formats, life cycles, the mount process, how blocks are chosen, locking and device faults, and the rules a program uses to check a flash. The tags in square brackets, such as [M1] and [N], are anchors for cross-references.
 
 ## Table of Contents
 
 On this Page:
 
-- [Flash Filesystem Features](#flash-filesystem-features) - key features of this filesystem / design goals
+- [Flash Filesystem Features](#flash-filesystem-features) - where the feature list is, and what this page explains
 - [Initial build - Constants](#initial-build---constants) - what the build constants mean inside the driver
+- [The idea in short](#the-idea-in-short) - why a power cut never leaves half a block
 - [Concepts](#concepts) - and terminology
 - [File System Block types/format](#file-system-block-types-and-formats-of-these-blocks) - what is in a block, and how blocks make a file
   - [Writing to a file](#writing-to-a-file) - how a file grows block by block
@@ -31,6 +32,7 @@ On this Page:
 - [The Mount Process [M]](#the-mount-process-m) - scan, repair and build the tables
 - [Locating a next block to allocate to a file [L]](#locating-a-next-block-to-allocate-to-a-file-l) - wear-leveling
 - [Names and folders [N]](#names-and-folders-n) - a name is a file or a folder, never both, and how a new name is checked
+  - [How the folder object maps onto this](#how-the-folder-object-maps-onto-this) - a path becomes one stored name
 - [Locking: how cogs share the filesystem [K]](#locking-how-cogs-share-the-filesystem-k) - one hub lock, held for each call
 - [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
 - [Damaged blocks [C]](#damaged-blocks-c) - the CRC checked each time a block is loaded
@@ -50,23 +52,23 @@ On this Page:
 Additional pages:
 
 - [README](README.md) - the top page, with every page by topic
-- [Utilities](UTILITIES.md) - the audit and the FSCK, which check a flash against the rules below
-- [v1.x Theory of Operations](THEOPSv1.md) - the v1 archive, kept for earlier versions
+- [Using the API](USING.md) - open modes, where we differ from C, circular files, read-modify-write, several cogs
+- [Folders](FOLDERS.md) - the folder object: paths, folders, handles and its methods
+- [Utilities](UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
+- [Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md) - what the driver and the folder object cost in hub RAM, and how to measure it
+- [SPI Performance](DOCs/SPI-PERFORMANCE-ANALYSIS.md) - where the time goes in a read, a write and a mount
+- [v1.x Theory of Operations](THEOPSv1.md) - the v1.x design, kept for history
+- [Regression Suite Theory of Operations](RegresssionTests/THEOPS.md) - how the suite checks the flash against the format rules, and what it cannot see
 - [SPI FLASH Datasheet](DOCs/W25Q128JV-210823.pdf) - the W25Q128JV flash chip
 
 ## Flash Filesystem Features
 
-- Wear-leveling write mechanism
-- Writes are structured to facilitate recovery of file structure after unplanned power failure
-- Can be accessed from all cogs (the first mount() of the run creates the lock all cogs use; see [Locking](#locking-how-cogs-share-the-filesystem-k))
-- Block identification is independent of a block's physical location
-- Filenames are 127 characters plus zero terminator
-- Seeks supported
-- File Append supported
-- Read-Modify-Write supported
-- Circular file writes supported
-- A name is a file or a folder, never both: the driver checks every name a call creates, for every caller (see [Names and folders](#names-and-folders-n))
-- Folders: `/`-separated paths with a current folder for each cog are in the folder object, see [Folders](FOLDERS.md); the on-flash format is the same
+The feature list is in the [README](README.md#flash-filesystem-features). Four of its features are explained here:
+
+- **Wear leveling**, in [Locating a next block to allocate to a file [L]](#locating-a-next-block-to-allocate-to-a-file-l)
+- **Recovery after a power cut**, in [The idea in short](#the-idea-in-short) and [The Mount Process [M]](#the-mount-process-m)
+- **Use from every cog**, in [Locking [K]](#locking-how-cogs-share-the-filesystem-k)
+- **A name is a file or a folder, never both**, in [Names and folders [N]](#names-and-folders-n)
 
 ## Initial build - Constants
 
@@ -82,6 +84,24 @@ Key Constants in the file describe:
 Most users will not need to adjust these values. The valid values, and what a bad value returns, are in [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver).
 
 **NOTE:** *The SPI signal lines are shared with the uSD socket on P2 Edge Modules that have a uSD socket.*
+
+## The idea in short
+
+A file is a chain of 4 KB blocks. Each block has an ID, a number that says which block it is and not where it sits on the flash. A block that points at the next block of its file writes that block's ID, never its address, and the driver keeps a table from ID to address that it builds at mount. A block can therefore move to another place on the flash, keep its ID, and leave every block that points at it unchanged.
+
+A flash write can only turn 1 bits into 0 bits, and only an erase of a whole block turns them back. So the driver never changes a block in place. To change a block it:
+
+1. writes the new copy into a free block with its life-cycle bits still erased (inactive), so the copy is not yet part of the filesystem. Its CRC is already computed for the life cycle it will have once active;
+2. activates the copy with one more write of its first byte, which clears one life-cycle bit. That one write is the commit;
+3. cancels the old copy by clearing its life-cycle bits.
+
+A power cut can fall between any two of these, and every case is one that mount() resolves:
+
+- **Before the activation**, the new copy is an inactive block, which is free, and the old copy is the block. The file is as it was.
+- **Between the activation and the cancel**, two active blocks hold one ID. mount() keeps the one that is later in the life-cycle ring and cancels the other, and returns `SUCCESS`.
+- **In a write of several blocks**, a new file or an append, only the first block of the chain is activated last. Until then its body blocks are active but hang from a head that no file reaches. mount() cancels them as unreached and returns `E_BAD_BLOCKS_REMOVED`; the file the write was to replace is whole. A program that sees that code after a power cut has lost only the uncommitted write.
+
+A block is never half visible: it is either not part of the filesystem (inactive, or cancelled) or whole and active. After any cut the chain of each file is whole, as it was or as it will be. The one place a cut shows in the data is "r+", where each block rewrite is a commit by itself: a record that runs across two blocks can be cut between them, with the new bytes in the first block and the old in the second.
 
 ## Concepts
 
@@ -158,15 +178,15 @@ Blocks written to our flash filesystem are of the following formats:
 | --- | --- | --- |
 | **Head/Last block**
 | 000..003 | long {EndPtr[11:0], ThisID[11:0], %vvv11100} | vvv = lifecycle, 00 = head/last
-| 004..007 | long {DataOffset[11:0]} | offset to data in block (in bytes[4:5])
-| 004..007 | long {FilenameCRC19[31:12]} | 20-bit CRC of the filename, without its terminator (in bytes[5:7]); see [The two CRCs](#the-two-crcs)
+| 004..007 | long {DataOffset[11:0]} | offset to data in block (bits 11..0 of the long)
+| 004..007 | long {FilenameCRC19[31:12]} | 20-bit CRC of the filename, without its terminator (bits 31..12 of the long); see [The two CRCs](#the-two-crcs)
 | 008..087 | byte filename[127+1] | filename + terminator
 | 088..FFB | byte data[3956] | data
 | FFC..FFF | long crc32 | crc32 of 000..FFB
 | **Head/More block** |
 | 000..003 | long {NextID[11:0], ThisID[11:0], %vvv11101} | vvv = lifecycle, 01 = head/more
-| 004..007 | long {DataOffset[11:0]} | offset to data in block (in bytes[4:5])
-| 004..007 | long {FilenameCRC19[31:12]} | 20-bit CRC of the filename, without its terminator (in bytes[5:7]); see [The two CRCs](#the-two-crcs)
+| 004..007 | long {DataOffset[11:0]} | offset to data in block (bits 11..0 of the long)
+| 004..007 | long {FilenameCRC19[31:12]} | 20-bit CRC of the filename, without its terminator (bits 31..12 of the long); see [The two CRCs](#the-two-crcs)
 | 008..087 | byte filename[127+1] | filename + terminator
 | 088..FFB | byte data[3956] | data
 | FFC..FFF | long crc32 | crc32 of 000..FFB
@@ -444,13 +464,11 @@ The first step in the mount process reads the first byte of every block. A block
 - its 32-bit CRC must match, and
 - its ThisID, its NextID (when it has one), its EndPtr (when it is a last block) and, for a head block, its data offset must all lie in range: an ID is 0..3,967, an EndPtr lies in the data area of its block, and a data offset leaves the EndPtr at or past the data it skips.
 
-A block that fails either check is "canceled" and stays free. A CRC can match a block whose fields no block this driver writes would hold, so the range check is what keeps a damaged block's IDs from indexing past the tables.
+A block that fails either check is "canceled" and stays free, which also keeps later mounts from checking its CRC again. A CRC can match a block whose fields no block this driver writes would hold, so the range check is what keeps a damaged block's IDs from indexing past the tables.
 
 For a good block, the block is marked `B_HEAD` when it is a head block and `B_TEMP` when it is a body block, and its ID is marked in use. If the ID is already in use by another good block, there is a duplicate: the block with the higher priority (the newer lifecycle value) is kept while the block with the lower priority is "canceled". In actuality, there should only ever be one occurrence of this. A 2nd case should never be found. This one occurrence would be due to a power failure occurring after the block with the higher priority was written but before the block with the lower priority could be canceled. The driver assumes no ID is held by more than two blocks.
 
 This step in the mount process effectively finishes the work that didn't complete due to a power failure.
-
-A side effect of this step is that any blocks that have an active lifecycle but an invalid CRC are marked as canceled. Thus inhibiting future CRC checks for these blocks.
 
 ### [M2] Locating complete files and canceling incomplete
 
@@ -460,9 +478,17 @@ A chain is broken, and the file removed, when it names a NextID that is not a bl
 
 The end product of this search is that all file locations are now known in addition to which blocks belong to files. We also know if any blocks are somehow active but no longer belong to any files.
 
-### [M3] Clearing blocks that no longer read correctly
+### [M3] Cancelling bad blocks and blocks no file reaches
 
-The final pass then clears the blocks still marked `B_TEMP`, the active blocks no file reaches, by canceling each of them effectively marking each of them as free/not in use. The body blocks written for a file whose head was never activated are such blocks. This "clearing" of damaged blocks is not a normal case. It only happens when the flash memory has somehow changed state (or aged). In the case of blocks being found during the mount effort and then canceled an error code `E_BAD_BLOCKS_REMOVED` is returned from the mount call: for a block whose CRC did not match, for a block with an out-of-range field, and for a block no file reaches. A duplicate ID alone, which a power loss during a block move leaves, is resolved with no status: mount() returns `SUCCESS`. This is to allow an application to be able to detect if files are somehow being lost to the aging effects of the flash chip.
+The final pass clears the blocks still marked `B_TEMP`, the active blocks no file reaches, by canceling each of them, which marks each as free. The body blocks written for a file whose head was never activated are such blocks.
+
+mount() returns `E_BAD_BLOCKS_REMOVED` when it cancelled any block of these three kinds:
+
+- a block whose CRC did not match, which is a block that aged or was damaged,
+- a block with an out-of-range field, and
+- a block no file reaches. Aging can leave one, and so can a power cut in the middle of a write: the write's body blocks are on the flash, and its head was never activated. A power cut that leaves such blocks is a normal case, and the file the write was to replace is whole.
+
+The code says that mount() cancelled blocks. The first two kinds can remove a file, and an unreached block removes none, so an application reads the code to tell when files may have been lost. A duplicate ID alone, which a power loss during a block move leaves, is resolved with no status: mount() returns `SUCCESS`. The [Utilities](UTILITIES.md) page shows how to see what a flash holds after the code.
 
 can_mount() makes the same reads and the same checks without changing any block. It answers `TRUE` when mount() would change no block, and `FALSE` with `E_BAD_BLOCKS_REMOVED` for a bad block or an unreached one. A duplicate ID alone gives `FALSE` with error() `SUCCESS`: a mount would resolve it. A filesystem that is already mounted would not change, so can_mount() answers `TRUE`. When the check cannot be made, can_mount() answers `FALSE` and error() holds the reason: `E_NO_HANDLE` or `E_BAD_HANDLE` for a driver built with a `MAX_FILES_OPEN` below 1 or a `HANDLE_BASE` other than 0 or 1 (even when mounted), `E_NO_LOCK_AVAIL` when no hub lock was free, and `E_FLASH_TIMEOUT` when the chip was still busy.
 
@@ -473,7 +499,7 @@ A mount builds the tables from the flash and frees every handle. A filesystem th
 Our wear leveling is accomplished by two mechanisms:
 
 1. The first is by how we choose a block to be allocated. We randomly pick a block from within the entire flash filesystem space, skipping blocks that are `B_TEMP` (taken by a writer and not yet activated, so never moved). The pick is made first; the free blocks are counted only as far as the pick needs.
-2. The 2nd mechanism then ensures the leveling. Once the new location is randomly determined then if the block is already in use (`B_HEAD` or `B_BODY`) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves. The block to be moved is read whole and its CRC checked first. A block that fails is never copied: it stays where it is, the free block chosen for its copy takes the new content instead, and the next mount() removes the file that holds it (see [Damaged blocks [C]](#damaged-blocks-c)).
+2. The 2nd mechanism then ensures the leveling. A block whose content never changes, a file written once, would otherwise never see an erase while the free blocks around it wore out. Because the random pick can land on such a block, its content moves and the new content takes its place. Once the new location is randomly determined then if the block is already in use (`B_HEAD` or `B_BODY`) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves. The block to be moved is read whole and its CRC checked first. A block that fails is never copied: it stays where it is, the free block chosen for its copy takes the new content instead, and the next mount() removes the file that holds it (see [Damaged blocks [C]](#damaged-blocks-c)).
 
 A block that is picked and is free is taken at once when no spare block is asked for. A block written when a next block must follow it asks for one spare free block, so the block after it can be written. The spare is not held for the handle: another call can take it first, and the close() of a file whose last block then finds none is described under sequential writing. When too few blocks are free the result is `E_DRIVE_FULL` and no table and no block is changed.
 
@@ -494,6 +520,22 @@ The flash holds files only, in one flat set of names. A `/` in a name makes a fo
 
 **One pass over the flash.** A call that creates a name already looks the name up, to learn whether a file of it exists. The lookup reads the first two longs of each head block: the control long and the filename CRC word. Only a head block whose CRC word matches the name (the CRC19 above, or the CRC32 an earlier version wrote) is read for its whole filename. When the call can create the name, the same read of each head block goes on into its filename, as far as the name's length, a `/` and one more character. Those bytes decide both collisions, so the rule adds no second scan of the flash. The names of the open handles are then compared in hub RAM. The time this adds to opening a new name, with 1, 50 and 100 files on the flash, is tabled in [Opening a new name](DOCs/SPI-PERFORMANCE-ANALYSIS.md#opening-a-new-name).
 
+### How the folder object maps onto this
+
+The folder object, **flash_fs_folders.spin2** (see [Folders](FOLDERS.md)), adds nothing to the format. It resolves every path it is given to one flat stored name, from the root and with no `.`, `..`, doubled `/` or trailing `/`, and calls the driver with that name. The rules are in [Paths](FOLDERS.md#paths). With the current folder `logs`:
+
+| Path given | Stored name the driver gets |
+| --- | --- |
+| `today.txt` | `logs/today.txt` |
+| `../today.txt` | `today.txt` |
+| `./a//b.txt` | `logs/a/b.txt` |
+
+What follows from a flash that holds files only:
+
+- **The current folder is in the object's RAM**, one for each cog. Nothing on the flash records it.
+- **There is no folder record.** A folder exists while a file lies under it, so there is no `mkdir` and no empty folder, and a folder is gone with its last file. See [Folders](FOLDERS.md#folders).
+- **The driver takes a name as stored.** It gives `.` and `..` no meaning and has no current folder. It checks that a name is 1 to 127 characters, and it reads a `/` as the edge of a folder, which is what the rule above tests. A program that calls the driver with `logs/today.txt` and one that calls the object with `today.txt` from the folder `logs` reach the same file.
+
 ## Locking: how cogs share the filesystem [K]
 
 Every public method that reads or changes the filesystem holds one hub lock for the whole call: it takes the lock, checks that the filesystem is still mounted (another cog's unmount() may have run while this one waited), does its work, and releases the lock. A call therefore runs from start to finish before any other cog's call starts. [Multi-cog use](USING.md#multi-cog-use) states what that means for a program.
@@ -501,6 +543,7 @@ Every public method that reads or changes the filesystem holds one hub lock for 
 - **Taking the lock.** A cog spins on LOCKTRY until it gets the lock. The driver keeps no queue and makes no claim about which waiting cog gets the lock next: that is up to the hub. A cog could in principle wait through many other cogs' calls.
 - **Creating the lock.** The first mount(), format() or can_mount() of the run finds no lock, and the cogs that call at about the same time hold an election: each cog writes its system counter into its slot, waits 10 ms for other cogs to arrive, and the cog with the lowest count (the lower cog ID on a tie) asks the hub for a lock with LOCKNEW. The others wait until the lock exists. If the hub has no free lock, every cog in the election returns `E_NO_LOCK_AVAIL` and the next call elects again.
 - **Keeping the lock.** The lock is kept from the first mount() until reset or power-off. unmount() does not return it. The driver launches no cog and has no stop call, so there is no later point at which to return it, and it uses exactly one of the hub's 16 locks.
+- **The folder object's lock.** A program that lists folders with the folder object uses one more hub lock, which guards the object's listing table. The first `openDirectory()` creates it, and it is kept like the driver's. [Using several cogs](FOLDERS.md#using-several-cogs) has the rules for both locks.
 - **Checks before the lock.** Every call that needs a mounted filesystem tests that before it takes the lock, and a call that takes a filename tests the name there too, so such a failing call returns at once. The handle and the count of `read()`, `write()` and the typed `rd_`/`wr_` calls are tested once the lock is held. Each of these calls tests the mount again once it holds the lock.
 - **Per-cog results.** error() is kept for each cog, so one cog's failed call never changes what another cog reads from error().
 
@@ -521,7 +564,7 @@ A damaged block is never copied or rewritten, so it stays detectable: the next m
 
 ## Checking a flash [V]
 
-The on-flash format is a set of rules, V1 to V12, that a program can check on a flash it reads raw, using nothing but this page. The number of a rule is the code a checker reports when a block breaks it. The rules come from what the driver writes, call by call. The last table shows which of them mount() repairs and which only a checker reports.
+The on-flash format is a set of rules, V1 to V12, that a program can check on a flash it reads raw. The number of a rule is the code a checker reports when a block breaks it. The rules come from what the driver writes, call by call. [What mount() repairs](#what-mount-repairs) shows which of them `mount()` repairs.
 
 `BLOCKS` below is the number of blocks in the filesystem, `LAST_BLOCK - FIRST_BLOCK + 1` (3,968 by default). A block address runs from 0 to `BLOCKS - 1`, and the block starts at byte `(FIRST_BLOCK + address) x 4096` of the flash chip. Every long is stored low byte first, as the P2 holds it in hub RAM, so bits 7..5 of a block's first long are bits 7..5 of its first byte.
 
@@ -536,7 +579,7 @@ A checker needs the blocks as the chip holds them, so the driver can compile in 
 | `raw_write_block(block_address, p_image)` | erases the block and programs the 4,096 bytes at `p_image`, exactly: no lifecycle and no CRC is added, so the caller builds both from the rules below |
 | `raw_clear_bits(block_address, offset, mask)` | clears the bits of `mask` in one byte of a block (a flash program can only clear bits) |
 
-Each takes a block address in the filesystem, 0 to `BLOCKS - 1`, and refuses any other before a command reaches the chip, so no raw call can touch the boot image. They work whether or not the filesystem is mounted, and they update none of the driver's tables: the two that write are for use while the filesystem is not mounted, and the next `can_mount()` or `mount()` reads what they left. The audit and the FSCK in [UTILITIES](UTILITIES.md) are built on them.
+Each takes a block address in the filesystem, 0 to `BLOCKS - 1`, and refuses any other before a command reaches the chip, so no raw call can touch the boot image. They work whether or not the filesystem is mounted, and they update none of the driver's tables: the two that write are for use while the filesystem is not mounted, and the next `can_mount()` or `mount()` reads what they left. The audit and the FSCK in [Utilities](UTILITIES.md) are built on them.
 
 ### The two CRCs
 

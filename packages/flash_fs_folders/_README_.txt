@@ -17,14 +17,14 @@ Files:
   flash_fs.txt                  the driver's interface
   flash_fs_audit.spin2          the audit: reads every block and reports what the flash holds
                                 and any rule it breaks, never writes
-  flash_fs_fsck.spin2           the FSCK: audits, repairs the flash without deleting a
-                                file's data, then audits again
+  flash_fs_fsck.spin2           the FSCK: audits, repairs the flash and keeps every file
+                                it can save, then audits again
   flash_fs_fsck_utility.spin2   the checker engine the audit and the FSCK both use
   CHANGELOG.md                  what changed in each release
   copyright                     where this came from, its authors and its copyright
   LICENSE                       the MIT License it is released under
 
-To use folders in your own program, copy flash_fs_folders.spin2 and flash_fs.spin2 into
+To use folders in your program, copy flash_fs_folders.spin2 and flash_fs.spin2 into
 your project and declare both in an OBJ block, giving each the same open-file count from
 one constant:
 
@@ -34,7 +34,10 @@ one constant:
 
 Your program mounts the flash and reads and writes open files through flash_fs, and names
 files and folders through flash_fs_folders: its open() returns the driver's handle. With
-the same counts on both declarations the compiler builds one driver.
+the same overrides on both declarations the compiler builds one driver. If any of them
+differs (the open-file count, the block limits or the handle base), the compiler builds
+two drivers, with no warning: see FOLDERS.md. A complete first program is under "A
+first program" in FOLDERS.md.
 
 To run the interactive demo: compile flash_fs_folders_demo.spin2 and download it to the
 P2 Edge, then open a terminal at 230,400 baud on the programming port and press a key.
@@ -46,7 +49,9 @@ The prompt shows the current folder.
 To run the audit or the FSCK, compile flash_fs_audit.spin2 or flash_fs_fsck.spin2 with
 debug and open the debug terminal, where each prints its report. Build them with pnut-ts
 or FlexSpin only: each defines FLASH_FS_INCLUDE_TEST for the driver, which PNut
-and the Propeller Tool cannot do.
+and the Propeller Tool cannot do. The FSCK removes only what mount() removes: a block that
+fails its CRC, with the file that uses it, a broken chain, and blocks no file reaches.
+Run the audit first, and copy out what matters from its FILE: lines.
 
 A short example program, examples/flash_fs_folders_example.spin2, is in the repository,
 not in this zip.

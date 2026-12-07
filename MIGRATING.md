@@ -1,13 +1,13 @@
-# P2-FLASH-FS - Migrating to a new release
+# P2-FLASH-FS - Migrating
 Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 ![Project Maintenance][maintenance-shield]
 
 [![License][license-shield]](LICENSE)
 
-If your Parallax Propeller 2 [P2 or P2X8C4M64P] program already uses an earlier release of the driver, the sections below list what you may notice in a newer one. If you are starting a new project you can skip them and begin at [Adding to Your Project](DEVELOP.md).
+If your Parallax Propeller 2 [P2 or P2X8C4M64P] program already uses an earlier release of the driver, the sections below list what you may notice in a newer one. A program from an older release reads its release's section and every section above it, since the newest comes first. If you are starting a new project you can skip them and begin at [Adding to Your Project](DEVELOP.md).
 
-Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2** together with **flash_fs.spin2**. They keep the dual driver's names for the folder calls and drop its `dev` parameter, which chose the SD card or the flash. [Migrating from the dual SD/flash driver](FOLDERS.md#migrating-from-the-dual-sdflash-driver) in [Folders](FOLDERS.md) maps each call and error name.
+Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_folders.spin2** together with **flash_fs.spin2**, and [From the dual SD/flash driver](#from-the-dual-sdflash-driver) maps each call and error name.
 
 ## Table of Contents
 
@@ -16,24 +16,32 @@ On this Page:
 - [Migration from v2.1 to v2.2](#migration-from-v21-to-v22) - what a v2.1 program may notice
 - [Migration from v2.0 to v2.1](#migration-from-v20-to-v21) - what a v2.0 program may notice
 - [Migration from v1.4 to v2.0](#migration-from-v14-to-v20) - circular files
+- [From the dual SD/flash driver](#from-the-dual-sdflash-driver) - the old names and what to call now, the methods not provided, and what now reports an error
 
 Additional pages:
 
 - [README](README.md) - the top page, with every page by topic
-- [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, and a complete first program
-- [Using the API](USING.md) - next: the open modes, how we differ from C, circular files, read-modify-write and multi-cog use
-- [Folders](FOLDERS.md) - the folder object: `/`-separated paths, a current folder for each cog, and directory listings
+- [Adding to Your Project](DEVELOP.md) - download, include, configure, mount, a first program
+- [Using the API](USING.md) - open modes, where we differ from C, circular files, read-modify-write, several cogs
+- [API Reference](flash_fs.txt) - every driver method, its parameters and error codes
+- [Folders](FOLDERS.md) - the folder object: paths, folders, handles and its methods
+- [Folder API Reference](flash_fs_folders.txt) - every method of the folder object
 - [Utilities](UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
+- [SPI Performance](DOCs/SPI-PERFORMANCE-ANALYSIS.md) - where the time goes in a read, a write and a mount
+- [Change Log](CHANGELOG.md) - what each release changed
 
 ## Migration from v2.1 to v2.2
 
-A program that uses no `/` in its names needs no change, and neither does the flash it wrote. The changes below are what a v2.1 program may notice.
+A program that uses no `/` in its names needs no change for item 1, and neither does the flash it wrote. The other items reach every v2.1 program.
 
-1. **A name is a file or a folder, never both.** A `/` in a name makes a folder of what is before it. A call that creates a name returns E_NOT_A_DIR (-22) when a folder of the name is a file (`a/b` beside the file `a`), and E_NOT_A_FILE (-23) when files lie under the name (`a` beside the file `a/b`). The calls are `open()` in mode `"w"`, `"a"` or `"w+"` on a new name, `open_circular()` on a new name, `create_file()` and the new name of `rename()`. The names of files open for writing count. A program that stored such a pair in v2.1 can no longer create the second name. Files already on the flash stay readable, and open, delete and read are not checked. [A name is a file or a folder](FOLDERS.md#a-name-is-a-file-or-a-folder) has the rule.
+1. **BREAKING: a name is a file or a folder, never both.** A `/` in a name makes a folder of what is before it. A call that creates a name now returns E_NOT_A_DIR (-22) when a folder of the name is a file (`a/b` beside the file `a`), and E_NOT_A_FILE (-23) when files lie under the name (`a` beside the file `a/b`). A v2.1 program that stored such a pair can no longer create the second name. Files already on the flash stay readable, and open, delete and read are not checked. [Where we differ from C](USING.md#where-we-differ-from-c) has the rule and the calls it checks. If your v2.1 program used `/` in its names, run the audit on its flash to find any such pair: it reports each one under V9, and [Utilities](UTILITIES.md#what-the-audit-checks) says how to read it.
 2. **Three new error codes.** E_NOT_A_DIR (-22), E_NOT_A_FILE (-23) and E_BAD_BLOCK (-24). Existing codes keep their values. E_BAD_BLOCK comes from a call that loads a block whose CRC no longer matches: a read, a seek, an open for reading, appending or "r+", a rewrite, a "w+" commit, `rename()` or a circular trim. The call changes nothing, and the next `mount()` removes the damaged file with E_BAD_BLOCKS_REMOVED.
 3. **`sync()` and `abandon()` are new.** `sync()` commits every file open for writing, as `flush()` does for one, and leaves each open. It goes on past a file that fails and returns the first failure. `abandon()` is the opposite of `close()` for a writer: it drops everything a `"w"`, `"a"` or unflushed `"w+"` handle wrote since its last commit and frees the handle.
-4. **A cog that uses the file system is stopped or restarted only between its calls.** The driver's header states this contract: stopping a cog frees the lock it holds, and a call cut off part-way leaves the driver's tables half changed.
-5. **The folder object is new.** [Folders](FOLDERS.md) covers it, including [Migrating from flash_fs alone](FOLDERS.md#migrating-from-flash_fs-alone), which says which calls move to the object when a program adds folders.
+4. **A cog that uses the file system is stopped or restarted only between its calls.** Stopping a cog frees the lock it holds, and a call cut off part-way leaves the driver's tables half changed. [Multi-cog use](USING.md#multi-cog-use) states the rule.
+5. **The folder object is new.** [Folders](FOLDERS.md) covers it. To add folders, declare the object beside the driver with matching overrides, so that the compiler builds one driver: [Adding the object](FOLDERS.md#adding-the-object) shows how, and [Migrating from flash_fs alone](FOLDERS.md#migrating-from-flash_fs-alone) says which calls move to the object.
+6. **Reads cost a little more.** Every call that loads a whole block of a file now checks the block's CRC, which adds about 205 µs for each block loaded at a 320 MHz system clock. [SPI Performance](DOCs/SPI-PERFORMANCE-ANALYSIS.md) has the read timings.
+7. **`version()` returns 220.** It returned 210 in v2.1.
+8. **The documents now state a system clock of up to 320 MHz.** The v2.1 documents said the SPI timing holds up to 350 MHz. 320 MHz is the clock the driver is regression-tested at.
 
 ## Migration from v2.0 to v2.1
 
@@ -67,13 +75,12 @@ A program that relies on what v2.0 documented keeps working. The changes below a
 
 ### Additions and new limits
 
-Each item here is new in v2.1 or is a limit you may meet.
+New in v2.1, or a limit you may meet:
 
 - Two new error codes: `E_BAD_FILENAME` (-20) and `E_FLASH_TIMEOUT` (-21). Existing codes keep their values.
 - A negative count to `read()`, `write()` or `rd_str()` returns E_BAD_FILE_LENGTH and transfers nothing.
 - `HANDLE_BASE` (default 0): the value of the first handle. See [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver).
 - The hub lock is held from the first `mount()` until power-down, and `unmount()` no longer returns it, so the driver keeps one of the P2's 16 hub locks for the life of the run. See [Multi-cog use](USING.md#multi-cog-use).
-- The `create_file()` doc comment now lists E_BAD_FILE_LENGTH.
 - E_FILE_WRITING (-5), E_FILE_READING (-6) and E_SHORT_TRANSER (-16) are reserved: the driver never returns them. Their values stay so the numbering of the other codes does not change.
 
 ## Migration from v1.4 to v2.0
@@ -82,7 +89,20 @@ No migration is needed unless you use circular files.
 
 If you are using Circular files and you need to preserve them instead of just creating new ones, then you will first want to copy your existing circular file to a new one. This creates the new file head block supporting circular seeks.
 
-Example copy file code:
+Example copy file code. It assumes that `flash` is the declared driver object, and these declarations (the two values are placeholders: give `RECORD_LEN` your record size and `CIRCULAR_LEN_IN_BYTES` the exact circular length your original file was opened with):
+
+```spin2
+CON { copy }
+
+    RECORD_LEN            = 32                  ' bytes in one record
+    CIRCULAR_LEN_IN_BYTES = 8_192               ' the circular length of the original file
+
+DAT
+
+    record      BYTE    0[RECORD_LEN]           ' holds one record while it is copied
+```
+
+The copy checks each handle, and closes both files at the end:
 
 ```spin2
 PUB exampleCopy(pOldFilename, pNewFilename) | status, rdHandle, rdLength, wrHandle, rdStatus, wrStatus, wrLength
@@ -98,8 +118,16 @@ PUB exampleCopy(pOldFilename, pNewFilename) | status, rdHandle, rdLength, wrHand
 
     ' open existing file in basic "read" mode
     rdHandle := flash.open(pOldFilename, "r")
+    if rdHandle < 0                             ' a negative handle is an error code
+        debug("Abort: cannot open the old file")
+        return
+
     ' open new file with exact circular length of your original file
     wrHandle := flash.open_circular(pNewFilename, "a", CIRCULAR_LEN_IN_BYTES)
+    if wrHandle < 0
+        debug("Abort: cannot open the new file")
+        flash.close(rdHandle)
+        return
 
     repeat
       rdLength := flash.read(rdHandle, @record, RECORD_LEN)
@@ -123,6 +151,151 @@ PUB exampleCopy(pOldFilename, pNewFilename) | status, rdHandle, rdLength, wrHand
     flash.close(rdHandle)
     flash.close(wrHandle)
 ```
+
+## From the dual SD/flash driver
+
+The flash half of the dual SD/flash driver (`dual_sd_fat32_flash_fs`) is served by **flash_fs_folders.spin2** together with **flash_fs.spin2**. They keep the dual driver's names for the folder calls and drop its `dev` parameter, which chose the SD card or the flash. A program written for that flash half changes in two ways: the `dev` parameter goes, and the calls that are not about names or folders go to the driver, under the driver's names. [Adding the object](FOLDERS.md#adding-the-object) in [Folders](FOLDERS.md) shows how to declare the two objects.
+
+### Drop `dev`
+
+The object serves the flash only, so every call that took a `dev` parameter drops it, and the `DEV_FLASH` constant goes with it. `copyFile()` loses both of its device parameters. Every other parameter keeps its place.
+
+```text
+status := dfs.mount(dfs.DEV_FLASH)
+handle := dfs.open(dfs.DEV_FLASH, @"data.bin", "r")
+status := dfs.copyFile(dfs.DEV_FLASH, @"a.txt", dfs.DEV_FLASH, @"backup/a.txt")
+```
+
+becomes
+
+```spin2
+CON { files }
+
+    FILES_OPEN = 3
+
+OBJ { Objects Used by this Object }
+
+    dfs   : "flash_fs_folders" | MAX_FLASH_BUFFERS = FILES_OPEN
+    flash : "flash_fs" | MAX_FILES_OPEN = FILES_OPEN
+
+PUB main() | status, handle, BYTE cwdText[128]
+
+    status := flash.mount()
+    handle := dfs.open(@"data.bin", "r")
+    status := dfs.copyFile(@"a.txt", @"backup/a.txt")
+    status := dfs.moveFile(@"backup/a.txt", @"old")
+    debug(zstr_(dfs.getcwd(@cwdText, 128)))
+```
+
+### The names, old to new
+
+Each call the dual driver offered for the flash goes to the call below. A call on an open file takes the handle `dfs.open()` returned.
+
+| Dual driver | Now |
+| --- | --- |
+| `mount`, `unmount`, `mounted`, `format`, `serial_number`, `stats`, `version` | `flash.mount()` and the same names on the driver |
+| `canMount` | `flash.can_mount()` |
+| `freeSpace` | The second result of `flash.stats()`, `free_blocks`, which counts 4 KB blocks |
+| `versionStr` | `flash.version()` returns the number: 220 is 2.2.0 |
+| `init`, `stop` | None. `flash.mount()` creates the driver's lock, and no cog is started. `flash.unmount()` is what `stop()` did |
+| `open`, `open_circular`, `create_file`, `exists`, `file_size`, `file_size_unused`, `rename`, `moveFile`, `copyFile` | The same names on `dfs` |
+| `deleteFile` | `dfs.deleteFile()` |
+| `openFileRead`, `openFileWrite`, `createFileNew` | `dfs.open()` in mode "r", "w" and "w" |
+| `close`, `closeFileHandle` | `flash.close()` |
+| `readHandle`, `writeHandle` | `flash.read()` and `flash.write()` |
+| `wr_byte`, `wr_word`, `wr_long`, `wr_str`, `rd_byte`, `rd_word`, `rd_long`, `rd_str` | The same names on `flash` |
+| `seek`, `flashSeek` | `flash.seek()`, with `flash.SK_FILE_START` or `flash.SK_CURRENT_POSN` |
+| `seekHandle(handle, position)` | `flash.seek(handle, position, flash.SK_FILE_START)`, which returns the position |
+| `tellHandle` | `flash.seek(handle, 0, flash.SK_CURRENT_POSN)`, or `flash.file_size_for_handle()` for a "w" or "a" file |
+| `eofHandle` | A read that leaves E_END_OF_FILE in `flash.error()` |
+| `fileSizeHandle` | `flash.file_size_for_handle()` |
+| `flush`, `syncHandle` | `flash.flush()` |
+| `syncAllHandles`, `sync` | `flash.sync()` |
+| `newDirectory` | None: a folder is made by its first file. `dfs.changeDirectory()` to it and create the file |
+| `changeDirectory`, `directory`, `openDirectory`, `readDirectoryHandle`, `closeDirectoryHandle`, `fileName`, `fileSize`, `attributes` | The same names on `dfs` |
+| `getFlashCwd` | `dfs.getcwd(p_buffer, size)`, which copies `/` and the folder into your buffer |
+| `error`, `string_for_error` | `dfs.error()` for the object's calls and `flash.error()` for the driver's; either `string_for_error()` |
+
+### Error names, old to new
+
+The dual driver gave some errors a second name, and the object defines only the driver's name for each error. A program that names the dual driver's flash names changes each to the name here:
+
+| Dual driver | Now |
+| --- | --- |
+| E_FLASH_BAD_HANDLE, E_INVALID_HANDLE | E_BAD_HANDLE |
+| E_FLASH_NO_BUFFER, E_FLASH_NO_HANDLE, E_TOO_MANY_FILES | E_NO_HANDLE |
+| E_FLASH_DRIVE_FULL | E_DRIVE_FULL |
+| E_FLASH_FILE_OPEN | E_FILE_OPEN |
+| E_FLASH_FILE_EXISTS | E_FILE_EXISTS |
+| E_FLASH_FILE_MODE | E_FILE_MODE |
+| E_FLASH_FILE_SEEK | E_FILE_SEEK |
+| E_FLASH_BAD_BLOCKS | E_BAD_BLOCKS_REMOVED |
+| E_NO_LOCK | E_NO_LOCK_AVAIL |
+| E_FLASH_TRUNCATED_STR | E_TRUNCATED_STRING |
+| E_FLASH_INCOMPLETE_STR | E_INCOMPLETE_STRING |
+| E_FLASH_BAD_FILE_LENGTH | E_BAD_FILE_LENGTH |
+| E_FLASH_BAD_SEEK_ARG | E_BAD_SEEK_ARG |
+| E_INVALID_PARAM, for a path that cannot be stored | E_BAD_FILENAME |
+| E_NOT_A_DIR_HANDLE | None: a file handle and a listing handle are separate, as [Handles and cogs](FOLDERS.md#handles-and-cogs) says |
+
+The names a program reads through the driver (`flash.E_END_OF_FILE` and the rest) are the driver's, and the folder object defines those that its calls return.
+
+### Methods and constants not provided
+
+A method that has no meaning on the flash, or that exists for the SD card, the worker cog or the dual driver's debug and test builds, is not provided, and a program that calls one gets a compile error naming it. A constant that names the SD card or the device, `DEV_FLASH` for example, and `MAX_P2_COGS` are not defined either.
+
+| Class | Examples |
+| --- | --- |
+| The SD card and its volume | `readDirectory`, `syncDirCache`, `volumeLabel`, `setVolumeLabel`, `clusterBytes`, `sectorsPerCluster`, `cardWarnings` |
+| Dates and times | `setDate`, `getDate`, `wrtDate`, `wrtTime` |
+| Asynchronous transfers | `startReadHandle`, `startWriteHandle`, `isComplete`, `getResult`, `cancelAsync` |
+| Fragmentation and defragmentation | `fileFragments`, `isFileContiguous`, `createFileContiguous`, `compactFile`, `largestFreeExtent` |
+| Raw sectors and card registers | `readSectorRaw`, `writeSectorRaw`, `readCIDRaw`, `getOCR` |
+| Stack checks and test support | `checkStackGuard`, `reportStackDepth`, `TEST_count_file_bytes`, the `debug` and `setTest` groups |
+
+The error names that report no error a flash program can receive are not defined either, and a program that names one gets a compile error at that line:
+
+| Class | Examples |
+| --- | --- |
+| Names with no flash meaning | E_IO_ERROR, E_BAD_DEVICE, E_NOT_SUPPORTED |
+| The flash names of errors the driver never returns | E_FLASH_FILE_WRITING, E_FLASH_FILE_READING |
+| The SD card and worker codes | E_TIMEOUT, E_NO_CARD, E_NOT_FAT32, E_DISK_FULL, E_ASYNC_BUSY, E_DEVICE_NOT_MOUNTED, E_STACK_OVERFLOW |
+
+For each left-out name that meant something on the flash, the object reports under another name. A full flash is E_DRIVE_FULL, a handle that is not open is E_BAD_HANDLE, and a path that cannot be stored is E_BAD_FILENAME. The driver's E_FILE_WRITING, E_FILE_READING and E_SHORT_TRANSER are reserved names the driver never returns, and the object does not define them.
+
+### What now reports an error
+
+The dual driver let these failures pass without a code. Each is reported here, by the driver's call:
+
+| Call | The dual driver | Now |
+| --- | --- | --- |
+| `close()` | Never reported a failure | `flash.close()` returns the driver's status, for example E_DRIVE_FULL when the commit finds no free block. The handle is freed either way |
+| A write that fills the flash | Reported success and the full count | `flash.write()` returns the bytes written so far and `flash.error()` holds E_DRIVE_FULL. `wr_byte()` and the others return E_DRIVE_FULL |
+| `rd_str()` | A truncated or incomplete string never reached `error()` | The return is still the length; `flash.error()` holds E_TRUNCATED_STRING or E_INCOMPLETE_STRING |
+| `format()` | Said the flash was remounted and left it unmounted, so the next call returned E_NOT_MOUNTED | The flash is mounted when `flash.format()` returns SUCCESS |
+| `unmount()` | Freed open write handles without committing them, and their data was lost | Commits every file open for writing, then frees every handle |
+| `rd_long()` and `rd_word()` | `rd_long()` had no way to report a failure, and `rd_word()` returned `error()`'s value on a short read | `flash.rd_long()` returns 0 on a failure, so check `flash.error()`, which holds the code |
+| `syncAllHandles()` and `sync()` | Never touched the flash: the call moved the bus to the SD card and flushed an SD directory entry | `flash.sync()` commits every file open for writing and returns the first failure |
+| `mount()` | Turned E_BAD_BLOCKS_REMOVED into SUCCESS | Returns E_BAD_BLOCKS_REMOVED when it removed damaged blocks, and the flash is mounted |
+| `copyFile()` | Returned E_IO_ERROR for a short write | Returns the code of the call that failed, for example E_DRIVE_FULL |
+
+### What now works as documented
+
+These calls did something other than what they said, and they now do what they say:
+
+| Call | The dual driver | Now |
+| --- | --- | --- |
+| `tellHandle()`, `eofHandle()`, `fileSizeHandle()` | `eofHandle()` and `fileSizeHandle()` moved the read position to the end of the file, and all three failed on "w" and "a" handles | `flash.seek(handle, 0, flash.SK_CURRENT_POSN)` and `flash.file_size_for_handle()` move nothing, and the size call works in every mode |
+| Paths | Several paths produced a broken current folder or a wrong stored name, and an overflow was reported as SUCCESS | Paths are normalised as [Paths](FOLDERS.md#paths) says. A path that cannot be stored returns E_BAD_FILENAME, and so does a file call on a path that names a folder |
+| Names | A name could be a file and a folder at once | A name is a file or a folder: [the rule](FOLDERS.md#a-name-is-a-file-or-a-folder) refuses the call that would make it both |
+| `directory()` | Read one byte past its 128-byte name buffer | The name buffer is 128 bytes and is not overrun |
+| `stats()` | Its note said the file count was for the current folder, and it returned the count for the whole flash | `flash.stats()` reports `file_count` as every file on the flash |
+| `fileName()` | Gave an 8.3 name, padded with spaces, from one buffer shared by every cog | Gives the full name relative to the listed folder, with no padding, from a buffer for each cog |
+| A listing | Past about 28 folders, folders were repeated | Each folder is listed once, however many there are |
+| `readDirectoryHandle()` and `closeDirectoryHandle()` | Accepted a file handle, and the close freed it without closing the file | A listing handle is an entry in the listing table. The calls read any number they are given as a listing handle, so a file passed to them is never read or closed: the file's state is the driver's, and the listing table holds none of it |
+| `moveFile()` | Overran its 128-byte buffer when the moved name was long | A moved name over 127 characters returns E_BAD_FILENAME |
+
+The dual driver's `directory()` and `openDirectory()` calls keep their shapes in the object.
 
 ## How to Contribute
 
