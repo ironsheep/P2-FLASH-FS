@@ -4,8 +4,9 @@
 ''   Purpose.... This object logs the flash's SPI bus with the bus instrument's flash logger while
 ''               the driver's raw methods program one block, clear one bit and read it back, and
 ''               erase the block again, and checks every log's records and counters against the
-''               commands those calls send, so that a command the logger drops, adds or garbles
-''               fails a test
+''               commands those calls send, and the blocks its erases and programs name against
+''               the blocks a raw scan of the whole flash sees change, so that a command the
+''               logger drops, adds or garbles fails a test
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
@@ -28,13 +29,26 @@
   holds raw_clear_bits() of one bit, a write enable and a page program of one byte, and
   raw_read_longs() of the long that holds it, one read. Log 3 holds raw_write_block() of an
   erased image, which leaves the block erased whatever it held before, and raw_read_longs() of
-  one long. Each log is checked in three tests: its calls returned success; its records are
+  one long. Each log is checked in four tests: its calls returned success; its records are
   exactly the write enables, erases and page programs the calls sent, in order, each with its
-  opcode, address, byte count and the fold of the bytes it sent; and its counters hold the reads
+  opcode, address, byte count and the fold of the bytes it sent; its counters hold the reads
   the calls made, a status poll at least for each flash wait, no unique-ID read, no runt, no LOST
-  record and no overflow. Before each call the program waits until the logger's cog takes the
+  record and no overflow; and the blocks that changed on the flash are exactly the blocks its
+  erases and programs name. Before each call the program waits until the logger's cog takes the
   falls of CS, so the call's first command is in the log. Each log is printed for the host after
   its checks.
+
+  The fourth test rests on two raw scans of the whole file system, one before the logged calls
+  and one after, both outside the log: every block is read with raw_read_block() and kept as one
+  32-bit digest. A block whose digest changed was written; each erase ($20) and page program
+  ($02) record names the block of its address. Both directions are checked: a block that changed
+  and that no record names is a command the logger missed, and a block a record names that did
+  not change is a command the logger made up or misplaced. Each of the three calls changes the
+  probe block: log 1 programs the pattern over the erased block the last run left, log 2 clears
+  one bit of it and log 3 erases it again, and the digest differs for those three contents. A
+  block left holding the pattern by a run stopped between log 1 and log 2 is not changed by the
+  next run's log 1, and fails its fourth test once. A scan reads every block of the file system,
+  flash.BLOCKS of them, some seconds at the driver's SPI rate.
 }
 
 #define BUS_INSTRUMENT
@@ -96,6 +110,11 @@ CON ' ---- Test Geometry ----
     NO_FOLD            = 0
     MAX_EXPECTED       = 40                                                     ' the expected records a log holds at most: a block program's 34
 
+    ' The raw scans of the whole file system, and the blocks the log names
+    DIGEST_LONGS       = flash.BLOCK_SIZE / 4                                   ' the longs of a block its digest takes
+    BLOCK_NOT_NAMED    = 0                                                      ' namedBlocks[]: no erase or page program record names the block
+    BLOCK_NAMED        = 1                                                      ' namedBlocks[]: one or more do
+
     ' A record's fields (the logger's flash record): long 1 [31:28] type, [27:24] end, [23:16]
     ' the address bytes received, [15:8] flags, [7:0] opcode; long 3 [31:16] fold, [15:0] count
     RECORD_LONGS       = log.LOG_REC_BYTES / 4
@@ -103,6 +122,7 @@ CON ' ---- Test Geometry ----
     RECORD_END_SHIFT   = 24
     RECORD_ADDR_SHIFT  = 16
     RECORD_FOLD_SHIFT  = 16
+    OPCODE_MASK        = $FF
     FOLD_MASK          = $FFFF
     TIME_LONG1         = log.LOG_T_TIME << RECORD_TYPE_SHIFT                    ' a TIME record's long 1: its type alone
 
@@ -118,6 +138,7 @@ DAT  ' ---- Buffers ----
 patternImage    BYTE    0[flash.BLOCK_SIZE]                         ' byte i holds i & $FF
 erasedImage     BYTE    0[flash.BLOCK_SIZE]                         ' every byte $FF
 clearedBytes    BYTE    CLEARED_BYTE                                ' the byte raw_clear_bits() sends, for its fold
+namedBlocks     BYTE    0[flash.BLOCKS]                             ' BLOCK_NAMED for each block an erase or page program record of the log names
                 ALIGNL
 readLongs       LONG    0[READ_LONGS]
 oneRecord       LONG    0[RECORD_LONGS]                             ' one record of the log, read back
@@ -125,6 +146,8 @@ expCount        LONG    0                                           ' the comman
 expLong1        LONG    0[MAX_EXPECTED]                             ' each one's long 1, long 2 and long 3
 expAddress      LONG    0[MAX_EXPECTED]
 expLong3        LONG    0[MAX_EXPECTED]
+digestsBefore   LONG    0[flash.BLOCKS]                             ' each block's digest, from the scan before the logged calls
+digestsAfter    LONG    0[flash.BLOCKS]                             ' each block's digest, from the scan after them
 
 PUB go()
 '' Log a block program, a one-bit program with its read-back, and the block's erase with its read-back, and check each log.
@@ -150,30 +173,37 @@ PRI fillImages() | byteIdx
         patternImage[byteIdx] := byteIdx & $FF
         erasedImage[byteIdx] := ERASED_BYTE
 
-PRI logBlockWrite() | status, bLogging, bFinished
-' Log 1: raw_write_block() of the pattern, then its checks and its print.
+PRI logBlockWrite() | status, readsBefore, readsAfter, bLogging, bFinished
+' Log 1: raw_write_block() of the pattern between two scans of the flash, then its checks and its print.
 
 ' Local Variables:
 ' @local status - what raw_write_block() returned
+' @local readsBefore - the blocks the scan before the call read
+' @local readsAfter - the blocks the scan after it read
 ' @local bLogging - TRUE when the logger is logging
 ' @local bFinished - TRUE when the log was frozen and finished
 
     utils.startTestGroup(@"log 1: a block program")
     utils.startTest(@"raw_write_block() of the pattern, logged")
     expectBlockWrite(@patternImage)
+    readsBefore := scanFlash(@digestsBefore)
     bLogging := startLogging()
     status := flash.raw_write_block(PROBE_BLOCK, @patternImage)
     bFinished := endLogging(bLogging)
+    readsAfter := scanFlash(@digestsAfter)
     utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
     checkLog(NO_READS, BLOCK_WAITS)
+    checkFlashChanges(readsBefore, readsAfter)
     printLog(bFinished, SEQ_WRITE, @"id=probe win=WRITE_BLOCK")
 
-PRI logClearAndRead() | status, readStatus, bLogging, bFinished
-' Log 2: raw_clear_bits() of one bit and raw_read_longs() of the long that holds it, then their checks and the print.
+PRI logClearAndRead() | status, readStatus, readsBefore, readsAfter, bLogging, bFinished
+' Log 2: raw_clear_bits() of one bit and raw_read_longs() of the long that holds it, between two scans of the flash, then their checks and the print.
 
 ' Local Variables:
 ' @local status - what raw_clear_bits() returned
 ' @local readStatus - what raw_read_longs() returned
+' @local readsBefore - the blocks the scan before the calls read
+' @local readsAfter - the blocks the scan after them read
 ' @local bLogging - TRUE when the logger is logging
 ' @local bFinished - TRUE when the log was frozen and finished
 
@@ -181,22 +211,27 @@ PRI logClearAndRead() | status, readStatus, bLogging, bFinished
     utils.startTest(@"raw_clear_bits() then raw_read_longs(), logged")
     expectClearBits()
     longfill(@readLongs, 0, READ_LONGS)
+    readsBefore := scanFlash(@digestsBefore)
     bLogging := startLogging()
     status := flash.raw_clear_bits(PROBE_BLOCK, PROBE_OFFSET, PROBE_MASK)
     readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, READ_LONGS)
     bFinished := endLogging(bLogging)
+    readsAfter := scanFlash(@digestsAfter)
     utils.evaluateSubValue(status, @"raw_clear_bits()", flash.SUCCESS)
     utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
     utils.evaluateSubValue(readLongs[0], @"the long holding the cleared byte", LONG_CLEARED)
     checkLog(ONE_READ, CLEAR_WAITS)
+    checkFlashChanges(readsBefore, readsAfter)
     printLog(bFinished, SEQ_CLEAR, @"id=probe win=CLEAR_READ")
 
-PRI logEraseAndRead() | status, readStatus, bLogging, bFinished
-' Log 3: raw_write_block() of an erased image, which leaves the block erased, and raw_read_longs() of one long, then their checks and the print.
+PRI logEraseAndRead() | status, readStatus, readsBefore, readsAfter, bLogging, bFinished
+' Log 3: raw_write_block() of an erased image, which leaves the block erased, and raw_read_longs() of one long, between two scans of the flash, then their checks and the print.
 
 ' Local Variables:
 ' @local status - what raw_write_block() returned
 ' @local readStatus - what raw_read_longs() returned
+' @local readsBefore - the blocks the scan before the calls read
+' @local readsAfter - the blocks the scan after them read
 ' @local bLogging - TRUE when the logger is logging
 ' @local bFinished - TRUE when the log was frozen and finished
 
@@ -204,14 +239,17 @@ PRI logEraseAndRead() | status, readStatus, bLogging, bFinished
     utils.startTest(@"raw_write_block() of an erased image then raw_read_longs(), logged")
     expectBlockWrite(@erasedImage)
     longfill(@readLongs, 0, READ_LONGS)
+    readsBefore := scanFlash(@digestsBefore)
     bLogging := startLogging()
     status := flash.raw_write_block(PROBE_BLOCK, @erasedImage)
     readStatus := flash.raw_read_longs(PROBE_BLOCK, READ_OFFSET, @readLongs, ERASE_READ_LONGS)
     bFinished := endLogging(bLogging)
+    readsAfter := scanFlash(@digestsAfter)
     utils.evaluateSubValue(status, @"raw_write_block()", flash.SUCCESS)
     utils.evaluateSubValue(readStatus, @"raw_read_longs()", flash.SUCCESS)
     utils.evaluateSubValue(readLongs[0], @"the long after the erase", ERASED_LONG)
     checkLog(ONE_READ, BLOCK_WAITS)
+    checkFlashChanges(readsBefore, readsAfter)
     printLog(bFinished, SEQ_ERASE, @"id=probe win=ERASE_READ")
 
 PRI expectBlockWrite(pImage) | pageIdx
@@ -401,6 +439,106 @@ PRI checkCounters(expReads, minPolls) | polls, bEnough
     utils.evaluateSubValue(log.runts(), @"log.runts(): no fall of CS without a byte", NONE)
     utils.evaluateSubValue(log.losts(), @"log.losts(): no transaction cut short or carrying extra bytes", NONE)
     utils.evaluateSubValue(log.overflow(), @"log.overflow(): every record fitted", NONE)
+
+PRI checkFlashChanges(readsBefore, readsAfter) | blockIdx, unnamedChanges, unchangedNamed, bChanged
+' Check, in one test, that the blocks whose digest changed between the two scans are exactly the blocks the log's erase and page
+' program records name: every scan read every block, no block changed that no record names, and every block a record names changed.
+' Each block that breaks a rule is shown.
+'
+' @param readsBefore - the blocks the scan before the calls read
+' @param readsAfter - the blocks the scan after them read
+
+' Local Variables:
+' @local blockIdx - the block being compared
+' @local unnamedChanges - blocks that changed and that no record names
+' @local unchangedNamed - blocks a record names that did not change, and records that name a block outside the file system
+' @local bChanged - TRUE when the block's digest changed
+
+    utils.startTest(@"the blocks that changed on the flash are the blocks the log's erases and page programs name")
+    utils.evaluateSubValue(readsBefore, @"the scan before the calls: every block read", flash.BLOCKS)
+    utils.evaluateSubValue(readsAfter, @"the scan after the calls: every block read", flash.BLOCKS)
+    unchangedNamed := markNamedBlocks()
+    unnamedChanges := 0
+    repeat flash.BLOCKS with blockIdx
+        bChanged := digestsBefore[blockIdx] <> digestsAfter[blockIdx]
+        if bChanged == TRUE AND namedBlocks[blockIdx] == BLOCK_NOT_NAMED
+            debug("  block ", udec_(blockIdx), " changed on the flash, and no record names it")
+            unnamedChanges++
+        elseif bChanged == FALSE AND namedBlocks[blockIdx] == BLOCK_NAMED
+            debug("  block ", udec_(blockIdx), " is named by a record, and did not change on the flash")
+            unchangedNamed++
+    utils.evaluateSubValue(unnamedChanges, @"blocks that changed on the flash and that no erase or page program record names", NONE)
+    utils.evaluateSubValue(unchangedNamed, @"blocks an erase or page program record names that did not change on the flash", NONE)
+
+PRI markNamedBlocks() : outsideCount | count, recIdx, opcode, blockIdx
+' Set namedBlocks[] to BLOCK_NAMED for the block of each erase ($20) and page program ($02) command record of the log, and
+' to BLOCK_NOT_NAMED for every other block. A record whose address lies outside the file system is shown and counted.
+'
+' @returns outsideCount - the records that name a flash address outside the file system
+
+' Local Variables:
+' @local count - the records the log holds
+' @local recIdx - the record being read
+' @local opcode - its opcode
+' @local blockIdx - the block of the file system its address lies in
+
+    bytefill(@namedBlocks, BLOCK_NOT_NAMED, flash.BLOCKS)
+    outsideCount := 0
+    count := log.records()
+    recIdx := 0
+    repeat while recIdx < count
+        checkCall(log.record(recIdx, @oneRecord), @"log.record()")
+        opcode := oneRecord[1] & OPCODE_MASK
+        if (oneRecord[1] >> RECORD_TYPE_SHIFT) == log.LOG_T_CMD AND (opcode == log.FL_OP_PROGRAM OR opcode == log.FL_OP_ERASE)
+            blockIdx := oneRecord[2] / flash.BLOCK_SIZE - flash.FIRST_BLOCK
+            if blockIdx >= 0 AND blockIdx < flash.BLOCKS
+                namedBlocks[blockIdx] := BLOCK_NAMED
+            else
+                debug("  record ", udec_(recIdx), " names flash address ", uhex_long_(oneRecord[2]), ", outside the file system")
+                outsideCount++
+        recIdx++
+
+PRI scanFlash(pDigests) : readCount | blockIdx, pBlock
+' Read every block of the file system raw, outside any log, and keep one digest of each: LONG[pDigests][block] for block
+' 0 to flash.BLOCKS - 1. A block that could not be read keeps the error code instead.
+'
+' @param pDigests - address of flash.BLOCKS longs for the digests
+' @returns readCount - the blocks read: flash.BLOCKS when every read succeeded
+
+' Local Variables:
+' @local blockIdx - the block being read
+' @local pBlock - the buffer raw_read_block() returned, or its error code
+
+    readCount := 0
+    repeat flash.BLOCKS with blockIdx
+        pBlock := flash.raw_read_block(blockIdx)
+        if pBlock < 0                                   ' a negative return is the driver's error code: nothing was read
+            LONG[pDigests][blockIdx] := pBlock
+        else
+            LONG[pDigests][blockIdx] := blockDigest(pBlock)
+            readCount++
+
+PRI blockDigest(pBlock) : digest | longCount, blockLong
+' The digest of one 4 KB block: a 32-bit value, from 0, takes (value ROL 1) + long for each of the block's longs in order. The
+' add carries where an XOR would cancel: a rotate of 32 bits brings long i and long i + 32 to the same place, so an erased
+' block, or one holding bytes 0..255 again and again, would fold to 0 under an XOR.
+'
+' @param pBlock - address of the block's 4,096 bytes
+' @returns digest - its digest
+
+' Local Variables:
+' @local longCount - the longs the digest takes
+' @local blockLong - the long being added
+
+    digest := 0
+    longCount := DIGEST_LONGS
+    ORG
+              RDFAST    #0, pBlock                      ' the block through the FIFO, from its first byte
+              REP       #3, longCount
+               RFLONG   blockLong
+               ROL      digest, #1
+               ADD      digest, blockLong
+    END
 
 PRI printLog(bFinished, seq, pLabel)
 ' Print a finished log for the host, then give back the logger's cog and lock, whatever state it is in.
