@@ -1257,7 +1257,7 @@ PUB abandon(handle) : status
 
     LONG[@errorCode][COGID()] := status                                         ' every path leaves its status in error() for this cog
 
-PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_address, cur_block_address, clashStatus
+PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_address, cur_block_address, clashStatus, cycleBits, bRetried
 '' Rename a file named {p_cur_filename} to {p_new_filename}
 ''
 '' A rename needs room for one block. Without it the result is E_DRIVE_FULL, the file keeps its old
@@ -1267,7 +1267,9 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 ' A file whose head block holds the CRC32 of its name in its whole filename CRC word comes out with the CRC19
 ' of the new name and no data offset; a trimmed circular file keeps the data offset of its head block.
 ' A rename needs a free block ID and one free block for the new head block, and both are checked before anything
-' changes.
+' changes. The new head block is read back before it is activated (program_block_checked()); one that did not take
+' is left inactive and free, and the head is read and built again and programmed to another block
+' (retry_block_address()). The old head stays active until then.
 ''
 '' When more than one reason applies, the one reported is the first of these checks, in this order:
 '' E_NOT_MOUNTED, E_BAD_FILENAME, E_FILE_OPEN, E_DRIVE_FULL, E_FILE_EXISTS, E_FILE_NOT_FOUND,
@@ -1297,71 +1299,80 @@ PUB rename(p_cur_filename, p_new_filename) : status | signature, new_block_addre
 ' @local new_block_address - the block offset within the file system for the new block
 ' @local cur_block_address - the block offset within the file system for the old block
 ' @local clashStatus - SUCCESS, or the reason the new name cannot be created: a file or a folder, never both
+' @local cycleBits - the lifecycle the new head block is programmed for: the next one of the old head
+' @local bRetried - TRUE once the new head block has been programmed again to another block
 
     ifnot fsMounted
         status := E_NOT_MOUNTED
     elseif NOT valid_filename(p_cur_filename) OR NOT valid_filename(p_new_filename)
         status := E_BAD_FILENAME
     else
-        repeat while LOCKTRY(fsLock) == 0                                                          ' lock for exlusive use
+        repeat while LOCKTRY(fsLock) == 0                                                              ' lock for exlusive use
 
-        status := SUCCESS                                                                          ' new operation
+        status := SUCCESS                                                                              ' new operation
 
-        ifnot fsMounted                                                                            ' unmount() may have run while this cog waited for the lock
+        ifnot fsMounted                                                                                ' unmount() may have run while this cog waited for the lock
             status := E_NOT_MOUNTED
 
-        elseif is_file_open(p_cur_filename, H_READ_WRITE)                                          ' if old file is open, abort
+        elseif is_file_open(p_cur_filename, H_READ_WRITE)                                              ' if old file is open, abort
             status := E_FILE_OPEN
 
-        elseif is_file_open(p_new_filename, H_READ_WRITE)                                          ' if new file is open, abort
+        elseif is_file_open(p_new_filename, H_READ_WRITE)                                              ' if new file is open, abort
             status := E_FILE_OPEN
 
-        elseifnot available_blocks()                                                               ' if no block ID is free, abort
+        elseifnot available_blocks()                                                                   ' if no block ID is free, abort
             status := E_DRIVE_FULL
 
-        elseifnot has_free_blocks(ONE_FREE_BLOCK)                                                  ' if no block is free for the new head block, abort
+        elseifnot has_free_blocks(ONE_FREE_BLOCK)                                                      ' if no block is free for the new head block, abort
             status := E_DRIVE_FULL
 
-        elseif find_name(p_new_filename, TRUE)                                                     ' if new file exists, abort; the same pass applies the file-or-folder rule
+        elseif find_name(p_new_filename, TRUE)                                                         ' if new file exists, abort; the same pass applies the file-or-folder rule
             status := E_FILE_EXISTS
 
-        elseifnot signature := get_file_head_signature(p_cur_filename)                             ' if old file doesn't exist, abort
+        elseifnot signature := get_file_head_signature(p_cur_filename)                                 ' if old file doesn't exist, abort
             status := E_FILE_NOT_FOUND
 
-        elseif clashStatus := name_clash(p_new_filename)                                           ' if the new name is a folder or has a file for a folder, abort
+        elseif clashStatus := name_clash(p_new_filename)                                               ' if the new name is a folder or has a file for a folder, abort
             status := clashStatus
 
-        elseifnot block_id_crc_ok(signature.[19..8])                                               ' if the head block the rename copies fails its CRC check, abort
+        elseifnot block_id_crc_ok(signature.[19..8])                                                   ' if the head block the rename copies fails its CRC check, abort
             status := E_BAD_BLOCK
 
         else
             ' a file rename consists of replacing the current head block of the file with a new head block containing the new filename
             ' then cancelling the old head block
-            new_block_address := next_block_address(0)                                             ' get a new block to use for renaming (may move head block)
-            if new_block_address < 0                                                               ' no free block (E_DRIVE_FULL, nothing was changed), or a block move failed (E_FLASH_TIMEOUT)
+            new_block_address := next_block_address(0)                                                 ' get a new block to use for renaming (may move head block)
+            if new_block_address < 0                                                                   ' no free block (E_DRIVE_FULL, nothing was changed), or a block move failed (E_FLASH_TIMEOUT)
                 status := new_block_address
             else
-                cur_block_address := field[IDToBlock][signature.[19..8]]                           ' get head block of file to rename (a block move may have changed it)
-
-                flash_read_block_addr(cur_block_address, @tmpBlockBuffer, $000, $FFF)              ' read head block of file to rename
-                if LONG[@tmpBlockBuffer][1] == filename_crc32(@tmpBlockBuffer + ADDR_HEAD_SONAME)  ' a head whose word is the CRC32 of its name: all 32 bits are that CRC,
-                    LONG[@tmpBlockBuffer][1] := 0                                                  ' ..none is a data offset, so the word is rebuilt with data offset 0
-                LONG[@tmpBlockBuffer][1].[31..12] := filename_crc(p_new_filename)                  ' install new filename CRC
-                bytefill(@tmpBlockBuffer + $008, $E5, FILENAME_SIZE)                               ' clear filename space to prevent old trailing chrs
-                strcopy(@tmpBlockBuffer + $008, p_new_filename, FILENAME_SIZE - 1)                 ' copy new filename into filename space
-                flash_activate_updated_block(new_block_address, @tmpBlockBuffer)                   ' program updated block
-                if fsDeviceFault                                                                   ' the flash failed: the old head block stays, as a power loss here leaves it
+                bRetried := FALSE
+                repeat                                                                                 ' build the new head in the buffer, and build it again for a block that did not take
+                    cur_block_address := field[IDToBlock][signature.[19..8]]                           ' get head block of file to rename (a block move may have changed it)
+                    flash_read_block_addr(cur_block_address, @tmpBlockBuffer, $000, $FFF)              ' read head block of file to rename
+                    if LONG[@tmpBlockBuffer][1] == filename_crc32(@tmpBlockBuffer + ADDR_HEAD_SONAME)  ' a head whose word is the CRC32 of its name: all 32 bits are that CRC,
+                        LONG[@tmpBlockBuffer][1] := 0                                                  ' ..none is a data offset, so the word is rebuilt with data offset 0
+                    LONG[@tmpBlockBuffer][1].[31..12] := filename_crc(p_new_filename)                  ' install new filename CRC
+                    bytefill(@tmpBlockBuffer + $008, $E5, FILENAME_SIZE)                               ' clear filename space to prevent old trailing chrs
+                    strcopy(@tmpBlockBuffer + $008, p_new_filename, FILENAME_SIZE - 1)                 ' copy new filename into filename space
+                    cycleBits := next_active_cycle(LONG[@tmpBlockBuffer].[7..5])                       ' the next lifecycle of the old head
+                    if program_block_checked(new_block_address, @tmpBlockBuffer, cycleBits)            ' program the new head and read it back..
+                        quit
+                    new_block_address := retry_block_address(new_block_address, 0, bRetried~~)         ' ..one that did not take twice, or no block for it: the flash failed
+                while new_block_address >= 0
+                if fsDeviceFault == FALSE
+                    flash_activate_block(new_block_address, cycleBits)                                 ' activate the new head
+                if fsDeviceFault                                                                       ' the flash failed: the old head block stays, as a power loss here leaves it
                     status := E_FLASH_TIMEOUT
                 else
-                    flash_cancel_block(cur_block_address)                                          ' cancel old block
+                    flash_cancel_block(cur_block_address)                                              ' cancel old block
 
-                    field[IDToBlock][signature.[19..8]] := new_block_address                       ' update IDToBlock
-                    field[BlockState][new_block_address] := B_HEAD                                 ' make new block HEAD
-                    field[BlockState][cur_block_address] := B_FREE                                 ' make old block FREE
+                    field[IDToBlock][signature.[19..8]] := new_block_address                           ' update IDToBlock
+                    field[BlockState][new_block_address] := B_HEAD                                     ' make new block HEAD
+                    field[BlockState][cur_block_address] := B_FREE                                     ' make old block FREE
 
-        status := release_lock(status)                                                             ' release the lock, we're done with it
+        status := release_lock(status)                                                                 ' release the lock, we're done with it
 
-    LONG[@errorCode][COGID()] := status                                                            ' every path leaves its status in error() for this cog
+    LONG[@errorCode][COGID()] := status                                                                ' every path leaves its status in error() for this cog
 
 PUB delete(p_filename) : status | signature
 '' Delete a named file
@@ -1413,7 +1424,9 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
 '' not created, and the flash holds nothing of it.
 ' The file needs a free block ID and a free block for each of its blocks. A free block ID, and every block the
 ' file needs, are checked before anything changes. If the block IDs still run out part way, every block already
-' written for the file is cancelled and freed again with its block ID.
+' written for the file is cancelled and freed again with its block ID. Each block is read back before it is
+' activated (program_block_checked()); one that did not take is left inactive and free, and the block is built
+' again and programmed to another block (retry_block_address()).
 ''
 '' @param p_filename - address of a zstring containing the filename
 '' @param fill_value - initial value for all bytes in the new file
@@ -1431,7 +1444,8 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
 ''    the filesystem is unmounted, and the next mount() removes the partly written file
 
 ' Local Variables:
-' @local signature - temporary block state bits
+' @local signature - temporary block state bits; then, for each block, TRUE once it has been programmed again to
+' .. another block
 ' @local head_block_id - the head block id for this new file
 ' @local block_id - ID of the block being written, which has no block yet when the loop stops short
 ' @local block_address - the block offset within the file system
@@ -1443,8 +1457,8 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
 ' @local bSkipChecks - TRUE when this call skips the free-ID and free-block checks
 ' @local clashStatus - SUCCESS, or the reason the name cannot be created: a file or a folder, never both
 
-    bSkipChecks := fsSkipCreateChecks                                                            ' take the one-call skip of the space checks..
-    fsSkipCreateChecks := FALSE                                                                  ' ..and clear it, whatever this call returns
+    bSkipChecks := fsSkipCreateChecks                                                                ' take the one-call skip of the space checks..
+    fsSkipCreateChecks := FALSE                                                                      ' ..and clear it, whatever this call returns
 
     ifnot fsMounted
         status := E_NOT_MOUNTED
@@ -1453,85 +1467,91 @@ PUB create_file(p_filename, fill_value, byte_count) : status | signature, head_b
     elseif byte_count < 1
         status := E_BAD_FILE_LENGTH
     else
-        repeat while LOCKTRY(fsLock) == 0                                                        ' lock for exlusive use
+        repeat while LOCKTRY(fsLock) == 0                                                            ' lock for exlusive use
 
-        status := SUCCESS                                                                        ' new operation
+        status := SUCCESS                                                                            ' new operation
 
-        ifnot fsMounted                                                                          ' unmount() may have run while this cog waited for the lock
+        ifnot fsMounted                                                                              ' unmount() may have run while this cog waited for the lock
             status := E_NOT_MOUNTED
 
-        elseif is_File_Open(p_filename, H_READ_WRITE)                                            ' if file is open, abort
+        elseif is_File_Open(p_filename, H_READ_WRITE)                                                ' if file is open, abort
             status := E_FILE_OPEN
 
-        elseif NOT bSkipChecks AND NOT available_blocks()                                        ' if no block ID is free, abort
+        elseif NOT bSkipChecks AND NOT available_blocks()                                            ' if no block ID is free, abort
             status := E_DRIVE_FULL
 
-        elseif NOT bSkipChecks AND NOT has_free_blocks(size_in_blocks(byte_count))               ' if too few blocks are free for the whole file, abort
+        elseif NOT bSkipChecks AND NOT has_free_blocks(size_in_blocks(byte_count))                   ' if too few blocks are free for the whole file, abort
             status := E_DRIVE_FULL
 
-        elseif signature := find_name(p_filename, TRUE)                                          ' if file exists, abort; the same pass applies the file-or-folder rule
+        elseif signature := find_name(p_filename, TRUE)                                              ' if file exists, abort; the same pass applies the file-or-folder rule
             status := E_FILE_EXISTS
 
-        elseif clashStatus := name_clash(p_filename)                                             ' if the name is a folder or has a file for a folder, abort
+        elseif clashStatus := name_clash(p_filename)                                                 ' if the name is a folder or has a file for a folder, abort
             status := clashStatus
 
         else
             notHead := FALSE
             currOffset := 0
-            block_id := head_block_id := next_available_block_id()                               ' get initial ID
-            if block_id < 0                                                                      ' no free block ID: nothing was changed, error() holds E_DRIVE_FULL
+            block_id := head_block_id := next_available_block_id()                                   ' get initial ID
+            if block_id < 0                                                                          ' no free block ID: nothing was changed, error() holds E_DRIVE_FULL
                 status := block_id
             else
                 repeat
-                    block_address := next_block_address(0)                                       ' get a new block now (may alter tmpBlockBuffer and IDToBlock)
-                    if block_address < 0                                                         ' no free block (E_DRIVE_FULL), or a block move failed (E_FLASH_TIMEOUT)
+                    block_address := next_block_address(0)                                           ' get a new block now (may alter tmpBlockBuffer and IDToBlock)
+                    if block_address < 0                                                             ' no free block (E_DRIVE_FULL), or a block move failed (E_FLASH_TIMEOUT)
                         status := block_address
                         quit
-                    ifnot notHead                                                                ' if HEAD block..
-                        build_head_block(@tmpBlockBuffer, p_filename, 0)                         ' ..build head block in buffer
-                        DATAOFFSET := $088                                                       ' ..set data start for head block
-                    else                                                                         ' if BODY block..
-                        DATAOFFSET := $004                                                       ' ..set data start for body block
-                    bytefill(@tmpBlockBuffer + DATAOFFSET, fill_value, BLOCK_SIZE - DATAOFFSET)  ' ..clear buffer for body block
-                    if isLast := byte_count <= (currOffset += $FFC - DATAOFFSET)                 ' if last block.. (update position and check if last block)
-                        NextID_EndPtr := byte_count - currOffset + $FFC                          ' ..get EndPtr
-                    else                                                                         ' if not last block..
-                        NextID_EndPtr := next_available_block_id()                               ' ..get NextID
-                        if NextID_EndPtr < 0                                                     ' ..no free block ID: the block taken for this block is not written
+                    ifnot notHead                                                                    ' if HEAD block..
+                        DATAOFFSET := $088                                                           ' ..set data start for head block
+                    else                                                                             ' if BODY block..
+                        DATAOFFSET := $004                                                           ' ..set data start for body block
+                    if isLast := byte_count <= (currOffset += $FFC - DATAOFFSET)                     ' if last block.. (update position and check if last block)
+                        NextID_EndPtr := byte_count - currOffset + $FFC                              ' ..get EndPtr
+                    else                                                                             ' if not last block..
+                        NextID_EndPtr := next_available_block_id()                                   ' ..get NextID
+                        if NextID_EndPtr < 0                                                         ' ..no free block ID: the block taken for this block is not written
                             field[BlockState][block_address] := B_FREE
                             status := NextID_EndPtr
                             quit
-                    LONG[@tmpBlockBuffer].[0] := !isLast                                         ' set more/last bit
-                    LONG[@tmpBlockBuffer].[1] := notHead                                         ' set head/body bit
-                    LONG[@tmpBlockBuffer].[19..8] := block_id                                    ' set ThisID
-                    LONG[@tmpBlockBuffer].[31..20] := NextID_EndPtr                              ' set NextID or EndPtr
-                    flash_program_block(block_address, @tmpBlockBuffer, %011)                    ' program block
-                    if fsDeviceFault                                                             ' the flash failed: the file stops here, as a power loss here leaves it
+                    signature := FALSE                                                               ' the block is not yet programmed again
+                    repeat                                                                           ' build the block in the buffer, and build it again for a block that did not take
+                        ifnot notHead                                                                ' if HEAD block..
+                            build_head_block(@tmpBlockBuffer, p_filename, 0)                         ' ..build head block in buffer
+                        bytefill(@tmpBlockBuffer + DATAOFFSET, fill_value, BLOCK_SIZE - DATAOFFSET)  ' ..fill its data
+                        LONG[@tmpBlockBuffer].[0] := !isLast                                         ' set more/last bit
+                        LONG[@tmpBlockBuffer].[1] := notHead                                         ' set head/body bit
+                        LONG[@tmpBlockBuffer].[19..8] := block_id                                    ' set ThisID
+                        LONG[@tmpBlockBuffer].[31..20] := NextID_EndPtr                              ' set NextID or EndPtr
+                        if program_block_checked(block_address, @tmpBlockBuffer, %011)               ' program block and read it back..
+                            quit
+                        block_address := retry_block_address(block_address, 0, signature~~)          ' ..one that did not take twice, or no block for it: the flash failed
+                    while block_address >= 0
+                    if fsDeviceFault                                                                 ' the flash failed: the file stops here, as a power loss here leaves it
                         status := E_FLASH_TIMEOUT
                         quit
-                    field[IDToBlock][block_id] := block_address                                  ' set IDToBlock
-                    if notHead                                                                   ' if not head block..
-                        flash_activate_block(block_address, %011)                                ' ..activate body block
-                        if fsDeviceFault                                                         ' ..the flash failed: the file stops here
+                    field[IDToBlock][block_id] := block_address                                      ' set IDToBlock
+                    if notHead                                                                       ' if not head block..
+                        flash_activate_block(block_address, %011)                                    ' ..activate body block
+                        if fsDeviceFault                                                             ' ..the flash failed: the file stops here
                             status := E_FLASH_TIMEOUT
                             quit
-                        field[BlockState][block_address] := B_BODY                               ' ..an active body block is B_BODY
-                    block_id := NextID_EndPtr                                                    ' switch to next ID
+                        field[BlockState][block_address] := B_BODY                                   ' ..an active body block is B_BODY
+                    block_id := NextID_EndPtr                                                        ' switch to next ID
                     notHead := TRUE
-                until isLast                                                                     ' loop until last block done
+                until isLast                                                                         ' loop until last block done
 
                 if status == SUCCESS
                     block_address := field[IDToBlock][head_block_id]
-                    flash_activate_block(block_address, %011)                                    ' now activate head block to activate file
-                    field[BlockState][block_address] := B_HEAD                                   ' the head block is B_HEAD only once it is active (a failed activate is taken by the fault exit)
-                elseif fsDeviceFault == FALSE                                                    ' stopped short for lack of space: undo every block this call wrote (after a flash failure nothing is undone)
-                    if notHead                                                                   ' if the head block was written..
-                        delete_chain_from_id(head_block_id, block_id, 2, FALSE)                  ' ..cancel and free the head through the block that leads to block_id
-                    field[IDValid][block_id]~                                                    ' release the ID that got no block
+                    flash_activate_block(block_address, %011)                                        ' now activate head block to activate file
+                    field[BlockState][block_address] := B_HEAD                                       ' the head block is B_HEAD only once it is active (a failed activate is taken by the fault exit)
+                elseif fsDeviceFault == FALSE                                                        ' stopped short for lack of space: undo every block this call wrote (after a flash failure nothing is undone)
+                    if notHead                                                                       ' if the head block was written..
+                        delete_chain_from_id(head_block_id, block_id, 2, FALSE)                      ' ..cancel and free the head through the block that leads to block_id
+                    field[IDValid][block_id]~                                                        ' release the ID that got no block
 
-        status := release_lock(status)                                                           ' release the lock, we're done with it
+        status := release_lock(status)                                                               ' release the lock, we're done with it
 
-    LONG[@errorCode][COGID()] := status                                                          ' every path leaves its status in error() for this cog
+    LONG[@errorCode][COGID()] := status                                                              ' every path leaves its status in error() for this cog
 
 PUB exists(p_filename) : bool | status
 '' Determine if named file is present in the file system
@@ -3016,7 +3036,7 @@ PRI rd_bytes_no_locks(handle, p_buffer, count, bToTerminator) : bytes_read, stat
                     quit                                                        ' ..of the file, a next block that could not be reached) stops the read here, the bytes already moved kept
             while bytes_read < count AND bTerminated == FALSE
 
-PRI wr_bytes_no_locks(handle, p_buffer, count) : bytes_written, status | pBuff, nextBlockID, bSeeking, endPtr, newBlockAddress, runLength
+PRI wr_bytes_no_locks(handle, p_buffer, count) : bytes_written, status | pBuff, nextBlockID, bSeeking, endPtr, newBlockAddress, runLength, bRetried
 ' Write up to count bytes from p_buffer to a file that is open for write or rewrite, moving one run of bytes per block
 '
 ' Each run is copied with BYTEMOVE into the block buffer: as many bytes as are still to be written, and no more than
@@ -3032,7 +3052,9 @@ PRI wr_bytes_no_locks(handle, p_buffer, count) : bytes_written, status | pBuff, 
 ' with the write. At the end of a full last block a new last block holding the next byte is written and activated
 ' first, then the full block is rewritten with a NextID link to it, so the chain on the flash is whole at every
 ' step. That needs a free block ID and two free blocks; without them the write stops where it is, nothing more
-' changes, and the status is E_DRIVE_FULL.
+' changes, and the status is E_DRIVE_FULL. The new last block is read back before it is activated
+' (program_block_checked()); one that did not take is left inactive and free, and the block is built again and
+' programmed to another block (retry_block_address()).
 '
 ' In modify mode the next block of the file is loaded only when it passes its CRC check, which a modified block's
 ' rewrite waits for. A next block that fails stops the write where it is, with the status E_BAD_BLOCK: the buffer
@@ -3056,91 +3078,98 @@ PRI wr_bytes_no_locks(handle, p_buffer, count) : bytes_written, status | pBuff, 
 ' @local endPtr - offset in the buffered block of the next byte to write
 ' @local newBlockAddress - the block offset within the file system of the new last block of a growing file
 ' @local runLength - the count of bytes one run moves into the buffered block
+' @local bRetried - TRUE once the new last block has been programmed again to another block
 
     bytes_written := 0
     status := SUCCESS
-    if count > 0                                                                                        ' a count of zero or below moves nothing
+    if count > 0                                                                                                           ' a count of zero or below moves nothing
         if hStatus[handle] <> H_WRITE AND hStatus[handle] <> H_APPEND AND hStatus[handle] <> H_READWRITE
-            status := E_FILE_MODE                                                                       ' write not allowed, nothing is moved
+            status := E_FILE_MODE                                                                                          ' write not allowed, nothing is moved
         else
-            bSeeking := hSeekPtr[handle] <> NOT_ENABLED                                                 ' is the seek pointer in use?
+            bSeeking := hSeekPtr[handle] <> NOT_ENABLED                                                                    ' is the seek pointer in use?
             endPtr := bSeeking ? hSeekPtr[handle] : hEndPtr[handle]
             pBuff := buffer_pointer(handle)
             repeat
                 runLength := 0
-                if endPtr >= ADDR_DATA_END AND hStatus[handle] <> H_READWRITE                           ' write/rewrite/append mode, and the block is full..
-                    nextBlockID := next_available_block_id()                                            ' ..get next ID to link to
-                    if nextBlockID < 0                                                                  ' ..no free block ID: error() holds E_DRIVE_FULL
+                if endPtr >= ADDR_DATA_END AND hStatus[handle] <> H_READWRITE                                              ' write/rewrite/append mode, and the block is full..
+                    nextBlockID := next_available_block_id()                                                               ' ..get next ID to link to
+                    if nextBlockID < 0                                                                                     ' ..no free block ID: error() holds E_DRIVE_FULL
                         status := nextBlockID
                     else
-                        status := write_block(handle, nextBlockID, TRUE)                                ' ..write current full block with NextID link
-                        if status < 0                                                                   ' ..no free block for it and the next (E_DRIVE_FULL), or the flash failed (E_FLASH_TIMEOUT)
-                            field[IDValid][nextBlockID]~                                                ' ....release the ID that got no block
+                        status := write_block(handle, nextBlockID, TRUE)                                                   ' ..write current full block with NextID link
+                        if status < 0                                                                                      ' ..no free block for it and the next (E_DRIVE_FULL), or the flash failed (E_FLASH_TIMEOUT)
+                            field[IDValid][nextBlockID]~                                                                   ' ....release the ID that got no block
                         else
-                            bytefill(pBuff, $FF, BLOCK_SIZE)                                            ' ..erase block buffer to build new body block
-                            LONG[pBuff].[0]~                                                            ' ..make last block
-                            LONG[pBuff].[19..8] := nextBlockID                                          ' ..set ID
-                            endPtr := ADDR_BODY_DATA                                                    ' ..point to start of data in new block
-                elseif endPtr >= ADDR_DATA_END                                                          ' modify mode, and the block is full..
-                    if LONG[pBuff].[0] == 0                                                             ' ..and if it is the last block, the file grows into a new last block
-                        nextBlockID := next_available_block_id()                                        ' ....get the ID of the new last block
-                        if nextBlockID < 0                                                              ' ....no free block ID: error() holds E_DRIVE_FULL
+                            bytefill(pBuff, $FF, BLOCK_SIZE)                                                               ' ..erase block buffer to build new body block
+                            LONG[pBuff].[0]~                                                                               ' ..make last block
+                            LONG[pBuff].[19..8] := nextBlockID                                                             ' ..set ID
+                            endPtr := ADDR_BODY_DATA                                                                       ' ..point to start of data in new block
+                elseif endPtr >= ADDR_DATA_END                                                                             ' modify mode, and the block is full..
+                    if LONG[pBuff].[0] == 0                                                                                ' ..and if it is the last block, the file grows into a new last block
+                        nextBlockID := next_available_block_id()                                                           ' ....get the ID of the new last block
+                        if nextBlockID < 0                                                                                 ' ....no free block ID: error() holds E_DRIVE_FULL
                             status := nextBlockID
                         else
-                            newBlockAddress := next_block_address(NEXT_BLOCK_SPARE)                     ' ....get its block, keeping one for the rewrite of this block
-                            if newBlockAddress < 0                                                      ' ....no free block for both (E_DRIVE_FULL), or a block move failed (E_FLASH_TIMEOUT)
+                            newBlockAddress := next_block_address(NEXT_BLOCK_SPARE)                                        ' ....get its block, keeping one for the rewrite of this block
+                            if newBlockAddress < 0                                                                         ' ....no free block for both (E_DRIVE_FULL), or a block move failed (E_FLASH_TIMEOUT)
                                 status := newBlockAddress
-                                field[IDValid][nextBlockID]~                                            ' ......release the ID that got no block
+                                field[IDValid][nextBlockID]~                                                               ' ......release the ID that got no block
                             else
-                                bytefill(@tmpBlockBuffer, $FF, BLOCK_SIZE)                              ' ....build the new last block, holding the next byte
-                                LONG[@tmpBlockBuffer].[1..0] := %10                                     ' ......body/last
-                                LONG[@tmpBlockBuffer].[19..8] := nextBlockID                            ' ......set ID
-                                LONG[@tmpBlockBuffer].[31..20] := ADDR_BODY_DATA + 1                    ' ......EndPtr after its one data byte
-                                BYTE[@tmpBlockBuffer][ADDR_BODY_DATA] := BYTE[p_buffer][bytes_written]  ' ......its data byte
-                                flash_program_block(newBlockAddress, @tmpBlockBuffer, %011)             ' ....write and activate it before any block links to it
-                                flash_activate_block(newBlockAddress, %011)
-                                if fsDeviceFault                                                        ' ....the flash failed: the write stops here, as a power loss here leaves it
+                                bRetried := FALSE
+                                repeat                                                                                     ' ....build the new last block, holding the next byte, and again for a block that did not take
+                                    bytefill(@tmpBlockBuffer, $FF, BLOCK_SIZE)
+                                    LONG[@tmpBlockBuffer].[1..0] := %10                                                    ' ......body/last
+                                    LONG[@tmpBlockBuffer].[19..8] := nextBlockID                                           ' ......set ID
+                                    LONG[@tmpBlockBuffer].[31..20] := ADDR_BODY_DATA + 1                                   ' ......EndPtr after its one data byte
+                                    BYTE[@tmpBlockBuffer][ADDR_BODY_DATA] := BYTE[p_buffer][bytes_written]                 ' ......its data byte
+                                    if program_block_checked(newBlockAddress, @tmpBlockBuffer, %011)                       ' ......write it and read it back, before any block links to it..
+                                        quit
+                                    newBlockAddress := retry_block_address(newBlockAddress, NEXT_BLOCK_SPARE, bRetried~~)  ' ......one that did not take twice, or no block for it: the flash failed
+                                while newBlockAddress >= 0
+                                if fsDeviceFault == FALSE
+                                    flash_activate_block(newBlockAddress, %011)                                            ' ....and activate it
+                                if fsDeviceFault                                                                           ' ....the flash failed: the write stops here, as a power loss here leaves it
                                     status := E_FLASH_TIMEOUT
                                 else
                                     field[BlockState][newBlockAddress] := B_BODY
                                     field[IDToBlock][nextBlockID] := newBlockAddress
-                                    LONG[pBuff].[0] := 1                                                ' ....this block now has a next block..
-                                    LONG[pBuff].[31..20] := nextBlockID                                 ' ....and its NextID replaces its EndPtr
-                                    status := rewrite_block(handle)                                     ' ....rewrite this block with the link (might move a block)
+                                    LONG[pBuff].[0] := 1                                                                   ' ....this block now has a next block..
+                                    LONG[pBuff].[31..20] := nextBlockID                                                    ' ....and its NextID replaces its EndPtr
+                                    status := rewrite_block(handle)                                                        ' ....rewrite this block with the link (might move a block)
                                     if status == SUCCESS
                                         hModified[handle]~
-                                    elseif fsDeviceFault == FALSE                                       ' ....no block for the rewrite: undo the new last block (after a flash failure nothing is undone)
-                                        LONG[pBuff].[0] := 0                                            ' ......this block is the last block again..
-                                        LONG[pBuff].[31..20] := endPtr                                  ' ......full to its end
+                                    elseif fsDeviceFault == FALSE                                                          ' ....no block for the rewrite: undo the new last block (after a flash failure nothing is undone)
+                                        LONG[pBuff].[0] := 0                                                               ' ......this block is the last block again..
+                                        LONG[pBuff].[31..20] := endPtr                                                     ' ......full to its end
                                         flash_cancel_block(newBlockAddress)
                                         field[BlockState][newBlockAddress] := B_FREE
-                                        field[IDValid][nextBlockID]~                                    ' ......release the ID
-                    elseif hModified[handle]                                                            ' ..else if block was modified
-                        ifnot block_id_crc_ok(LONG[pBuff].[31..20])                                     ' ..then, once the next block passes its CRC check,
+                                        field[IDValid][nextBlockID]~                                                       ' ......release the ID
+                    elseif hModified[handle]                                                                               ' ..else if block was modified
+                        ifnot block_id_crc_ok(LONG[pBuff].[31..20])                                                        ' ..then, once the next block passes its CRC check,
                             status := E_BAD_BLOCK
                         else
-                            status := rewrite_block(handle)                                             ' ..rewrite block (might move a block)
+                            status := rewrite_block(handle)                                                                ' ..rewrite block (might move a block)
                             if status == SUCCESS
                                 hModified[handle]~
                     if status == SUCCESS
-                        status := load_file_block(handle, LONG[pBuff].[31..20])                         ' ..read next block (a new last block already holds the next byte)
+                        status := load_file_block(handle, LONG[pBuff].[31..20])                                            ' ..read next block (a new last block already holds the next byte)
                         if status == SUCCESS
-                            endPtr := ADDR_BODY_DATA                                                    ' ..point to start of data in next block
+                            endPtr := ADDR_BODY_DATA                                                                       ' ..point to start of data in next block
                 if status == SUCCESS
-                    runLength := (ADDR_DATA_END - endPtr) <# (count - bytes_written)                    ' the bytes that fit in this block
-                    hModified[handle]~~                                                                 ' set modified flag
+                    runLength := (ADDR_DATA_END - endPtr) <# (count - bytes_written)                                       ' the bytes that fit in this block
+                    hModified[handle]~~                                                                                    ' set modified flag
                     bytemove(pBuff + endPtr, p_buffer + bytes_written, runLength)
                     endPtr += runLength
                     bytes_written += runLength
                     if hStatus[handle] == H_READWRITE AND LONG[pBuff].[0] == 0 AND endPtr > LONG[pBuff].[31..20]
-                        LONG[pBuff].[31..20] := endPtr                                                  ' a write past the end of the last block moves its EndPtr: the file grows
-                if bSeeking == TRUE                                                                     ' the pointer names the block now in the buffer, after every pass
+                        LONG[pBuff].[31..20] := endPtr                                                                     ' a write past the end of the last block moves its EndPtr: the file grows
+                if bSeeking == TRUE                                                                                        ' the pointer names the block now in the buffer, after every pass
                     hSeekPtr[handle] := endPtr
-                    hSeekFileOffset[handle] += runLength                                                ' ..and the seek offset counts every byte written
+                    hSeekFileOffset[handle] += runLength                                                                   ' ..and the seek offset counts every byte written
                 else
                     hEndPtr[handle] := endPtr
-                if status <> SUCCESS                                                                    ' the one exit from the loop on a failure: whatever a pass leaves in status (a next
-                    quit                                                                                ' ..block that could not be started) stops the write here, the bytes already written kept
+                if status <> SUCCESS                                                                                       ' the one exit from the loop on a failure: whatever a pass leaves in status (a next
+                    quit                                                                                                   ' ..block that could not be started) stops the write here, the bytes already written kept
             while bytes_written < count
 
 PRI seek_no_locks(handle, file_position) : status | block_id, endPtr, fileOffset
@@ -3583,17 +3612,20 @@ PRI cancel_written_chain(block_id, block_address, cycle_bits, end_id) : status |
         block_id := signature.[31..20]                                          ' follow the link
         block_address := field[IDToBlock][block_id]
 
-PRI write_block(handle, NextID_EndPtr, bHasNext) : status | pBuff, block_id, block_address
+PRI write_block(handle, NextID_EndPtr, bHasNext) : status | pBuff, block_id, block_address, cycleBits, bRetried
 ' Write current block in buffer to next avail. block address
 '
 ' A block with a next block is written only while a free block is left over for that next block. With no block
 ' for it, nothing is changed: the buffer, the tables and the flash are as they were.
 '
+' The block is read back before it is activated or remembered (program_block_checked()). A block that did not take
+' is programmed again from the buffer to another block (retry_block_address()), and is left inactive and free.
+'
 ' @param handle - a reference to a file open for write
 ' @param NextID_EndPtr - the next block id, -OR- the pointer to end of data in last block
 ' @param bHasNext - TRUE when NextID_EndPtr is the next block id, FALSE when this is the last block
-' A flash write that fails leaves the block as a power loss would, changes no table, and the status is
-' E_FLASH_TIMEOUT.
+' A flash write that fails, or a block that does not take twice, leaves the block as a power loss would, changes
+' no table, and the status is E_FLASH_TIMEOUT.
 '
 ' @returns status - 0 (SUCCESS) if the block was written, E_DRIVE_FULL if the flash has no room for it,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish the write in time
@@ -3602,6 +3634,8 @@ PRI write_block(handle, NextID_EndPtr, bHasNext) : status | pBuff, block_id, blo
 ' @local pBuff - a temporary pointer to the handles block buffer
 ' @local block_id - temporary block id
 ' @local block_address - the block offset within the file system
+' @local cycleBits - the lifecycle the block is programmed for
+' @local bRetried - TRUE once the block has been programmed again to another block
 
     status := SUCCESS
     block_address := next_block_address(bHasNext ? NEXT_BLOCK_SPARE : 0)        ' get a new block, keeping one for the next block (may alter IDToBlock)
@@ -3619,11 +3653,18 @@ PRI write_block(handle, NextID_EndPtr, bHasNext) : status | pBuff, block_id, blo
         if showRTdebug
             DEBUG("* wr_block() ", uhex_word(block_address), udec(block_id), uhex_word(NextID_EndPtr))
 
-        if block_id == hChainBlockID[handle]                                    ' if this is the head of commit chain block
-            flash_program_block(block_address, pBuff, hChainLifeCycle[handle])  ' ..program block with chain head cycle
-        else                                                                    ' else, this is a body block
-            flash_program_block(block_address, pBuff, %011)                     ' ..program body block with new cycle
-            flash_activate_block(block_address, %011)                           ' ..activate block
+        cycleBits := %011                                                       ' a body block takes the first active lifecycle..
+        if block_id == hChainBlockID[handle]                                    ' ..the head of the commit chain the chain's lifecycle
+            cycleBits := hChainLifeCycle[handle]
+
+        bRetried := FALSE
+        repeat until program_block_checked(block_address, pBuff, cycleBits)     ' program the block and read it back..
+            block_address := retry_block_address(block_address, bHasNext ? NEXT_BLOCK_SPARE : 0, bRetried~~)
+            if block_address < 0                                                ' ..one that did not take twice, or no block for it: the flash failed
+                quit
+
+        if fsDeviceFault == FALSE AND block_id <> hChainBlockID[handle]         ' a body block is activated now
+            flash_activate_block(block_address, %011)
 
         if fsDeviceFault                                                        ' the flash failed: no table is changed
             status := E_FLASH_TIMEOUT
@@ -3633,7 +3674,7 @@ PRI write_block(handle, NextID_EndPtr, bHasNext) : status | pBuff, block_id, blo
             field[BlockState][block_address] := B_BODY                          ' ..change block state from sTEMP to sBODY
             field[IDToBlock][block_id] := block_address                         ' ..set IDToBlock
 
-PRI rewrite_block(handle) : status | pBuff, block_id, block_address, oldBlockAddress
+PRI rewrite_block(handle) : status | pBuff, block_id, block_address, oldBlockAddress, bPendingHead, cycleBits, bRetried
 ' Write block over existing (issed mew lifeCycle to make heigher priority
 '
 ' The new copy takes the next lifecycle of the old copy, is activated, and then the old copy is cancelled. The head
@@ -3647,8 +3688,13 @@ PRI rewrite_block(handle) : status | pBuff, block_id, block_address, oldBlockAdd
 ' The new copy's lifecycle comes from the buffer, so the old copy is pinned (block_pickable()) while the block is in
 ' the buffer: this rewrite's own allocation, or another handle's, never moves it, and no copy shares that lifecycle.
 '
+' The new copy is read back before anything else changes (program_block_checked()). A copy that did not take is
+' programmed again from the buffer to another block (retry_block_address()), and is left inactive and free; the old
+' copy stays where it is, and IDToBlock still names it, until a copy has taken.
+'
 ' @param handle - a reference to a file open for read/modify/write
-' A flash write that fails leaves both copies as a power loss would, and the status is E_FLASH_TIMEOUT.
+' A flash write that fails, or a copy that does not take twice, leaves both copies as a power loss would, and the
+' status is E_FLASH_TIMEOUT.
 '
 ' @returns status - 0 (SUCCESS) if the block was rewritten, E_DRIVE_FULL if the flash has no free block for it,
 ' .. E_FLASH_TIMEOUT if the flash chip did not finish the rewrite in time
@@ -3658,32 +3704,44 @@ PRI rewrite_block(handle) : status | pBuff, block_id, block_address, oldBlockAdd
 ' @local block_id - temporary block id
 ' @local block_address - the block offset within the file system
 ' @local oldBlockAddress - original block address for this block
+' @local bPendingHead - TRUE when the block is the head of a "w+" file not yet committed
+' @local cycleBits - the lifecycle the copy is programmed for
+' @local bRetried - TRUE once the copy has been programmed again to another block
 
     status := SUCCESS
-    block_address := next_block_address(0)                                                 ' get a new block (may alter IDToBlock)
+    block_address := next_block_address(0)                                                     ' get a new block (may alter IDToBlock)
 
-    if block_address < 0                                                                   ' no free block (E_DRIVE_FULL), or a block move failed (E_FLASH_TIMEOUT)
+    if block_address < 0                                                                       ' no free block (E_DRIVE_FULL), or a block move failed (E_FLASH_TIMEOUT)
         status := block_address
     else
-        pBuff := buffer_pointer(handle)                                                    ' get block buffer pointer
-        block_id := LONG[pBuff].[19..8]                                                    ' get block ID
+        pBuff := buffer_pointer(handle)                                                        ' get block buffer pointer
+        block_id := LONG[pBuff].[19..8]                                                        ' get block ID
+        bPendingHead := hHeadPending[handle] AND block_id == hHeadBlockID[handle]              ' the head of a "w+" file not yet committed takes the first active
+        cycleBits := %011                                                                      ' ..lifecycle and is not activated: it stays B_TEMP
+        ifnot bPendingHead
+            cycleBits := next_active_cycle(LONG[pBuff].[7..5])                                 ' every other copy the next lifecycle of the buffer, taken once: a program leaves cycleBits there
 
-        oldBlockAddress := field[IDToBlock][block_id]\block_address                        ' get the old block -AND- update IDToBlock to new block
+        bRetried := FALSE
+        repeat until program_block_checked(block_address, pBuff, cycleBits)                    ' program the copy and read it back..
+            block_address := retry_block_address(block_address, 0, bRetried~~)
+            if block_address < 0                                                               ' ..one that did not take twice, or no block for it: the flash failed
+                quit
 
-        if hHeadPending[handle] AND block_id == hHeadBlockID[handle]                       ' the head of a "w+" file not yet committed..
-            flash_program_block(block_address, pBuff, %011)                                ' ..program the copy with the first active lifecycle, not activated: it stays B_TEMP
-            if oldBlockAddress < BLOCKS                                                    ' ..an earlier copy, never activated, is cancelled
-                flash_cancel_block(oldBlockAddress)
-                field[BlockState][oldBlockAddress] := B_FREE
-        else
-            flash_activate_updated_block(block_address, pBuff)                             ' program updated block
-            flash_cancel_block(oldBlockAddress)                                            ' cancel the old block
-            field[BlockState][block_address] := field[BlockState][oldBlockAddress]\B_FREE  ' copy old block state to new -AND- free old
+        if fsDeviceFault == FALSE                                                              ' the copy took
+            oldBlockAddress := field[IDToBlock][block_id]\block_address                        ' get the old block -AND- update IDToBlock to new block
+            if bPendingHead
+                if oldBlockAddress < BLOCKS                                                    ' ..an earlier copy, never activated, is cancelled
+                    flash_cancel_block(oldBlockAddress)
+                    field[BlockState][oldBlockAddress] := B_FREE
+            else
+                flash_activate_block(block_address, cycleBits)                                 ' activate the new copy
+                flash_cancel_block(oldBlockAddress)                                            ' cancel the old block
+                field[BlockState][block_address] := field[BlockState][oldBlockAddress]\B_FREE  ' copy old block state to new -AND- free old
 
-        if fsDeviceFault                                                                   ' the flash failed at one of the writes above
+        if fsDeviceFault                                                                       ' the flash failed at one of the writes above
             status := E_FLASH_TIMEOUT
 
-PRI commit_new_chain(handle) : status | pBuff, head_block_id, replaced_block_id, head_address, block_address, cycleBits, oldCycleBits
+PRI commit_new_chain(handle) : status | pBuff, head_block_id, replaced_block_id, head_address, block_address, cycleBits, oldCycleBits, bRetried
 ' Commit a "w+" file that holds data: activate its head block, which has stayed inactive on the flash until now
 '
 ' A modified body block in the buffer is rewritten first, and the head block is brought back into the buffer. A new
@@ -3698,7 +3756,9 @@ PRI commit_new_chain(handle) : status | pBuff, head_block_id, replaced_block_id,
 ' E_DRIVE_FULL. A flash write that fails stops the commit at that step, as a power loss there would, and the
 ' status is E_FLASH_TIMEOUT. The head copy brought back from the flash, and the head copy activated in place, is
 ' checked first, before anything changes: a copy that fails its CRC check leaves the buffer, the tables and the
-' flash as they were, and the status is E_BAD_BLOCK.
+' flash as they were, and the status is E_BAD_BLOCK. A head block written to a new block is read back before it is
+' activated (program_block_checked()); one that did not take is programmed again from the buffer to another block
+' (retry_block_address()) and left inactive and free, while the old file stays as it was.
 '
 ' @param handle - a handle to a "w+" file that is not yet committed and holds data
 ' @returns status - 0 (SUCCESS) if the file was committed, E_DRIVE_FULL if the flash has no free block for it,
@@ -3713,6 +3773,7 @@ PRI commit_new_chain(handle) : status | pBuff, head_block_id, replaced_block_id,
 ' @local block_address - the block offset within the file system of the head block being committed
 ' @local cycleBits - the lifecycle the committed head block is activated with
 ' @local oldCycleBits - first byte of the head block of the file being replaced, holding its lifecycle
+' @local bRetried - TRUE once the head block has been programmed again to another block
 
     status := SUCCESS
     hCacheBlockID[handle] := NO_CACHED_BLOCK                                                               ' the commit can change the head block ID and release the one cached: empty the seek cache
@@ -3748,9 +3809,14 @@ PRI commit_new_chain(handle) : status | pBuff, head_block_id, replaced_block_id,
                 if replaced_block_id <> NOT_VALID                                                          ' a replacement takes the old head's ID and its next lifecycle,
                     flash_read_block_addr(field[IDToBlock][replaced_block_id], @oldCycleBits, $000, $000)  ' ..read after the allocation, which may have moved that head
                     cycleBits := next_active_cycle(oldCycleBits.[7..5])
-                    LONG[pBuff].[19..8] := replaced_block_id
-                flash_program_block(block_address, pBuff, cycleBits)                                       ' program the head..
-                flash_activate_block(block_address, cycleBits)                                             ' ..and activate it: the file is committed
+                    LONG[pBuff].[19..8] := replaced_block_id                                               ' ..and from here the buffer pins the old head: no allocation moves it
+                bRetried := FALSE
+                repeat until program_block_checked(block_address, pBuff, cycleBits)                        ' program the head and read it back..
+                    block_address := retry_block_address(block_address, 0, bRetried~~)
+                    if block_address < 0                                                                   ' ..one that did not take twice, or no block for it: the flash failed
+                        quit
+                if fsDeviceFault == FALSE
+                    flash_activate_block(block_address, cycleBits)                                         ' ..and activate it: the file is committed
                 if fsDeviceFault == FALSE                                                                  ' a failed head write leaves the old file and the new head as a power loss here would
                     if replaced_block_id <> NOT_VALID
                         delete_chain_from_id(replaced_block_id, 0, 0, TRUE)                                ' cancel the old head and its bodies, keeping the head ID valid
@@ -3859,7 +3925,7 @@ PRI block_id_crc_ok(block_id) : bOk
     flash_read_block_id(block_id, @tmpBlockBuffer, $000, $FFF)
     bOk := block_crc_ok(@tmpBlockBuffer)
 
-PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block_address, new_head_block_id, block_offset, body_signature, delete_mode, prior_block_id, data_offset
+PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block_address, new_head_block_id, block_offset, body_signature, delete_mode, prior_block_id, data_offset, cycleBits, bRetried
 ' Remove leading block(s) from file that exceeds the circular size limit
 '
 ' The trim writes a new head block first. With no free block for it nothing is changed and the file stays whole.
@@ -3872,6 +3938,10 @@ PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block
 ' The new head block is built from the first bytes of the old head block (its name) and the data of one block of
 ' the file, read in parts. Both blocks are read whole first and their CRCs checked, before a block is taken: a block
 ' that fails leaves the file whole and the flash and the tables unchanged, and the status is E_BAD_BLOCK.
+'
+' The new head block is read back before it is activated (program_block_checked()). One that did not take is left
+' inactive and free, and the new head is built again, from the blocks as IDToBlock names them after the next
+' allocation, and programmed to another block (retry_block_address()). The old head stays active until then.
 '
 ' The walk to the block before the data block follows at most BLOCKS links, the longest a chain can be: a walk
 ' that reaches that bound takes the last block it reached as that block, as it does at the end of the chain.
@@ -3891,6 +3961,8 @@ PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block
 ' @local delete_mode - desired delete mode for prior-file chain
 ' @local prior_block_id - the block whose data the new head block takes: the data block, or the block before it
 ' @local data_offset - temporary offset in block
+' @local cycleBits - the lifecycle the new head block is programmed for: the next one of the old head
+' @local bRetried - TRUE once the new head block has been programmed again to another block
 
     status := SUCCESS
     _, _, size_in_bytes := locate_file_byte(head_block_id, POSX)                                               ' get size of file: the end of the file, past which no position lies
@@ -3925,34 +3997,42 @@ PRI froncate_file(head_block_id, limit_in_bytes) : status | size_in_bytes, block
         if showRTdebug
             DEBUG("* froncate(id=", udec_(head_block_id), ", ", udec_(limit_in_bytes), ") ", udec(size_in_bytes, new_head_block_id), uhex_word(block_offset), "(", udec_word_(block_offset), ")")
 
-        if block_offset > $88
-            ' make this block the new head
-            flash_read_block_id(new_head_block_id, @body_signature, $000, $003)                                ' get data block signature
-            flash_read_block_id(new_head_block_id, @tmpBlockBuffer + $88, $088, $FFF)                          ' load data bytes into head block buffer
-            data_offset := block_offset - $088                                                                 ' ..set data offset to point within head block
+        bRetried := FALSE
+        repeat                                                                                                 ' build the new head in tmpBlockBuffer, and build it again for a block that did not take
+            if block_offset > $88
+                ' make this block the new head
+                flash_read_block_id(new_head_block_id, @body_signature, $000, $003)                            ' get data block signature
+                flash_read_block_id(new_head_block_id, @tmpBlockBuffer + $88, $088, $FFF)                      ' load data bytes into head block buffer
+                data_offset := block_offset - $088                                                             ' ..set data offset to point within head block
 
-        else
-            ' prior block is our new head, found above
-            if showRTdebug
-                DEBUG("* froncate(id=", udec_(head_block_id), ", ", udec_(limit_in_bytes), ") ", udec(size_in_bytes), ", AWAKEN PRIOR HEAD ", udec(prior_block_id))
-            flash_read_block_id(prior_block_id, @body_signature, $000, $003)                                   ' get data block signature
-            flash_read_block_id(prior_block_id, @tmpBlockBuffer + $88, $088, $FFF)                             ' load data bytes into head block buffer
-            data_offset := block_offset + 3956 - 4                                                             ' ..set data offset to point within next data block
-
-        flash_read_block_id(head_block_id, @tmpBlockBuffer, $000, $087)                                        ' overlay file-head data
-        LONG[@tmpBlockBuffer].[0] := body_signature.[0]                                                        ' ..copy more/last bit from data block
-        LONG[@tmpBlockBuffer].[31..20] := body_signature.[31..20]                                              ' ..copy NextID/EndPtr from data block
-        if LONG[@tmpBlockBuffer][1] == filename_crc32(@tmpBlockBuffer + ADDR_HEAD_SONAME)                      ' ..a head whose word is the CRC32 of its name: the upper 20 bits take the CRC19 of the name
-            LONG[@tmpBlockBuffer][1].[31..12] := filename_crc(@tmpBlockBuffer + ADDR_HEAD_SONAME)              ' ..as find_name() looks for it
-        LONG[@tmpBlockBuffer][1].[11..0] := data_offset                                                        ' ..set data offset to point within next data block
-        if showRTdebug
-            if body_signature.[0]
-                DEBUG("- header [", uhex_word_(block_address), "] thisID=", udec_(LONG[@tmpBlockBuffer].[19..8]), ", nextID=", udec_(LONG[@tmpBlockBuffer].[31..20]), ", sig=[", uhex_long_(LONG[@tmpBlockBuffer]), "]")
             else
-                DEBUG("- header [", uhex_word_(block_address), "] thisID=", udec_(LONG[@tmpBlockBuffer].[19..8]), ", endPtr=", uhex_word_(LONG[@tmpBlockBuffer].[31..20]), ", sig=[", uhex_long_(LONG[@tmpBlockBuffer]), "]")
+                ' prior block is our new head, found above
+                if showRTdebug
+                    DEBUG("* froncate(id=", udec_(head_block_id), ", ", udec_(limit_in_bytes), ") ", udec(size_in_bytes), ", AWAKEN PRIOR HEAD ", udec(prior_block_id))
+                flash_read_block_id(prior_block_id, @body_signature, $000, $003)                               ' get data block signature
+                flash_read_block_id(prior_block_id, @tmpBlockBuffer + $88, $088, $FFF)                         ' load data bytes into head block buffer
+                data_offset := block_offset + 3956 - 4                                                         ' ..set data offset to point within next data block
+
+            flash_read_block_id(head_block_id, @tmpBlockBuffer, $000, $087)                                    ' overlay file-head data
+            LONG[@tmpBlockBuffer].[0] := body_signature.[0]                                                    ' ..copy more/last bit from data block
+            LONG[@tmpBlockBuffer].[31..20] := body_signature.[31..20]                                          ' ..copy NextID/EndPtr from data block
+            if LONG[@tmpBlockBuffer][1] == filename_crc32(@tmpBlockBuffer + ADDR_HEAD_SONAME)                  ' ..a head whose word is the CRC32 of its name: the upper 20 bits take the CRC19 of the name
+                LONG[@tmpBlockBuffer][1].[31..12] := filename_crc(@tmpBlockBuffer + ADDR_HEAD_SONAME)          ' ..as find_name() looks for it
+            LONG[@tmpBlockBuffer][1].[11..0] := data_offset                                                    ' ..set data offset to point within next data block
+            if showRTdebug
+                if body_signature.[0]
+                    DEBUG("- header [", uhex_word_(block_address), "] thisID=", udec_(LONG[@tmpBlockBuffer].[19..8]), ", nextID=", udec_(LONG[@tmpBlockBuffer].[31..20]), ", sig=[", uhex_long_(LONG[@tmpBlockBuffer]), "]")
+                else
+                    DEBUG("- header [", uhex_word_(block_address), "] thisID=", udec_(LONG[@tmpBlockBuffer].[19..8]), ", endPtr=", uhex_word_(LONG[@tmpBlockBuffer].[31..20]), ", sig=[", uhex_long_(LONG[@tmpBlockBuffer]), "]")
+            cycleBits := next_active_cycle(LONG[@tmpBlockBuffer].[7..5])                                       ' the next lifecycle of the old head
+            if program_block_checked(block_address, @tmpBlockBuffer, cycleBits)                                ' program the new head and read it back..
+                quit
+            block_address := retry_block_address(block_address, 0, bRetried~~)                                 ' ..one that did not take twice, or no block for it: the flash failed
+        while block_address >= 0
         delete_mode := 1                                                                                       ' ..delete old head block through data block
 
-        flash_activate_updated_block(block_address, @tmpBlockBuffer)                                           ' program updated block
+        if fsDeviceFault == FALSE
+            flash_activate_block(block_address, cycleBits)                                                     ' activate the new head
 
         if fsDeviceFault == FALSE                                                                              ' a failed head write leaves the file as a power loss here would
             delete_chain_from_id(head_block_id, body_signature.[19..8], delete_mode, TRUE)                     ' delete old head block through or before data block, keep first block ID valid
@@ -4437,7 +4517,77 @@ PRI block_pickable(block_address) : bPickable | pickState, handle
                 if field[IDToBlock][LONG[buffer_pointer(handle)].[19..8]] == block_address
                     bPickable := FALSE
 
-PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockAddress, freeIndex, next_cycle_bits, pickAddress, bFull, bFault
+PRI random_free_block(freeCount) : block_address | freeIndex, pickAddress
+' Return one of the B_FREE blocks, picked at random
+'
+' @param freeCount - the count of B_FREE blocks, at least 1
+' @returns block_address - the block offset within the file system of the free block picked
+
+' Local Variables:
+' @local freeIndex - the free blocks still to pass before the one picked
+' @local pickAddress - the block offset within the file system of the block the scan checks
+
+    freeIndex := GETRND() +// freeCount
+    repeat BLOCKS with pickAddress
+        ifnot field[BlockState][pickAddress]            ' if the block is B_FREE
+            ifnot freeIndex--
+                quit
+    block_address := pickAddress
+
+PRI program_block_checked(block_address, p_source, cycle_bits) : bTaken | expectedCrc
+' Program a block from p_source as flash_program_block() does, then read it back whole and tell whether it took
+'
+' The block has taken when it reads back inactive, lifecycle %111, its stored CRC is the CRC flash_program_block()
+' computed and left in p_source, and its contents, with cycle_bits in the lifecycle field, give that CRC. The test of
+' the stored CRC rejects a block whose erase did not take and that still holds another block with a valid CRC.
+'
+' The block is read into tmpBlockBuffer, so p_source may be tmpBlockBuffer itself: the expected CRC is kept before
+' the read. When the block has taken, tmpBlockBuffer holds what p_source holds. When it has not, tmpBlockBuffer holds
+' the block as read, and a caller whose source was tmpBlockBuffer builds the block again before it programs it again.
+'
+' A write that is refused or does not finish raises fsDeviceFault, and nothing is read back.
+'
+' @param block_address - the block offset within the file system
+' @param p_source - memory location from which to get the data
+' @param cycle_bits - lifeCycle bit-pattern the block will be activated with
+' @returns bTaken - TRUE when the block holds what was sent, FALSE when it does not or a write failed
+
+' Local Variables:
+' @local expectedCrc - the CRC flash_program_block() placed in the source
+
+    bTaken := FALSE
+    flash_program_block(block_address, p_source, cycle_bits)
+    if fsDeviceFault == FALSE                           ' no write failed: read the block back
+        expectedCrc := LONG[p_source + ADDR_DATA_END]
+        flash_read_block_addr(block_address, @tmpBlockBuffer, $000, $FFF)
+        if BYTE[@tmpBlockBuffer].[7..5] == %111 AND LONG[@tmpBlockBuffer + ADDR_DATA_END] == expectedCrc
+            BYTE[@tmpBlockBuffer].[7..5] := cycle_bits  ' the lifecycle the CRC was computed with
+            bTaken := block_crc(@tmpBlockBuffer) == expectedCrc
+
+PRI retry_block_address(failedAddress, spareBlocks, bRetried) : block_address
+' Take another block for a block whose program did not take, and free the block that did not take
+'
+' The block that did not take is inactive on the flash. It stays B_TEMP while the next block is taken, so the
+' allocation passes it over, and is then B_FREE: it is never activated. It is free again once the next block is
+' taken, so that allocation keeps one spare block fewer than the first, and leaves as many free blocks as the first
+' did. The caller had a block and the chip failed it, so a block that does not take a second time, or a retry that
+' finds no block, is a flash failure: fsDeviceFault is raised and the result is E_FLASH_TIMEOUT, not E_DRIVE_FULL.
+' After a write that failed (fsDeviceFault already raised) no block is taken.
+'
+' @param failedAddress - the block offset within the file system of the block that did not take, B_TEMP
+' @param spareBlocks - free blocks the first allocation kept beside its block (0 when none)
+' @param bRetried - TRUE when the block that did not take was already the second block: no block is taken
+' @returns block_address - the address of the block to program again, now B_TEMP, or E_FLASH_TIMEOUT
+
+    block_address := E_FLASH_TIMEOUT
+    if fsDeviceFault == FALSE AND bRetried == FALSE                               ' the first block did not take, and no write failed
+        block_address := next_block_address((spareBlocks - ONE_FREE_BLOCK) #> 0)  ' (may move a block, and alter tmpBlockBuffer and IDToBlock)
+    field[BlockState][failedAddress] := B_FREE                                    ' inactive on the flash: free
+    if block_address < 0                                                          ' no block taken: the flash failed
+        fsDeviceFault := TRUE
+        block_address := E_FLASH_TIMEOUT
+
+PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockAddress, next_cycle_bits, pickAddress, bFull, bFault
 ' Return the address of the next block to which we should write
 '
 ' The block is picked at random from the blocks that are not B_TEMP and not pinned. A B_HEAD/B_BODY block that is
@@ -4470,6 +4620,13 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
 ' blocks can never hold the allocation in a loop; with no free block to take the result is E_DRIVE_FULL, from the
 ' free-block count made before the block is read.
 '
+' The copy is read back before it is activated (program_block_checked()). A copy that did not take is inactive on
+' the flash: it is held B_TEMP while another free block is picked at random, the original is read and checked
+' again, and the copy is programmed there once more; the block that did not take is then B_FREE and is never
+' activated. A second copy that does not take, no other free block, or an original that no longer passes its CRC
+' check is a flash failure: fsDeviceFault is raised and the result is E_FLASH_TIMEOUT. The original stays active
+' until its copy has taken and been activated.
+'
 ' @param spareBlocks - free blocks that must remain once this block is taken (0 when none need to)
 ' @returns block_address - the address of the next block to use, now B_TEMP, or E_DRIVE_FULL if no more than
 ' .. spareBlocks blocks are free, or every block is B_TEMP, or E_FLASH_TIMEOUT if a flash write of a move failed
@@ -4477,9 +4634,9 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
 ' Local Variables:
 ' @local blockFreeCount - the count of free blocks
 ' @local freeBlockAddress - the offset within the file system of the free block
-' @local freeIndex - a counter of free blocks
 ' @local next_cycle_bits - the next lifecycle bits to use for the new block
-' @local pickAddress - the block offset within the file system of the block a try or a scan checks
+' @local pickAddress - the block offset within the file system of the block a try or a scan checks, then of a copy
+' .. that did not take
 ' @local bFull - TRUE when no block can be taken: the result is E_DRIVE_FULL and nothing is changed
 ' @local bFault - TRUE when a flash write of the move failed: the result is E_FLASH_TIMEOUT and no table is changed
 
@@ -4526,11 +4683,7 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
             ' now we are using head or body so we have to move it!
             if block_address == fsTargetBlock                                                       ' a named block stays named until it is moved
                 fsTargetBlock := NOT_ENABLED
-            freeIndex := GETRND() +// blockFreeCount                                                ' randomly pick an B_FREE block to move the B_HEAD/B_BODY block to
-            repeat BLOCKS with freeBlockAddress                                                     ' block is sHEAD/sBODY, must relocate it to an sFREE block
-                ifnot field[BlockState][freeBlockAddress]                                           ' if the block is B_FREE
-                    ifnot freeIndex--
-                        quit
+            freeBlockAddress := random_free_block(blockFreeCount)                                   ' randomly pick an B_FREE block to move the B_HEAD/B_BODY block to
 
             ' evict this block!
             ' debug("* nbaddr() evicting block ", uhex_word(block_address, freeBlockAddress))
@@ -4540,8 +4693,22 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
                 field[BlockState][block_address] := B_TEMP
             else
                 next_cycle_bits := next_active_cycle(LONG[@tmpBlockBuffer].[7..5])                  ' advance its lifecycle
-                flash_program_block(freeBlockAddress, @tmpBlockBuffer, next_cycle_bits)             ' program the B_FREE block with the B_HEAD/B_BODY data
-                flash_activate_block(freeBlockAddress, next_cycle_bits)                             ' activate the B_FREE block, now superior to the original block
+                ifnot program_block_checked(freeBlockAddress, @tmpBlockBuffer, next_cycle_bits)     ' program the B_FREE block with the B_HEAD/B_BODY data and read it back
+                    if fsDeviceFault == FALSE                                                       ' ..the copy did not take: copy once more, to another free block
+                        pickAddress := freeBlockAddress                                             ' ....the copy that did not take: passed over, then free
+                        field[BlockState][pickAddress] := B_TEMP
+                        if blockFreeCount > ONE_FREE_BLOCK                                          ' ....another free block is left
+                            freeBlockAddress := random_free_block(blockFreeCount - ONE_FREE_BLOCK)
+                            flash_read_block_addr(block_address, @tmpBlockBuffer, $000, $FFF)       ' ....the read-back replaced the data: read the original again, still active
+                            if block_crc_ok(@tmpBlockBuffer)
+                                ifnot program_block_checked(freeBlockAddress, @tmpBlockBuffer, next_cycle_bits)
+                                    fsDeviceFault := TRUE                                           ' ....the second copy did not take either
+                            else
+                                fsDeviceFault := TRUE                                               ' ....the original no longer reads as it did
+                        else
+                            fsDeviceFault := TRUE                                                   ' ....no other free block
+                        field[BlockState][pickAddress] := B_FREE
+                flash_activate_block(freeBlockAddress, next_cycle_bits)                             ' activate the B_FREE block, now superior to the original block (refused after a failure)
                 flash_cancel_block(block_address)                                                   ' cancel the original block to complete the move
 
                 if fsDeviceFault                                                                    ' the flash failed: no table is changed, the move is left as a power loss leaves it
@@ -4888,22 +5055,6 @@ PRI flash_read_block_addr(block_address, p_buffer, firstByte, lastByte)
 
     flash_command($03 | (FIRST_BLOCK + block_address) << 20 | firstByte << 8, 4)  ' read 4KB block
     flash_receive(p_buffer, lastByte - firstByte + 1)                             ' receive block data
-
-PRI flash_activate_updated_block(block_address, pBuff) | nextCycleBits
-' Write block in memory at block_address to physical block with updated life-cycle bits
-'
-' @param block_address - the block offset within the file system
-' @param pBuff - memory location from which to get the data
-
-' Local Variables:
-' @local nextCycleBits - updated lifeCycle bit-pattern to place into block
-
-    if showRTdebug
-        DEBUG("* program_updated_block() ", uhex_word(block_address))
-
-    nextCycleBits := next_active_cycle(LONG[pBuff].[7..5])                      ' get next cycle
-    flash_program_block(block_address, pBuff, nextCycleBits)                    ' program new block to replace old block
-    flash_activate_block(block_address, nextCycleBits)                          ' activate new block
 
 PRI flash_program_block(block_address, p_buffer, cycle_bits) | pageIndex
 ' Write block in memory at block_address to physical block

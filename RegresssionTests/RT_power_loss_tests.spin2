@@ -56,8 +56,13 @@
   is not mounted, where a block program below the filesystem is then refused and counted and a block
   program of a free block inside it is refused by the fault and leaves the block as it was, refuse a
   block program below the filesystem while it is mounted, give the raw block methods addresses just
-  outside the filesystem, and make a file with create_file() while one free block is named.  Every
-  group runs on this one cog, so no other cog calls the filesystem while a countdown is armed.
+  outside the filesystem, and make a file with create_file() while one free block is named.  Four
+  groups hold a page of a block program with TEST_holdWrites(), so that the block reads back wrong:
+  the new head of a "w" close(), the one block of a create_file() and the copy a block move makes are
+  each programmed again in another block, the block that did not take left part written and free;
+  and with both copies of the close()'s head held, the close() fails with E_FLASH_TIMEOUT and the old
+  file stays.  Every group runs on this one cog, so no other cog calls the filesystem while a
+  countdown or a hold is armed.
 }
 
 CON
@@ -236,13 +241,21 @@ CON ' ---- Held Writes ----
 
     ' The lifecycle writes of a close(), counted from 1 from the arming of TEST_holdWrites(). A held write sends nothing to the
     ' chip, so no flash wait is faulted and none leaves the chip busy.
-    FIRST_LIFECYCLE_WRITE  = 1                                      ' the head's activation: a new one-block file's close() makes no lifecycle write before it; or the activation of a copy that a move makes
-    MOVE_CANCEL_WRITE      = 2                                      ' the cancel of the block a move copied: the copy's activation is write 1
-    ONE_WRITE_HELD         = 1                                      ' writes held: the activation's program, which is then sent again
-    TWO_WRITES_HELD        = 2                                      ' writes held: the activation's program and the one it is sent again as
-    THREE_WRITES_HELD      = 3                                      ' writes held: a cancel's program, its resend and its erase
-    HELD_BYTES             = SMALL_BYTES                            ' bytes of the file the held activation commits
+    FIRST_LIFECYCLE_WRITE  = 1                                                  ' the head's activation: a new one-block file's close() makes no lifecycle write before it; or the activation of a copy that a move makes
+    MOVE_CANCEL_WRITE      = 2                                                  ' the cancel of the block a move copied: the copy's activation is write 1
+    ONE_WRITE_HELD         = 1                                                  ' writes held: the activation's program, which is then sent again
+    TWO_WRITES_HELD        = 2                                                  ' writes held: the activation's program and the one it is sent again as
+    THREE_WRITES_HELD      = 3                                                  ' writes held: a cancel's program, its resend and its erase
+    HELD_BYTES             = SMALL_BYTES                                        ' bytes of the file the held activation commits
     HELD_SEED              = $39
+
+    ' The block writes of a call, counted from 1 from the arming of TEST_holdWrites(): each block it programs is an erase,
+    ' then its sixteen pages. A held erase or page 0 of a block already erased leaves it as it was, so the first page held
+    ' is page 1
+    HELD_PAGE_WRITE        = 3                                                  ' page 1 of the first block the call programs
+    SECOND_PAGE_WRITE      = WAITS_PER_PROGRAM + HELD_PAGE_WRITE                ' page 1 of the second block: the copy programmed again
+    BOTH_BLOCKS_HELD       = SECOND_PAGE_WRITE - HELD_PAGE_WRITE + 1            ' writes held: page 1 of the first block through page 1 of the second
+    CHECKED_FILL           = $5A                                                ' fill value of the file create_file() makes with a page held
 #endif
 
 DAT  ' ---- Names ----
@@ -254,6 +267,7 @@ movedName       BYTE    "pl_moved.bin", 0                           ' the file m
 secondName      BYTE    "pl_second.bin", 0                          ' a two-block file open for reading at each fault
 writerName      BYTE    "pl_writer.bin", 0                          ' the file the writer has open at each fault
 heldName        BYTE    "pl_held.bin", 0                            ' the new file whose activation's first program is held
+checkedName     BYTE    "pl_checked.bin", 0                         ' the new file create_file() makes with a page of its block held
 
 DAT  ' ---- Group State ----
 
@@ -337,6 +351,10 @@ PUB go() | status, pFailedCall, caseIdx, bFormatted
         testHeldActivation()
         testHeldMoveCancel()
         testRefusedActivation()
+        testHeldPageCommit()
+        testHeldPageCreate()
+        testHeldPageMove()
+        testHeldPageTwice()
 #endif
         testUnmountedFault()
         DEBUG("* The next calls give the raw block methods addresses outside the filesystem")
@@ -1125,7 +1143,7 @@ PRI testHeldActivation() | handle, bWritten, armStatus, closeStatus, errCode, bA
             closeStatus := audit.closeFile(handle, TRUE)
             errCode := audit.callError()
             bArmed := flash.TEST_writeHoldArmed()
-            disarmStatus := flash.TEST_holdWrites(flash.TEST_HOLD_OFF, flash.WR_KIND_LIFECYCLE, ONE_WRITE_HELD)
+            disarmStatus := flash.TEST_holdWrites(flash.WR_KIND_LIFECYCLE, flash.TEST_HOLD_OFF, ONE_WRITE_HELD)
             audit.expectNewFile(@heldName, HELD_SEED, HELD_BYTES)
             utils.evaluateSubValue(bWritten, @"the bytes were written", TRUE)
             utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
@@ -1186,6 +1204,246 @@ PRI testRefusedActivation()
     repairStep()
     groupEndStep()
 
+PRI testHeldPageCommit() | headAddr, takenFirst, takenSecond, nameStatus, armStatus, closeStatus, errCode, bArmed, disarmStatus, readStatus
+' A "w" close() over a one-block file, its old head named, with page 1 of the new head's block held: the block reads back wrong, so close() programs the head again from its buffer in the next free block, activates it and returns SUCCESS. The block that did not take is left part written and free, audited, and the old head stays the file until the new one is active.
+
+' The writer's handle has pinned the old head, so the allocation takes the highest free block below it, and the retry, with that block still B_TEMP, the next free block below that: both are known before the call. close() programs the head before any other block write, so its erase is block write 1 and its page 1 block write 3.
+
+' Local Variables:
+' @local headAddr - the writer's old head, the block named
+' @local takenFirst - the free block the head is programmed in first
+' @local takenSecond - the free block it is programmed in again
+' @local nameStatus - what naming the block returned
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local closeStatus - what close() returned
+' @local errCode - error() after the close
+' @local bArmed - TRUE while the hold still had writes to hold after the close
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+' @local readStatus - what close() of the second file returned
+
+    utils.startTestGroup(@"w over a file, its old head named: page 1 of the new head held in close(), the head programmed again")
+    writerSetupStep(PATH_W_PINNED)
+    utils.startTest(@"close() with page 1 of the new head held returns SUCCESS, the head in the next free block and the block that did not take part written, audited")
+    utils.evaluateSubValue(bSetUp, @"the writer was set up", TRUE)
+    if bSetUp
+        headAddr := audit.fileBlock(@writerName, HEAD_PLACE)
+        takenFirst := audit.pickTableFreeFrom(headAddr)
+        takenSecond := audit.pickTableFreeFrom(takenFirst - 1)
+        utils.evaluateSubValue(takenFirst >= 0 and takenSecond >= 0, @"two free blocks below the old head", TRUE)
+        audit.auditBegin()
+        nameStatus := audit.steerTo(headAddr)
+        armStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, HELD_PAGE_WRITE, ONE_WRITE_HELD)
+        closeStatus := flash.close(writerHndl)
+        errCode := flash.error()
+        bArmed := flash.TEST_writeHoldArmed()
+        disarmStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, flash.TEST_HOLD_OFF, ONE_WRITE_HELD)
+        audit.unsteer()
+        DEBUG("  old head ", uhex_word_(headAddr), " named; first block ", uhex_word_(takenFirst), ", second ", uhex_word_(takenSecond))
+        audit.expectFileReplaced(@writerName, newSeed, newLength)
+        audit.expectPartWritten(takenFirst)
+        utils.evaluateSubStatus(nameStatus, @"name the old head", flash.SUCCESS)
+        utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+        utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+        utils.evaluateSubStatus(closeStatus, @"close() with page 1 of the new head held", flash.SUCCESS)
+        utils.evaluateSubStatus(errCode, @"error() after the close()", flash.SUCCESS)
+        utils.evaluateSubValue(bArmed, @"the hold ran out: page 1 was held", FALSE)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file replaced and the block that did not take part written, exactly and only", TRUE)
+        utils.evaluateSubValue(audit.fileBlock(@writerName, HEAD_PLACE), @"the new head is in the second free block", takenSecond)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(takenFirst), @"the driver holds the block that did not take free", flash.B_FREE)
+    else
+        audit.auditForget()
+    readStatus := flash.close(secondHndl)
+    utils.evaluateSubStatus(readStatus, @"close() of the second file", flash.SUCCESS)
+    groupEndStep()
+
+PRI testHeldPageCreate() | nameStatus, armStatus, createStatus, errCode, bArmed, disarmStatus, headAddr
+' create_file() of a one-block file with one free block named and page 1 of its block held: the block reads back wrong, so create_file() builds it again and programs it in another block, and returns SUCCESS. The block that did not take is left part written and free, audited.
+
+' The named block is B_TEMP while the retry allocates, so the retry picks at random; the flash holds no active block, so no pick moves one. create_file() programs its one block before any other block write, so page 1 is block write 3, and the fill value makes it a page that is not erased.
+
+' Local Variables:
+' @local nameStatus - what naming the block returned
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local createStatus - what create_file() returned
+' @local errCode - error() after it
+' @local bArmed - TRUE while the hold still had writes to hold after the call
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+' @local headAddr - the new file's head
+
+    utils.startTestGroup(@"create_file() with page 1 of its block held: the block built again and programmed in another block")
+    utils.startTest(@"create_file() of a one-block file, one free block named and page 1 held, returns SUCCESS and the block that did not take is part written, audited")
+    if countedFormat()
+        namedAddr := audit.pickTableFree()
+        audit.auditBegin()
+        nameStatus := audit.steerTo(namedAddr)
+        armStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, HELD_PAGE_WRITE, ONE_WRITE_HELD)
+        createStatus := flash.create_file(@checkedName, CHECKED_FILL, HELD_BYTES)
+        errCode := flash.error()
+        bArmed := flash.TEST_writeHoldArmed()
+        disarmStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, flash.TEST_HOLD_OFF, ONE_WRITE_HELD)
+        audit.unsteer()
+        audit.expectRunFill(FILE_START, HELD_BYTES, CHECKED_FILL)
+        audit.expectNewFile(@checkedName, CHECKED_FILL, HELD_BYTES)
+        audit.expectPartWritten(namedAddr)
+        utils.evaluateSubStatus(nameStatus, @"name a free block", flash.SUCCESS)
+        utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+        utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+        utils.evaluateSubStatus(createStatus, @"create_file() with page 1 of its block held", flash.SUCCESS)
+        utils.evaluateSubStatus(errCode, @"error() after create_file()", flash.SUCCESS)
+        utils.evaluateSubValue(bArmed, @"the hold ran out: page 1 was held", FALSE)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the new file and the block that did not take part written, exactly and only", TRUE)
+        headAddr := audit.fileBlock(@checkedName, HEAD_PLACE)
+        DEBUG("  block ", uhex_word_(namedAddr), " named; the head is in ", sdec_(headAddr))
+        utils.evaluateSubValue(headAddr >= 0 and headAddr <> namedAddr, @"the head is in another block than the one named", TRUE)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(namedAddr), @"the driver holds the block that did not take free", flash.B_FREE)
+    groupEndStep()
+
+PRI testHeldPageMove() | secondHead, markLong, failedAddr, foundCnt, failCnt, nameStatus, armStatus, createStatus, errCode, bArmed, disarmStatus
+' create_file() whose allocation names the second file's head, which it moves first, with page 1 of the move's copy held: the copy reads back wrong, so the move reads the head again and programs the copy in another free block, then activates it and cancels the head, which stays active until then. create_file() returns SUCCESS and writes its block where the head was. The copy that did not take is left part written and free, audited.
+
+' The move picks its free blocks at random, so the copy that did not take is found after the call, read raw: the one block whose first long is the head's with the inactive lifecycle, which no block holds before the call. The move programs its copy before create_file() programs anything, so the copy's erase is block write 1 and its page 1 block write 3.
+
+' Local Variables:
+' @local secondHead - the second file's head, the block named
+' @local markLong - its first long with the inactive lifecycle: what page 0 of a copy not yet activated holds
+' @local failedAddr - the block found holding it
+' @local foundCnt - the blocks found holding it
+' @local failCnt - the raw reads refused in the search
+' @local nameStatus - what naming the block returned
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local createStatus - what create_file() returned
+' @local errCode - error() after it
+' @local bArmed - TRUE while the hold still had writes to hold after the call
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+
+    utils.startTestGroup(@"create_file() moving a block, with page 1 of the move's copy held: the copy programmed again in another block")
+    utils.startTest(@"set up: write the second file, audited")
+    bSetUp := countedFormat()
+    bSetUp := countedWrite(@secondName, TWO_BLOCK_BYTES, SECOND_SEED) and bSetUp
+    utils.startTest(@"create_file() naming the second file's head, page 1 of the move's copy held, returns SUCCESS and the copy that did not take is part written, audited")
+    utils.evaluateSubValue(bSetUp, @"the second file was written", TRUE)
+    if bSetUp
+        secondHead := audit.fileBlock(@secondName, HEAD_PLACE)
+        markLong := audit.rawFirstLong(secondHead) | audit.FORMAT_LIFE_BYTE_MASK
+        failedAddr, foundCnt, failCnt := findFirstLong(markLong)
+        utils.evaluateSubValue(foundCnt, @"blocks holding the head's first long, inactive, before the call", NO_BLOCKS)
+        utils.evaluateSubValue(failCnt, @"raw reads refused in the search before the call", NO_ERRORS)
+        audit.auditBegin()
+        nameStatus := audit.steerTo(secondHead)
+        armStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, HELD_PAGE_WRITE, ONE_WRITE_HELD)
+        createStatus := flash.create_file(@checkedName, CHECKED_FILL, HELD_BYTES)
+        errCode := flash.error()
+        bArmed := flash.TEST_writeHoldArmed()
+        disarmStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, flash.TEST_HOLD_OFF, ONE_WRITE_HELD)
+        audit.unsteer()
+        failedAddr, foundCnt, failCnt := findFirstLong(markLong)
+        DEBUG("  head ", uhex_word_(secondHead), " named; the copy that did not take is in ", sdec_(failedAddr))
+        audit.expectRunFill(FILE_START, HELD_BYTES, CHECKED_FILL)
+        audit.expectNewFile(@checkedName, CHECKED_FILL, HELD_BYTES)
+        audit.expectFileUnchanged(@secondName)
+        audit.expectMoved(ONE_MOVE)
+        audit.expectPartWritten(failedAddr)
+        utils.evaluateSubValue(foundCnt, @"blocks holding the head's first long, inactive, after the call: the copy that did not take", ONE_BLOCK)
+        utils.evaluateSubValue(failCnt, @"raw reads refused in the search after the call", NO_ERRORS)
+        utils.evaluateSubStatus(nameStatus, @"name the second file's head", flash.SUCCESS)
+        utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+        utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+        utils.evaluateSubStatus(createStatus, @"create_file() with page 1 of the move's copy held", flash.SUCCESS)
+        utils.evaluateSubStatus(errCode, @"error() after create_file()", flash.SUCCESS)
+        utils.evaluateSubValue(bArmed, @"the hold ran out: page 1 was held", FALSE)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the new file, the head moved once and the copy that did not take part written, exactly and only", TRUE)
+        utils.evaluateSubValue(audit.fileBlock(@checkedName, HEAD_PLACE), @"the new file's head is where the second file's head was", secondHead)
+        utils.evaluateSubValue(flash.TEST_blockStateOf(failedAddr), @"the driver holds the copy that did not take free", flash.B_FREE)
+    groupEndStep()
+
+PRI testHeldPageTwice() | headAddr, takenFirst, takenSecond, eraseStatus, nameStatus, armStatus, closeStatus, errCode, bArmed, disarmStatus, nextStatus
+' A "w" close() over a one-block file, its old head named, with page 1 of the new head's block held, and then the erase, page 0 and page 1 of the block it is programmed again in: neither copy takes, so close() returns E_FLASH_TIMEOUT and the filesystem unmounts. The old head stays the file, both blocks are left part written and free, audited across the fault, and the recovering mount() changes nothing.
+
+' Both blocks are known before the call, as in testHeldPageCommit(). The second block's erase is held, so that block is erased raw first: the pages programmed over it then leave it part written, whatever it held.
+
+' Local Variables:
+' @local headAddr - the writer's old head, the block named
+' @local takenFirst - the free block the head is programmed in first
+' @local takenSecond - the free block it is programmed in again
+' @local eraseStatus - what the raw erase of the second block returned
+' @local nameStatus - what naming the block returned
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local closeStatus - what close() returned
+' @local errCode - error() after the close
+' @local bArmed - TRUE while the hold still had writes to hold after the close
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+' @local nextStatus - what close() of the second file returned after the fault
+
+    utils.startTestGroup(@"w over a file, its old head named: both copies of the new head held in close(), the old head stays the file")
+    writerSetupStep(PATH_W_PINNED)
+    bFaultGroup := FALSE                                ' the audit of the faulted call proves what it changed
+    utils.startTest(@"close() with both copies of the new head held returns E_FLASH_TIMEOUT and unmounts; the old head stays the file and both blocks are part written, audited")
+    bPlanted := FALSE
+    utils.evaluateSubValue(bSetUp, @"the writer was set up", TRUE)
+    if bSetUp
+        headAddr := audit.fileBlock(@writerName, HEAD_PLACE)
+        takenFirst := audit.pickTableFreeFrom(headAddr)
+        takenSecond := audit.pickTableFreeFrom(takenFirst - 1)
+        utils.evaluateSubValue(takenFirst >= 0 and takenSecond >= 0, @"two free blocks below the old head", TRUE)
+        audit.imageErased()
+        eraseStatus := flash.raw_write_block(takenSecond, pPlant)
+        utils.evaluateSubStatus(eraseStatus, @"erase the second block raw", flash.SUCCESS)
+        audit.auditForget()                             ' the raw erase changed the flash outside any audit
+        audit.auditBegin()
+        nameStatus := audit.steerTo(headAddr)
+        armStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, HELD_PAGE_WRITE, BOTH_BLOCKS_HELD)
+        closeStatus := flash.close(writerHndl)          ' neither copy takes: the device fault unmounts the filesystem
+        errCode := flash.error()
+        bArmed := flash.TEST_writeHoldArmed()
+        disarmStatus := flash.TEST_holdWrites(flash.WR_KIND_BLOCK, flash.TEST_HOLD_OFF, BOTH_BLOCKS_HELD)
+        audit.unsteer()
+        nextStatus := flash.close(secondHndl)           ' the fault freed every handle
+        DEBUG("  old head ", uhex_word_(headAddr), " named; first block ", uhex_word_(takenFirst), ", second ", uhex_word_(takenSecond))
+        audit.expectPartWritten(takenFirst)
+        audit.expectPartWritten(takenSecond)
+        audit.expectFileUnchanged(@writerName)
+        utils.evaluateSubStatus(nameStatus, @"name the old head", flash.SUCCESS)
+        utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+        utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+        utils.evaluateSubStatus(closeStatus, @"close() with both copies held", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubStatus(errCode, @"error() after the close()", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubValue(bArmed, @"the hold ran out: every write of the run was held", FALSE)
+        utils.evaluateSubStatus(nextStatus, @"close() of the second file after the fault", flash.E_NOT_MOUNTED)
+        utils.evaluateSubValue(flash.mounted(), @"the filesystem is not mounted", FALSE)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): both blocks part written, the file as it was, exactly and only", TRUE)
+        bPlanted := closeStatus == flash.E_FLASH_TIMEOUT
+    else
+        audit.auditForget()
+    audit.beginExpect(TRUE, flash.SUCCESS)              ' a part-written block is free: nothing to repair
+    forkAddr := NO_BLOCK
+    keepFault(OUT_OLD)
+    reportStep()
+    repairStep()
+    groupEndStep()
+
+PRI findFirstLong(firstLong) : blockAddr, foundCnt, failCnt | scanAddr, readLong
+' Find, read raw, the blocks whose first long is the one given.
+
+' @param firstLong - the long
+' @returns blockAddr - the last block found holding it, or NO_BLOCK
+' @returns foundCnt - the blocks found holding it
+' @returns failCnt - the raw reads refused
+
+' Local Variables:
+' @local scanAddr - the block read
+' @local readLong - its first long
+
+    blockAddr := NO_BLOCK
+    foundCnt := 0
+    failCnt := 0
+    scanAddr := -1
+    repeat while ++scanAddr < flash.BLOCKS
+        if flash.raw_read_longs(scanAddr, FIRST_LONG_OFFSET, @readLong, ONE_LONG) <> flash.SUCCESS
+            failCnt++
+        elseif readLong == firstLong
+            blockAddr := scanAddr
+            foundCnt++
+
 PRI heldInjectStep(writeNumber, holdCount, bAudited) | nameStatus, armStatus, faultStatus, errCode, nextStatus, bArmed, disarmStatus
 ' Record the flash, name the block the faulted call allocates, hold lifecycle writes, make the call, disarm, and check the call and the next one, as one test. A held write sends nothing, so no flash wait is faulted and none leaves the chip busy: nothing waits for the chip to settle.
 
@@ -1217,7 +1475,7 @@ PRI heldInjectStep(writeNumber, holdCount, bAudited) | nameStatus, armStatus, fa
         faultStatus := faultedCall()                    ' the held writes send nothing, and the call stops where the last of them does not take
         errCode := flash.error()
         bArmed := flash.TEST_writeHoldArmed()
-        disarmStatus := flash.TEST_holdWrites(flash.TEST_HOLD_OFF, flash.WR_KIND_LIFECYCLE, holdCount)
+        disarmStatus := flash.TEST_holdWrites(flash.WR_KIND_LIFECYCLE, flash.TEST_HOLD_OFF, holdCount)
         audit.unsteer()
         nextStatus := flash.close(writerHndl)           ' the fault unmounted the filesystem and freed every handle
         DEBUG("  block ", uhex_word_(namedAddr), " named, lifecycle write ", udec_(writeNumber), " held ", udec_(holdCount), " times")
