@@ -63,7 +63,7 @@ Additional pages:
 | Mount, unmount, format, `stats()` | the driver's | the driver's: the object has none |
 | `error()` | the driver's | the object's, kept for each cog |
 
-The object's version is the constant `OBJECT_VERSION`, 2_02_00 (2.2.0). The driver's `version()` returns 220.
+The object's version is the constant `OBJECT_VERSION`, 2_02_01 (2.2.1). The driver's `version()` returns 221.
 
 ## Adding the object
 

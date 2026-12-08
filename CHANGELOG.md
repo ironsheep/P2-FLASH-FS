@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.2.1 (unreleased)
+
+Every block the driver writes is checked before it is used, and `mount()` reports copies of a block it cannot order.
+
+### Improvements
+
+- Each block written is read back and checked against its CRC before the file uses it. A block that does not match is written again to another block
+- A lifecycle write that does not take is sent again, and then reported as `E_FLASH_TIMEOUT`. `E_FLASH_TIMEOUT` now means a write that did not finish or did not take
+
+### Bug Fixes
+
+- `mount()` returns `E_BAD_BLOCKS_REMOVED` for three copies of one block, or two copies it cannot order; it returned `SUCCESS`. `can_mount()` answers `FALSE` for such a flash
+- A block that an open file has in use is no longer moved to level wear while the file is open
+
 ## v2.2.0 (2026-12-07)
 
 Folders over the flash, and an audit and an FSCK for a damaged flash.

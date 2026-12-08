@@ -1,5 +1,5 @@
 flash_fs_folders - the Flash FS driver, the folder object and its demo
-Release v2.2.0
+Release v2.2.1
 
 The flash filesystem for the 16 MB flash chip on the Parallax Propeller 2 [P2 or
 P2X8C4M64P], on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB). Both modules
@@ -13,7 +13,7 @@ Files:
   flash_fs_folders.spin2        the folder object
   flash_fs_folders.txt          the folder object's interface: every method, constant
                                 and error code
-  flash_fs.spin2                the Flash FS driver, version 2.2.0
+  flash_fs.spin2                the Flash FS driver, version 2.2.1
   flash_fs.txt                  the driver's interface
   flash_fs_audit.spin2          the audit: reads every block and reports what the flash holds
                                 and any rule it breaks, never writes

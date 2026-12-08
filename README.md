@@ -8,15 +8,12 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 **Latest Changes**
 
 ```text
-v2.2.0 (2026-12-07)
-- New: the folder object, flash_fs_folders.spin2, and its demo, flash_fs_folders_demo.spin2
-- New: flash_fs_folders.zip, a second release zip, which holds the driver, the folder object and its demo
-- New: sync() and abandon() in the driver
-- New: flash_fs_audit.spin2, which reports what a flash holds and every format rule it breaks without writing, and flash_fs_fsck.spin2, which repairs a flash and keeps every file it can save
-- New: raw_read_block(), raw_read_longs(), raw_write_block() and raw_clear_bits(), built into the driver only when FLASH_FS_INCLUDE_TEST is defined
-- BREAKING: a name is a file or a folder, never both; a call that would make it both returns E_NOT_A_DIR or E_NOT_A_FILE
-- Fixed: a damaged block is never copied or rewritten; the call returns E_BAD_BLOCK
-- Upgrading from v2.1? See MIGRATING.md
+v2.2.1 (unreleased)
+- Improved: every block written is read back and checked before the file uses it
+- Improved: a lifecycle write that does not take is sent again, then reported as E_FLASH_TIMEOUT
+- Fixed: mount() returns E_BAD_BLOCKS_REMOVED for copies of a block it cannot order
+- Fixed: a block an open file has in use is no longer moved to level wear
+- Upgrading from an earlier release? See MIGRATING.md
 ```
 
 ## Table of Contents

@@ -40,7 +40,7 @@ A program that uses no `/` in its names needs no change for item 1, and neither 
 4. **A cog that uses the file system is stopped or restarted only between its calls.** Stopping a cog frees the lock it holds, and a call cut off part-way leaves the driver's tables half changed. [Multi-cog use](USING.md#multi-cog-use) states the rule.
 5. **The folder object is new.** [Folders](FOLDERS.md) covers it. To add folders, declare the object beside the driver with matching overrides, so that the compiler builds one driver: [Adding the object](FOLDERS.md#adding-the-object) shows how, and [Migrating from flash_fs alone](FOLDERS.md#migrating-from-flash_fs-alone) says which calls move to the object.
 6. **Reads cost a little more.** Every call that loads a whole block of a file now checks the block's CRC, which adds about 205 µs for each block loaded at a 320 MHz system clock. [SPI Performance](DOCs/SPI-PERFORMANCE-ANALYSIS.md) has the read timings.
-7. **`version()` returns 220.** It returned 210 in v2.1.
+7. **`version()` returns 221.** It returned 220 in v2.2.0 and 210 in v2.1.
 8. **The documents now state a system clock of up to 320 MHz.** The v2.1 documents said the SPI timing holds up to 350 MHz. 320 MHz is the clock the driver is regression-tested at.
 
 ## Migration from v2.0 to v2.1
@@ -196,7 +196,7 @@ Each call the dual driver offered for the flash goes to the call below. A call o
 | `mount`, `unmount`, `mounted`, `format`, `serial_number`, `stats`, `version` | `flash.mount()` and the same names on the driver |
 | `canMount` | `flash.can_mount()` |
 | `freeSpace` | The second result of `flash.stats()`, `free_blocks`, which counts 4 KB blocks |
-| `versionStr` | `flash.version()` returns the number: 220 is 2.2.0 |
+| `versionStr` | `flash.version()` returns the number: 221 is 2.2.1 |
 | `init`, `stop` | None. `flash.mount()` creates the driver's lock, and no cog is started. `flash.unmount()` is what `stop()` did |
 | `open`, `open_circular`, `create_file`, `exists`, `file_size`, `file_size_unused`, `rename`, `moveFile`, `copyFile` | The same names on `dfs` |
 | `deleteFile` | `dfs.deleteFile()` |
