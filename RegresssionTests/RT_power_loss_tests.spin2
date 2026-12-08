@@ -218,6 +218,20 @@ CON ' ---- Fault Injection ----
     ONE_MOVE            = 1
     NO_MOVES            = 0
 
+#ifndef RT_DRIVER_V220
+CON ' ---- Held Writes ----
+
+    ' The lifecycle writes of a close(), counted from 1 from the arming of TEST_holdWrites(). A held write sends nothing to the
+    ' chip, so no flash wait is faulted and none leaves the chip busy.
+    FIRST_LIFECYCLE_WRITE  = 1                                      ' the head's activation: a new one-block file's close() makes no lifecycle write before it; or the activation of a copy that a move makes
+    MOVE_CANCEL_WRITE      = 2                                      ' the cancel of the block a move copied: the copy's activation is write 1
+    ONE_WRITE_HELD         = 1                                      ' writes held: the activation's program, which is then sent again
+    TWO_WRITES_HELD        = 2                                      ' writes held: the activation's program and the one it is sent again as
+    THREE_WRITES_HELD      = 3                                      ' writes held: a cancel's program, its resend and its erase
+    HELD_BYTES             = SMALL_BYTES                            ' bytes of the file the held activation commits
+    HELD_SEED              = $39
+#endif
+
 DAT  ' ---- Names ----
 
 keepName        BYTE    "pl_keep.bin", 0                            ' a two-block file no planted case touches
@@ -226,6 +240,7 @@ smallName       BYTE    "pl_small.bin", 0                           ' a one-bloc
 movedName       BYTE    "pl_moved.bin", 0                           ' the file made with create_file() while a block is named
 secondName      BYTE    "pl_second.bin", 0                          ' a two-block file open for reading at each fault
 writerName      BYTE    "pl_writer.bin", 0                          ' the file the writer has open at each fault
+heldName        BYTE    "pl_held.bin", 0                            ' the new file whose activation's first program is held
 
 DAT  ' ---- Group State ----
 
@@ -304,6 +319,11 @@ PUB go() | status, pFailedCall, caseIdx, bFormatted
         testMovedNewHead()
         testFaults()
         testRecoveryFaults()
+#ifndef RT_DRIVER_V220
+        testHeldActivation()
+        testHeldMoveCancel()
+        testRefusedActivation()
+#endif
         testUnmountedFault()
         DEBUG("* The next calls give the raw block methods addresses outside the filesystem")
         testRawRefusals()
@@ -1021,6 +1041,144 @@ PRI recoveryGroup(pTitle, recoveryWait, retryStatus) | mountStatus, errCode, ret
         checkKeptData()
     audit.auditForget()
     groupEndStep()
+
+#ifndef RT_DRIVER_V220
+PRI testHeldActivation() | handle, bWritten, armStatus, closeStatus, errCode, bArmed, disarmStatus, headAddr
+' A new one-block file's close() with the first program of the head's activation held: the program sent again takes, close() returns SUCCESS, and the head reads active with the lifecycle the activation asks for.
+
+' The bytes stay in the head's buffer until close(), which programs the block, a write of the other kind, and then activates it: the activation's program is the first lifecycle write after the hold is armed, and a run of one holds it alone. A held write sends no write enable and no program, so the audit's journal holds only the commands that reached the chip.
+
+' Local Variables:
+' @local handle - what open() returned
+' @local bWritten - TRUE when the bytes were written
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local closeStatus - what close() returned
+' @local errCode - error() after the close
+' @local bArmed - TRUE while the hold still had writes to hold after the close
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+' @local headAddr - the file's head
+
+    utils.startTestGroup(@"w new file: the first program of the head's activation held in close(), and sent again")
+    utils.startTest(@"close() with the activation's first program held returns SUCCESS, and the new file is whole, audited")
+    if countedFormat()
+        audit.auditBegin()
+        handle := flash.open(@heldName, flash.FILEMODE_WRITE)
+        utils.evaluateSubValue(audit.isUsableHandle(handle), @"the file is open for writing", TRUE)
+        if audit.isUsableHandle(handle)
+            bWritten := audit.writePattern(handle, FILE_START, HELD_BYTES, HELD_SEED, FALSE)
+            armStatus := flash.TEST_holdWrites(flash.WR_KIND_LIFECYCLE, FIRST_LIFECYCLE_WRITE, ONE_WRITE_HELD)
+            closeStatus := audit.closeFile(handle, TRUE)
+            errCode := audit.callError()
+            bArmed := flash.TEST_writeHoldArmed()
+            disarmStatus := flash.TEST_holdWrites(flash.TEST_HOLD_OFF, flash.WR_KIND_LIFECYCLE, ONE_WRITE_HELD)
+            audit.expectNewFile(@heldName, HELD_SEED, HELD_BYTES)
+            utils.evaluateSubValue(bWritten, @"the bytes were written", TRUE)
+            utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+            utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+            utils.evaluateSubStatus(closeStatus, @"close() with the activation's first program held", flash.SUCCESS)
+            utils.evaluateSubStatus(errCode, @"error() after the close()", flash.SUCCESS)
+            utils.evaluateSubValue(bArmed, @"the hold ran out: the first program was held", FALSE)
+            utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the new file, exactly and only, with no command in the journal for the held program", TRUE)
+            utils.evaluateSubValue(flash.mounted(), @"mounted() after the close()", TRUE)
+            headAddr := audit.fileBlock(@heldName, HEAD_PLACE)
+            utils.evaluateSubValue(audit.formatLife(audit.rawFirstLong(headAddr)), @"the head reads the first active lifecycle: the program sent again took", audit.FORMAT_LIFE_FIRST)
+        else
+            audit.auditForget()
+    groupEndStep()
+
+PRI testHeldMoveCancel()
+' A "w" close() whose allocation moves a block: the cancel of the block the move copied has its program, the program sent again and its erase all held. The close() returns E_FLASH_TIMEOUT and the filesystem unmounts, the original reads active beside its copy, which is a duplicate ID one generation on, and the recovering mount() cancels the original.
+
+' The close() makes the move before it writes anything else: the copy's activation is the first lifecycle write, so the cancel's program is the second, and a run of three holds it, its resend and its erase. The block programs of the move are a write of the other kind, and are sent.
+
+    utils.startTestGroup(@"w new file: the cancel of a block move refused three times in close(), a duplicate ID left")
+    writerSetupStep(PATH_W_MOVE)
+    heldInjectStep(MOVE_CANCEL_WRITE, THREE_WRITES_HELD, FALSE)
+    utils.startTest(@"the original of the move reads active: its cancel, its resend and its erase were never sent")
+    utils.evaluateSubValue(bPlanted, @"the call was faulted", TRUE)
+    utils.evaluateSubValue(rawState(namedAddr), @"the block the move copied reads active", RAW_ACTIVE)
+    audit.beginExpect(FALSE, flash.SUCCESS)             ' the pair is a duplicate ID alone: mount() keeps the copy and reports nothing removed
+    forkAddr := NO_BLOCK
+    addAt(fsck.V3_TWO_GENERATIONS, AT_NAMED)            ' the original, the older of the pair
+    keepFault(OUT_GONE)
+    reportStep()
+    repairStep()
+    groupEndStep()
+
+PRI testRefusedActivation()
+' An "a" close() whose activation of the new copy has its program and the program sent again held: the activation does not take, so close() returns E_FLASH_TIMEOUT before it cancels the old copy. The old copy stays the file, the new copy stays an inactive leftover of it, the call is audited with that leftover declared, and the recovering mount() leaves both as they are.
+
+' close() programs the new copy, a write of the other kind, then activates it: the activation's program is the first lifecycle write after the hold is armed, and a run of two holds it and its resend. The old copy's cancel is after it and is never reached.
+
+    utils.startTestGroup(@"a: the activation of the new copy refused in close(), the old copy stays the file")
+    writerSetupStep(PATH_APPEND)
+    heldInjectStep(FIRST_LIFECYCLE_WRITE, TWO_WRITES_HELD, TRUE)
+    bFaultGroup := FALSE                                ' the audit of the faulted call proves what it changed
+    utils.startTest(@"audited: the new copy is the only block changed, an inactive leftover of the old last block, and the file is as it was")
+    utils.evaluateSubValue(bPlanted, @"the call was faulted", TRUE)
+    if bPlanted
+        audit.expectLeftover(namedAddr, atAddr(AT_LAST))
+        audit.expectFileUnchanged(@writerName)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the leftover, exactly and only", TRUE)
+        utils.evaluateSubValue(rawState(namedAddr), @"the new copy reads inactive and whole: the activation was never sent", RAW_WHOLE)
+        utils.evaluateSubValue(rawState(atAddr(AT_LAST)), @"the old last block reads active: its cancel was never reached", RAW_ACTIVE)
+    else
+        audit.auditForget()
+    audit.beginExpect(TRUE, flash.SUCCESS)              ' an inactive leftover is free: nothing to repair
+    forkAddr := NO_BLOCK
+    keepFault(OUT_OLD)
+    reportStep()
+    repairStep()
+    groupEndStep()
+
+PRI heldInjectStep(writeNumber, holdCount, bAudited) | nameStatus, armStatus, faultStatus, errCode, nextStatus, bArmed, disarmStatus
+' Record the flash, name the block the faulted call allocates, hold lifecycle writes, make the call, disarm, and check the call and the next one, as one test. A held write sends nothing, so no flash wait is faulted and none leaves the chip busy: nothing waits for the chip to settle.
+
+' @param writeNumber - the lifecycle write of the faulted call, counted from 1, that is the first held
+' @param holdCount - the lifecycle writes held in a row
+' @param bAudited - TRUE to leave an audit open across the faulted call, which the caller ends; FALSE to forget the audit, as the call changes the flash outside any audit
+
+' Local Variables:
+' @local nameStatus - what naming the block returned
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local faultStatus - what the faulted call returned
+' @local errCode - error() after the faulted call
+' @local nextStatus - what the call after the fault returned
+' @local bArmed - TRUE while the hold still had writes to hold after the faulted call
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+
+    utils.startTest(@"the faulted call returns E_FLASH_TIMEOUT, and the next call finds the filesystem not mounted")
+    bPlanted := FALSE
+    utils.evaluateSubValue(bSetUp, @"the writer was set up", TRUE)
+    if bSetUp and recordBeforeFault()
+        if writerPath == PATH_W_MOVE
+            namedAddr := secondAddrs[HEAD_PLACE]        ' a block the second file holds: the allocation moves it
+        else
+            namedAddr := audit.pickTableFree()
+        if bAudited
+            audit.auditBegin()                          ' scans: recordBeforeFault() dropped the chain
+        nameStatus := audit.steerTo(namedAddr)
+        armStatus := flash.TEST_holdWrites(flash.WR_KIND_LIFECYCLE, writeNumber, holdCount)
+        faultStatus := faultedCall()                    ' the held writes send nothing, and the call stops where the last of them does not take
+        errCode := flash.error()
+        bArmed := flash.TEST_writeHoldArmed()
+        disarmStatus := flash.TEST_holdWrites(flash.TEST_HOLD_OFF, flash.WR_KIND_LIFECYCLE, holdCount)
+        audit.unsteer()
+        nextStatus := flash.close(writerHndl)           ' the fault unmounted the filesystem and freed every handle
+        DEBUG("  block ", uhex_word_(namedAddr), " named, lifecycle write ", udec_(writeNumber), " held ", udec_(holdCount), " times")
+        utils.evaluateSubValue(namedAddr <> NO_BLOCK, @"a block is named for the allocation", TRUE)
+        utils.evaluateSubStatus(nameStatus, @"name the block", flash.SUCCESS)
+        utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+        utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+        utils.evaluateSubStatus(faultStatus, @"the faulted call", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubStatus(errCode, @"error() after the faulted call", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubValue(bArmed, @"the hold ran out: every write of the run was held", FALSE)
+        utils.evaluateSubStatus(nextStatus, @"close() after the fault", flash.E_NOT_MOUNTED)
+        utils.evaluateSubValue(flash.mounted(), @"the filesystem is not mounted", FALSE)
+        bPlanted := errCode == flash.E_FLASH_TIMEOUT
+    if bAudited == FALSE
+        audit.auditForget()                             ' the faulted call changed the flash outside any audit
+#endif
 
 PRI addAt(rule, atPlace) | blockAddr
 ' Add a violation, or a fork body, of a fault case at a block recorded before the fault.

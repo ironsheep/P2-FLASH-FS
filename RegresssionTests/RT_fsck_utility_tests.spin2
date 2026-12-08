@@ -220,8 +220,8 @@ OBJ
 CON ' ---- Test Groups ----
 
     ' The groups in the order go() runs them
-    #0, GROUP_CLEAN, GROUP_HARNESS, GROUP_FORMAT, GROUP_REPICKS, GROUP_WRITERS, GROUP_FORKS, GROUP_REPAIRS, GROUP_OPEN, GROUP_LEFTOVER
-    GROUP_TRIMS, GROUP_PLANTED, GROUP_FSCK, GROUP_READONLY, GROUP_RAW, GROUP_FULL, GROUP_BOUND, GROUP_COUNT
+    #0, GROUP_CLEAN, GROUP_HARNESS, GROUP_FORMAT, GROUP_REPICKS, GROUP_WRITERS, GROUP_FORKS, GROUP_REPAIRS, GROUP_ERASED, GROUP_OPEN
+    GROUP_LEFTOVER, GROUP_TRIMS, GROUP_PLANTED, GROUP_FSCK, GROUP_READONLY, GROUP_RAW, GROUP_FULL, GROUP_BOUND, GROUP_COUNT
 
 CON ' ---- Format Specification ----
 
@@ -590,6 +590,13 @@ CON ' ---- File Table at Its Bound ----
     TABLE_NAME_DIGITS  = 4                                                                        ' decimal digits of a table file's number..
     TABLE_DIGITS_AT    = 3                                                                        ' ..at this offset of its name, after "fb_"
 
+#ifndef RT_DRIVER_V220
+CON ' ---- Held Writes ----
+
+    FIRST_LIFECYCLE_WRITE  = 1                                                                    ' the cancel's program: mount() makes no lifecycle write before the cancel of the older copy
+    PROGRAM_AND_RESEND     = 2                                                                    ' writes held: the program and the one it is sent again as
+#endif
+
 DAT  ' ---- Names ----
 
 bgName                  BYTE                    "fp_background.bin", 0          ' the background file of the planted group
@@ -786,6 +793,7 @@ PUB go() | status, pFailedCall, groupIdx, bFormatted
                 GROUP_WRITERS:  testAuditWriters()
                 GROUP_FORKS:    testWriterForks()
                 GROUP_REPAIRS:  testAuditRepairs()
+                GROUP_ERASED:   testAuditErasedRepairs()
                 GROUP_OPEN:     testOpenWriters()
                 GROUP_LEFTOVER: testInactiveLeftover()
                 GROUP_TRIMS:    testTrimsAndLargeFile()
@@ -3040,6 +3048,80 @@ PRI remountAfterStep() | mountStatus
     if flash.mounted() == FALSE
         mountStatus := flash.mount()
         utils.evaluateSubValue(mountStatus == flash.SUCCESS or mountStatus == flash.E_BAD_BLOCKS_REMOVED, @"mount() after a step that failed: the flash mounts, with a repair or without", TRUE)
+
+PRI testAuditErasedRepairs()
+' A repair that ends as an erase, audited with expectRepairErased() and with expectRepair(): each declaration passes the outcome it describes and fails the other.
+
+' A flash that mount() repairs with a cancel that takes ends the older copy cancelled as it was, and expectRepairErased() of it must fail. A flash whose cancel does not take, with the program and its resend held, ends the older copy erased, and expectRepair() of it must fail. The declarations that describe the outcome pass. A held write is a test control the driver of v2.2.0 does not have, so the steps that hold writes are left out of its build.
+
+    utils.startTestGroup(@"audited repairs that end as an erase: expectRepairErased() and expectRepair() each fail the outcome they do not describe")
+    erasedRepairStep(@"V3 repaired with a cancel that takes: declared with expectRepair(), auditEnd() passes", FALSE, FALSE)
+    erasedRepairStep(@"V3 repaired with a cancel that takes: declared with expectRepairErased(), auditEnd() fails", FALSE, TRUE)
+#ifndef RT_DRIVER_V220
+    erasedRepairStep(@"V3 repaired with both cancel programs held, the block erased: declared with expectRepairErased(), auditEnd() passes", TRUE, TRUE)
+    erasedRepairStep(@"V3 repaired with both cancel programs held, the block erased: declared with expectRepair(), auditEnd() fails", TRUE, FALSE)
+#endif
+    utils.startTest(@"auditGroupEnd() after the repairs")
+    utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI erasedRepairStep(pTitle, bErases, bDeclaredErased) | status, highAddr, lowAddr, mountStatus, armStatus, bArmed
+' Format, write the file that stays, unmount, plant one head twice under one ID, 011 below and 101 above, and audit the mount() that cancels the older copy, as two tests: with bErases the program of the cancel and its resend are held, so the erase the driver sends in their place takes and the older copy ends erased. The declaration is expectRepairErased() when bDeclaredErased, else expectRepair(). auditEnd() passes only when the declaration describes the outcome; where it fails, the findings above its verdict are the expected ones: the block is not cancelled as it was (expectRepair() of an erased block), or does not read as an erased block (expectRepairErased() of a cancelled one), and the block's change that no expectation then accounts for.
+
+' @param pTitle - address of zstring naming the test
+' @param bErases - TRUE to hold the cancel program and its resend, so that the block is erased
+' @param bDeclaredErased - TRUE to declare the repair with expectRepairErased()
+
+' Local Variables:
+' @local status - what unmount() returned
+' @local highAddr - the block of the newer copy
+' @local lowAddr - the block of the older copy
+' @local mountStatus - what mount() returned
+' @local armStatus - what TEST_holdWrites() returned when it armed or disarmed the hold
+' @local bArmed - TRUE while the hold still had writes to hold after the mount
+
+    if freshFlash()
+        repairSetupStep()
+        utils.startTest(pTitle)
+        status := flash.unmount()
+        utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+        highAddr := pickFreeAddr(TOP_ADDR)
+        lowAddr := pickFreeAddr(highAddr - 1)
+        beginPlants()
+        buildHead(PLANT_ID_SECOND, @repairV3Name, audit.FORMAT_HEAD_DATA + PLANT_FILE_BYTES, audit.FORMAT_TYPE_HEAD_LAST, NO_DATA_OFFSET, PLANT_FILE_BYTES)
+        imageSeal(audit.FORMAT_LIFE_FIRST)
+        plantAt(lowAddr)
+        imageSeal(audit.FORMAT_LIFE_SECOND)
+        plantAt(highAddr)
+        if plantsWritten()
+            audit.auditBeginFaulted()
+            if bDeclaredErased
+                audit.expectRepairErased(fsck.V3_TWO_GENERATIONS, lowAddr)
+            else
+                audit.expectRepair(fsck.V3_TWO_GENERATIONS, lowAddr)
+            audit.expectFileUnchanged(@repairBgName)
+            audit.expectFileUnchanged(@repairV3Name)
+#ifndef RT_DRIVER_V220
+            if bErases
+                armStatus := flash.TEST_holdWrites(flash.WR_KIND_LIFECYCLE, FIRST_LIFECYCLE_WRITE, PROGRAM_AND_RESEND)  ' mount() makes no lifecycle write before the cancel of the older copy: writes 1 and 2 are its program and its resend
+                utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+#endif
+            mountStatus := flash.mount()
+#ifndef RT_DRIVER_V220
+            if bErases
+                bArmed := flash.TEST_writeHoldArmed()
+                armStatus := flash.TEST_holdWrites(flash.TEST_HOLD_OFF, flash.WR_KIND_LIFECYCLE, PROGRAM_AND_RESEND)
+                utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+                utils.evaluateSubValue(bArmed, @"the hold ran out: both writes were held", FALSE)
+#endif
+            utils.evaluateSubStatus(mountStatus, @"mount() keeps the newer copy", flash.SUCCESS)
+            if bErases == bDeclaredErased
+                utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the older copy's repair, exactly and only", TRUE)
+                utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_UNEXPECTED), @"blocks the journal names that no expectation accounts for", NO_BLOCKS)
+            else
+                utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails the declaration that does not describe how the older copy ends", FALSE)
+                utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_UNEXPECTED), @"blocks the journal names that no expectation accounts for: the older copy, which the wrong declaration excused nothing of", ONE_BLOCK)
+        plantedCnt := 0                                                                                                 ' mount() cancelled or erased the older copy, and the next format() the newer
+        remountAfterStep()
 
 PRI testOpenWriters() | caseIdx
 ' Writers still open in "w", "a" and "w+", on a new name and over a file that exists: each fork is classed as one and nothing is a violation.

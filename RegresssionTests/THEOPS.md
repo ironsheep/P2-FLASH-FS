@@ -187,7 +187,7 @@ A `format()` is proved by `auditFormatted()`, called straight after it. Its one 
 
 The states the API cannot make are audited with two more begins:
 
-- `auditBeginFaulted()`, with the filesystem not mounted, records the violations a planted flash shows. The test declares one `expectRepair()` for each, then calls `mount()`, and `auditEnd()` proves that `mount()` cancelled exactly those blocks and changed nothing else.
+- `auditBeginFaulted()`, with the filesystem not mounted, records the violations a planted flash shows. The test declares one `expectRepair()` for each, then calls `mount()`, and `auditEnd()` proves that `mount()` cancelled exactly those blocks and changed nothing else. A cancel that does not take is sent again and then replaced by an erase of the block, so the older copy of a duplicate (V3 or V4) can end erased instead of cancelled: that outcome is declared with `expectRepairErased()`, which proves the block was active at the begin and reads erased in every byte now, and accepts no other rule.
 - A call made over a damaged block is audited as any other, with one `expectDamaged()` for each violation the damage shows. The call must leave them in place, and a block that did not change is proved so in every byte, by a CRC of all 4,096 bytes kept at the begin, since the checker's comparison cannot see a byte written in a block whose CRC fails before and after.
 
 A fault inside a call can also leave a block inactive: programmed whole and never activated, or part written, its CRC matching no lifecycle. Such a block is free and breaks no rule, but it changed, so the test declares it by its address. `expectLeftover()` declares a whole block and names the active block it copies: the block that holds its ID now, whose next lifecycle its CRC was computed with. `AUDIT_LEFTOVER_NONE` says no block holds its ID. `expectPartWritten()` declares a part-written block by its class alone. Each declaration accounts for its one block only when the call left it there, the block was free at the begin, and it is now of the class declared.
@@ -303,6 +303,17 @@ Five more steps plant a block raw inside an audit, as a fault leaves it, and dec
 | a whole block declared part written | the whole copy | `expectPartWritten()` |
 
 The same plants declared as they are pass: the copy with the file's head, a whole block of an ID no block holds with `AUDIT_LEFTOVER_NONE`, and the part-written block with `expectPartWritten()`.
+
+Four more steps audit the `mount()` that repairs a head planted twice under one ID (V3), declared two ways. Each declaration passes the outcome it describes and must fail the other, and the older copy must be the one block the journal names that no expectation accounts for when it fails:
+
+| Step | What the mount() does to the older copy | What it declares | Result |
+| --- | --- | --- | --- |
+| a repair that takes | cancels it | `expectRepair()` | passes |
+| a cancel declared erased | cancels it | `expectRepairErased()` | fails: the block does not read as erased |
+| an erase declared as erased | the cancel program and its resend are held, so the erase takes | `expectRepairErased()` | passes |
+| an erase declared as a cancel | the same | `expectRepair()` | fails: the block is not cancelled as it was |
+
+The two steps that hold writes use `TEST_holdWrites()`, which the v2.2.0 driver lacks, and are left out of that build.
 
 Nine more steps test the journal. Each declares `expectNoChange()` or the exact operation and must fail:
 

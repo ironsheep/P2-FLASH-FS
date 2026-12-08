@@ -51,6 +51,15 @@
   the protection and after it is cleared, the block is the group's control.  Each status register write
   is $50 then $01, so the non-volatile bits are never written, and the protection is cleared at the
   group's start and end.
+
+  A cancel that does not take is made three ways, each on the older copy of two copies of one ID a generation
+  apart, planted raw.  mount() cancels that copy before it makes any other lifecycle write, so the first
+  lifecycle write after TEST_holdWrites() arms is that cancel: its program is write 1, the program sent again
+  write 2, and the erase that takes the block's place write 3.  A held write sends nothing to the chip.  With
+  the program and its resend held the erase takes, and mount() returns SUCCESS with the block erased.  With all
+  three held the block still reads active, mount() returns E_FLASH_TIMEOUT and stays unmounted, no block
+  changes, and the next mount() cancels the copy.  With the older copy in the top block, whose sector the chip
+  is made to protect, the chip refuses the program, its resend and the erase, and the outcome is the same.
 }
 
 CON
@@ -158,6 +167,16 @@ CON ' ---- Write Protection Probe ----
     PROBE_SEED_FIRST    = $51                                       ' the pattern of the first positive control
     PROBE_SEED_SECOND   = $52                                       ' the pattern the protected program asks for and the second positive control writes
 
+#ifndef RT_DRIVER_V220
+CON ' ---- Held Writes ----
+
+    ' The lifecycle writes of a cancel, counted from 1 from the arming of TEST_holdWrites(): the program, the program
+    ' sent again, then the erase of the block
+    FIRST_LIFECYCLE_WRITE  = 1                                      ' the cancel's program: mount() makes no lifecycle write before the cancel of the older copy
+    PROGRAM_AND_RESEND     = 2                                      ' writes held: the program and the one it is sent again as
+    PROGRAM_RESEND_ERASE   = 3                                      ' writes held: the program, its resend and the erase
+#endif
+
 DAT  ' ---- Names ----
 
 damagedName     BYTE    "bb_damaged.bin", 0                         ' the three-block file whose block is damaged
@@ -183,6 +202,10 @@ pPlant          LONG    0                                           ' the harnes
 copyAddrs       LONG    0[MAX_COPIES]                               ' the copies of one ID a V4 group plants, the original first
 copyLives       LONG    0[MAX_COPIES]                               ' their lifecycles
 statusReply     LONG    0                                           ' the byte status register 1 is read into
+olderAddr       LONG    NO_BLOCK                                    ' the older copy of the two copies of one ID a cancel group plants
+newerAddr       LONG    NO_BLOCK                                    ' the newer copy
+olderFirst      LONG    0                                           ' the first long of the older copy as planted
+bRegisterSet    LONG    FALSE                                       ' TRUE when setProtection() wrote status register 1 and read the value back
 
 DAT  ' ---- Buffers ----
 
@@ -224,6 +247,11 @@ PUB go() | status, pFailedCall
         testUnorderedCopies(TRUE)
         testV14File()
         testWriteProtection()
+        testProtectedCancel()
+#ifndef RT_DRIVER_V220
+        testHeldCancelErase()
+        testRefusedCancel()
+#endif
     else
         utils.showError(pFailedCall, status)
         utils.startTest(@"format() and mount()")        ' a filesystem that did not mount is a failed run
@@ -959,6 +987,186 @@ PRI testWriteProtection() | status, statusValue, savedValue, blockClass, busyRea
     utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status register read at the end", flash.SUCCESS)
     utils.evaluateSubValue(statusValue, @"status register 1 at the end", SR1_UNPROTECTED)
     audit.auditForget()                                                         ' the raw writes changed the flash outside any audit
+
+PRI testProtectedCancel() | digestBefore, mountStatus, errCode
+' The older copy of a duplicate ID is the top block, and the chip's volatile protection of that sector refuses every program and erase of it: mount() cannot cancel the copy, which it finds out from the block it reads back, returns E_FLASH_TIMEOUT and stays unmounted, and no block changes. With the protection cleared the next mount() cancels the copy, audited. Every status register write is $04, $50, then $01 and the byte, so the non-volatile bits are never written, and the protection is cleared at the group's start and end.
+
+' The cancel the chip refuses is the older copy's, and the audit window of the second mount opens after the status register writes: the logger counts the opcodes $01, $04 and $50 as opcodes the driver never sends.
+
+' Local Variables:
+' @local digestBefore - flash_digest() before the mount
+' @local mountStatus - what the mount returned
+' @local errCode - error() after it
+
+    utils.startTestGroup(@"a duplicate ID whose older copy is the protected top block: the chip refuses the cancel")
+    utils.startTest(@"clear the protection with $04, $50, then $01 $00: status register 1 reads $00")
+    setProtection(SR1_UNPROTECTED)
+    audit.auditForget()                                 ' the status register writes are outside any audit: the next begin scans
+    threeFilesStep()
+    pThirdKept := @damagedName
+
+    utils.startTest(@"unmount and plant a copy of the top block one generation on, active: the top block holds the older copy")
+    if unmountedForPlant(TRUE)
+        bSetUp := fsck.block_class(TOP_ADDR) == fsck.CLASS_ACTIVE
+        utils.evaluateSubValue(bSetUp, @"the top block holds an active block", TRUE)
+        if bSetUp
+            plantNewerCopy(TOP_ADDR)
+    audit.auditForget()
+    reportStep(TRUE)
+
+    utils.startTest(@"protect the top block with $04, $50, then $01 $44: status register 1 reads $44")
+    setProtection(SR1_TOP_PROTECTED)
+
+    utils.startTest(@"mount() with the older copy's sector protected returns E_FLASH_TIMEOUT, stays unmounted and changes no block")
+    utils.evaluateSubValue(bSetUp, @"the state was made", TRUE)
+    utils.evaluateSubValue(bRegisterSet, @"the top block is protected", TRUE)
+    if bSetUp and bRegisterSet and countedCheck(TRUE)
+        digestBefore := fsck.flash_digest()
+        mountStatus := flash.mount()                    ' the cancel's program, its resend and its erase reach the chip, which refuses each; the chip is never busy
+        errCode := flash.error()
+        utils.evaluateSubStatus(mountStatus, @"mount() over a cancel the chip refuses", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubStatus(errCode, @"error() after the mount()", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubValue(flash.mounted(), @"mounted() after the mount()", FALSE)
+        if countedCheck(TRUE)
+            utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after the mount(): flash_digest() unchanged", digestBefore)
+            utils.evaluateSubValue(audit.rawFirstLong(olderAddr), @"the older copy's first long is as planted: it is still active", olderFirst)
+
+    utils.startTest(@"clear the protection with $04, $50, then $01 $00 before the second mount: status register 1 reads $00")
+    setProtection(SR1_UNPROTECTED)
+    audit.auditForget()
+    repairStep()                                        ' the next mount() starts over and cancels the older copy, audited
+    groupEndStep()
+
+    utils.startTest(@"clear the protection at the end with $04, $50, then $01 $00: status register 1 reads $00")
+    setProtection(SR1_UNPROTECTED)
+    audit.auditForget()
+
+#ifndef RT_DRIVER_V220
+PRI testHeldCancelErase() | armStatus, mountStatus, bArmed, disarmStatus
+' mount() cancels the older copy of a duplicate ID with its cancel program and the program sent again both held: the erase the driver sends in their place takes, mount() returns SUCCESS, the block reads erased, and no other block changes, audited with expectRepairErased().
+
+' The first pass of mount() reads every block and makes no lifecycle write before the cancel of the older copy, so the first write the hold counts is that cancel's program, and a run of two holds it and its resend. The erase is the third lifecycle write and is sent.
+
+' Local Variables:
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local mountStatus - what mount() returned
+' @local bArmed - TRUE while the hold still had writes to hold after the mount
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+
+    utils.startTestGroup(@"a duplicate ID: the older copy's cancel program and its resend held, so mount() erases the block")
+    threeFilesStep()
+    pThirdKept := @damagedName
+    utils.startTest(@"unmount and plant a copy of the two-block file's body one generation on, active")
+    if unmountedForPlant(TRUE)
+        plantNewerCopy(audit.fileBlock(@otherName, BODY_PLACE))
+    audit.auditForget()
+    reportStep(TRUE)
+
+    utils.startTest(@"mount() with the cancel program and its resend held: the erase takes, the older copy reads erased, and no other block changes")
+    utils.evaluateSubValue(bSetUp, @"the state was made", TRUE)
+    if bSetUp
+        audit.auditBeginFaulted()
+        audit.expectRepairErased(fsck.V3_TWO_GENERATIONS, olderAddr)
+        audit.expectFileUnchanged(@otherName)
+        audit.expectFileUnchanged(@smallName)
+        audit.expectFileUnchanged(@damagedName)
+        armStatus := flash.TEST_holdWrites(flash.WR_KIND_LIFECYCLE, FIRST_LIFECYCLE_WRITE, PROGRAM_AND_RESEND)
+        mountStatus := flash.mount()
+        bArmed := flash.TEST_writeHoldArmed()
+        disarmStatus := flash.TEST_holdWrites(flash.TEST_HOLD_OFF, flash.WR_KIND_LIFECYCLE, PROGRAM_AND_RESEND)
+        utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+        utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+        utils.evaluateSubStatus(mountStatus, @"mount() over a cancel whose erase takes", flash.SUCCESS)
+        utils.evaluateSubValue(bArmed, @"the hold ran out: the program and its resend were held", FALSE)
+        utils.evaluateSubValue(flash.mounted(), @"mounted() after the mount()", TRUE)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the older copy erased, exactly and only", TRUE)
+        utils.evaluateSubValue(audit.rawFirstLong(olderAddr) & BYTE_MASK, @"byte 0 of the older copy reads erased", audit.FORMAT_ERASED_BYTE)
+        if countedCheck(TRUE)
+            utils.evaluateSubValue(fsck.block_class(olderAddr), @"check_full(): the older copy is an erased block, every byte $FF", fsck.CLASS_ERASED)
+            utils.evaluateSubValue(fsck.violation_count(), @"check_full() finds no violation", NO_FINDINGS)
+    audit.auditForget()
+    groupEndStep()
+
+PRI testRefusedCancel() | armStatus, mountStatus, errCode, bArmed, disarmStatus, digestBefore
+' mount() cancels the older copy of a duplicate ID with its cancel program, the program sent again and the erase all held: the block still reads active, mount() returns E_FLASH_TIMEOUT and stays unmounted, and no block changes. The next mount() cancels the copy, audited.
+
+' The first pass of mount() reads every block and makes no lifecycle write before the cancel of the older copy, so a run of three from the first lifecycle write holds that cancel's program, its resend and its erase.
+
+' Local Variables:
+' @local armStatus - what TEST_holdWrites() returned when it armed the hold
+' @local mountStatus - what the first mount() returned
+' @local errCode - error() after it
+' @local bArmed - TRUE while the hold still had writes to hold after the mount
+' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
+' @local digestBefore - flash_digest() before the mount
+
+    utils.startTestGroup(@"a duplicate ID: the older copy's cancel program, its resend and its erase held, so mount() fails")
+    threeFilesStep()
+    pThirdKept := @damagedName
+    utils.startTest(@"unmount and plant a copy of the two-block file's body one generation on, active")
+    if unmountedForPlant(TRUE)
+        plantNewerCopy(audit.fileBlock(@otherName, BODY_PLACE))
+    audit.auditForget()
+    reportStep(TRUE)
+
+    utils.startTest(@"mount() with the cancel program, its resend and its erase held returns E_FLASH_TIMEOUT, stays unmounted and changes no block")
+    utils.evaluateSubValue(bSetUp, @"the state was made", TRUE)
+    if bSetUp and countedCheck(TRUE)
+        digestBefore := fsck.flash_digest()
+        armStatus := flash.TEST_holdWrites(flash.WR_KIND_LIFECYCLE, FIRST_LIFECYCLE_WRITE, PROGRAM_RESEND_ERASE)
+        mountStatus := flash.mount()
+        errCode := flash.error()
+        bArmed := flash.TEST_writeHoldArmed()
+        disarmStatus := flash.TEST_holdWrites(flash.TEST_HOLD_OFF, flash.WR_KIND_LIFECYCLE, PROGRAM_RESEND_ERASE)
+        utils.evaluateSubStatus(armStatus, @"TEST_holdWrites() arms the hold", flash.SUCCESS)
+        utils.evaluateSubStatus(disarmStatus, @"TEST_holdWrites() disarms it", flash.SUCCESS)
+        utils.evaluateSubStatus(mountStatus, @"mount() over a cancel that does not take", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubStatus(errCode, @"error() after the mount()", flash.E_FLASH_TIMEOUT)
+        utils.evaluateSubValue(bArmed, @"the hold ran out: the program, its resend and the erase were held", FALSE)
+        utils.evaluateSubValue(flash.mounted(), @"mounted() after the mount()", FALSE)
+        if countedCheck(TRUE)
+            utils.evaluateSubValue(fsck.flash_digest(), @"check_full() after the mount(): flash_digest() unchanged", digestBefore)
+            utils.evaluateSubValue(audit.rawFirstLong(olderAddr), @"the older copy's first long is as planted: it is still active", olderFirst)
+    audit.auditForget()
+    repairStep()                                        ' the next mount() starts over and cancels the older copy, audited
+    groupEndStep()
+#endif
+
+PRI plantNewerCopy(blockAddr)
+' Plant a copy of an active block one generation on, active, in the highest block below the top that is not active, and declare the violation the pair makes: V3 at the block, which becomes the older copy; mount() keeps the copy and cancels the block, and its status is SUCCESS.
+
+' @param blockAddr - the active block, the older copy
+
+    audit.clearPlantErrors()
+    olderAddr := blockAddr
+    olderFirst := audit.rawFirstLong(blockAddr)
+    audit.copyBlock(blockAddr)
+    audit.sealActive(audit.formatNextLife(audit.formatLife(LONG[pPlant][0])))
+    newerAddr := audit.pickFreeAddr(TOP_ADDR)
+    audit.plantAt(newerAddr)
+    utils.evaluateSubValue(audit.rawFirstLong(newerAddr), @"the copy reads back", LONG[pPlant][0])
+    bSetUp := audit.plantErrorCount() == NO_ERRORS
+    audit.beginExpect(FALSE, flash.SUCCESS)
+    pAbsentName := 0
+    audit.addExpect(fsck.V3_TWO_GENERATIONS, blockAddr)                         ' the older copy
+
+PRI setProtection(value) | status, statusValue, settleReads
+' Write status register 1's volatile bits with writeStatus(), read the register once BUSY is clear, and record the write, the read and the value read as sub-checks. bRegisterSet is TRUE when all three passed.
+
+' @param value - the byte written
+
+' Local Variables:
+' @local status - what the write or the read returned
+' @local statusValue - status register 1 as read
+' @local settleReads - reads after the write that found BUSY set before the register was read
+
+    status := writeStatus(value)
+    utils.evaluateSubStatus(status, @"the volatile status register write", flash.SUCCESS)
+    bRegisterSet := status == flash.SUCCESS
+    statusValue, settleReads, status := settledStatus()
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status register read", flash.SUCCESS)
+    utils.evaluateSubValue(statusValue, @"status register 1 reads the value written", value)
+    bRegisterSet := bRegisterSet and status == flash.SUCCESS and statusValue == value
 
 PRI readStatus() : statusValue, status
 ' Read status register 1 with the read status command.

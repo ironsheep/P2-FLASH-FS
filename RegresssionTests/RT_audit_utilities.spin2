@@ -403,6 +403,15 @@
   copy then proves mount()'s cancel.  V11 and V12 are repaired by neither, so an expectRepair() of
   them is a finding.
 
+  A cancel that does not take is sent again, and then the block is erased in its place (flash_fs.spin2
+  flash_program_bit()).  expectRepairErased(rule, blockAddr) declares that outcome for the older copy of
+  a duplicate, V3 or V4, and no other rule: the violation was found at the begin, the block was active
+  there, it now reads as an erased block (CLASS_ERASED), and every one of its bytes, read raw, is $FF.
+  The fast tier reads only the two longs that class an erased block, so the body is read here.  It
+  accounts for the block, so the $20 erase the journal names there is accounted for as the cancel
+  program of an expectRepair() is.  expectRepair() of a block that ends erased fails, as the block
+  is not cancelled as it was; expectRepairErased() of a block cancelled as it was fails.
+
   The renames of repair(): expectRenamed(name, newName) of a second file of a name (V8) passes
   while a file of the old name stays on the flash, when the snapshot holds two or more files of it;
   the file renamed is the one at the lowest head address, as rename() finds it and as the snapshot
@@ -648,11 +657,12 @@ CON ' ---- Expectations ----
     '  KIND_COMMIT_AFTER_MOVE - expectCommitAfterMove()
     '  KIND_LEFTOVER         - expectLeftover()
     '  KIND_PART_WRITTEN     - expectPartWritten()
+    '  KIND_REPAIR_ERASED    - expectRepairErased()
     #0, KIND_NONE, KIND_NEW_FILE, KIND_FILE_UNCHANGED, KIND_FILE_REPLACED, KIND_APPENDED, KIND_FILE_REMOVED
     KIND_RENAMED, KIND_BLOCKS_REWRITTEN, KIND_MOVED, KIND_NO_CHANGE, KIND_OPEN_WRITER, KIND_REPAIR, KIND_DAMAGED
     KIND_TRIMMED, KIND_FORK_CANCELLED, KIND_MOVED_ANY, KIND_MOVED_UP_TO, KIND_COMMIT_AFTER_MOVE, KIND_LEFTOVER
-    KIND_PART_WRITTEN
-    KIND_LAST               = KIND_PART_WRITTEN                     ' the highest kind
+    KIND_PART_WRITTEN, KIND_REPAIR_ERASED
+    KIND_LAST               = KIND_REPAIR_ERASED                    ' the highest kind
 
     AUDIT_MAX_EXPECTATIONS  = 20                                    ' expectations one audit holds; more fail the audit
     AUDIT_MAX_RUNS          = 128                                   ' data runs one audit holds; more fail the audit
@@ -772,7 +782,7 @@ DAT  ' ---- Expectation Names ----
 ' The name of each kind of expectation, indexed by kind; the last entry names a value that is no kind
 kindTexts               LONG                    @textNone, @textNewFile, @textUnchanged, @textReplaced, @textAppended, @textRemoved
                         LONG                    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textTrimmed, @textForkCancelled, @textMovedAny
-                        LONG                    @textMovedUpTo, @textCommitAfterMove, @textLeftover, @textPartWritten, @textNotKind
+                        LONG                    @textMovedUpTo, @textCommitAfterMove, @textLeftover, @textPartWritten, @textRepairErased, @textNotKind
 
 textNone                BYTE                    "no expectation", 0
 textNewFile             BYTE                    "expectNewFile()", 0
@@ -794,6 +804,7 @@ textMovedUpTo           BYTE                    "expectMovedUpTo()", 0
 textCommitAfterMove     BYTE                    "expectCommitAfterMove()", 0
 textLeftover            BYTE                    "expectLeftover()", 0
 textPartWritten         BYTE                    "expectPartWritten()", 0
+textRepairErased        BYTE                    "expectRepairErased()", 0
 textNotKind             BYTE                    "not an expectation", 0
 
 DAT  ' ---- The Ring ----
@@ -1184,6 +1195,17 @@ PUB expectRepair(rule, blockAddr)
 '' @param blockAddr - the block it names
 
     recordExpectation(KIND_REPAIR, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, rule, blockAddr)
+
+PUB expectRepairErased(rule, blockAddr)
+'' Expect mount() to repair a violation auditBeginFaulted() found by cancelling the older copy it
+'' names, where the cancel did not take and the driver erased the block in its place: the block was
+'' active at the begin, reads as an erased block now, and holds $FF in every byte. Only the rules whose
+'' repair cancels the older copy of a duplicate are accepted; any other rule is a finding
+''
+'' @param rule - the violation's rule: fsck.V3_TWO_GENERATIONS or fsck.V4_UNORDERED_COPIES
+'' @param blockAddr - the block it names
+
+    recordExpectation(KIND_REPAIR_ERASED, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, rule, blockAddr)
 
 PUB expectDamaged(rule, blockAddr)
 '' Expect a violation that a damaged block leaves on the flash to stay through the call: the begin
@@ -2715,6 +2737,8 @@ PRI checkExpectations() | entryIdx, pName, pOtherName, declaredMoves, boundMoves
                     auditLeftover(expectSecondCounts[entryIdx], expectFirstCounts[entryIdx])
                 KIND_PART_WRITTEN:
                     auditPartWritten(expectSecondCounts[entryIdx])
+                KIND_REPAIR_ERASED:
+                    auditRepairErased(expectFirstCounts[entryIdx], expectSecondCounts[entryIdx])
     contextText := kindText(KIND_MOVED)
     checkMoves(declaredMoves, boundMoves)
     accountCopies()
@@ -3554,6 +3578,62 @@ PRI auditRepair(rule, blockAddr) | faultIdx, bFound, bNameRule
                 accountedMarks[blockAddr] := AUDIT_MARK_ACCOUNTED
             else
                 noteChange(@"the block is not cancelled as it was: mount() cancels it", blockAddr)
+
+PRI auditRepairErased(rule, blockAddr) | countBefore, faultIdx, bFound
+' Prove one repair that ended as an erase: the rule is V3 or V4, the violation was found at the faulted begin, the block was active then, and now it reads as an erased block with every byte $FF. The block is accounted for only when every part holds.
+
+' @param rule - the violation's rule
+' @param blockAddr - the block it names
+
+' Local Variables:
+' @local countBefore - the findings before this proof
+' @local faultIdx - the fault compared
+' @local bFound - TRUE when a fault of the rule names the block
+
+    countBefore := findingCount
+    if bFaulted == FALSE
+        noteFinding(@"expectRepairErased() needs an audit begun with auditBeginFaulted()", AUDIT_NO_BLOCK, AUDIT_NO_NAME)
+    elseif blockAddr < 0 or blockAddr >= flash.BLOCKS
+        noteValue(@"the block declared is outside the file system", AUDIT_NO_BLOCK, AUDIT_NO_NAME, blockAddr, AUDIT_NO_COUNT)
+    elseif rule <> fsck.V3_TWO_GENERATIONS and rule <> fsck.V4_UNORDERED_COPIES
+        noteValue(@"expectRepairErased() declares only V3 and V4, the cancel of a duplicate's older copy: the rule declared", blockAddr, AUDIT_NO_NAME, rule, fsck.V3_TWO_GENERATIONS)
+    else
+        bFound := FALSE
+        faultIdx := -1
+        repeat while ++faultIdx < (faultCount <# AUDIT_MAX_FAULTS)
+            if faultRules[faultIdx] == rule and faultAddrs[faultIdx] == blockAddr
+                faultMarks[faultIdx] := AUDIT_MARK_ACCOUNTED
+                bFound := TRUE
+        if bFound == FALSE
+            noteValue(@"the begin found no violation of the rule at the block", blockAddr, AUDIT_NO_NAME, rule, fsck.NO_RULE)
+        if beforeClass(blockAddr) <> fsck.CLASS_ACTIVE
+            noteValue(@"the block was not active at the begin: its class", blockAddr, AUDIT_NO_NAME, beforeClass(blockAddr), fsck.CLASS_ACTIVE)
+        elseif fsck.block_class(blockAddr) <> fsck.CLASS_ERASED
+            noteValue(@"the block does not read as an erased block now: its class", blockAddr, AUDIT_NO_NAME, fsck.block_class(blockAddr), fsck.CLASS_ERASED)
+        elseifnot rawBlockErased(blockAddr)
+            noteFinding(@"the block reads as erased in its first long and its CRC, and not in every byte", blockAddr, AUDIT_NO_NAME)
+    if findingCount == countBefore
+        accountedMarks[blockAddr] := AUDIT_MARK_ACCOUNTED
+
+PRI rawBlockErased(blockAddr) : bErased | pBlock, longIdx
+' Tell whether every byte of a block, read raw, is erased.
+
+' @param blockAddr - the block
+' @returns bErased - TRUE when all of its longs are FORMAT_ERASED_LONG; FALSE when one is not, and when the block could not be read
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+' @local longIdx - the long compared
+
+    bErased := FALSE
+    pBlock := flash.raw_read_block(blockAddr)
+    if pBlock >= 0                                      ' a hub address is never negative: a negative value is the driver's code
+        bErased := TRUE
+        longIdx := -1
+        repeat while ++longIdx < FORMAT_BLOCK_BYTES / AUDIT_LONG_BYTES
+            if LONG[pBlock][longIdx] <> FORMAT_ERASED_LONG
+                bErased := FALSE
+                quit
 
 PRI checkFaultsDeclared() | faultIdx
 ' Fail on each violation the faulted begin found that no expectRepair() declares.
