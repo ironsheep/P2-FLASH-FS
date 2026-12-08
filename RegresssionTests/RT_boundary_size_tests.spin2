@@ -14,7 +14,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 
@@ -92,7 +92,6 @@ CON ' ---- Block Edge Sizes ----
     FILE_START          = 0                                         ' the file offset of a file's first byte
     LARGEST_EDGE_BYTES  = TWO_FULL_BYTES + ONE_BYTE                 ' the largest size of the edge cases
     MAX_CHAIN_BLOCKS    = 4                                         ' blocks of a file recorded from the checker's tables: the edge files hold at most three
-    CREATE_PICK_MOVES   = 1                                         ' a three-block create_file(): the third block's random pick can land on the second block, which it then moves
 
     ' the cases, one for each size:
     '  CASE_HEAD_BELOW - one byte short of a full head block
@@ -146,7 +145,7 @@ CON ' ---- Write Sweeps ----
     GROWN_SWEEP_BYTES  = SWEEP_BYTES + GROW_TAIL_BYTES                                                                     ' bytes of the boundary sweep file once it has grown
     SAMPLE_BLOCKS      = 2                                                                                                 ' blocks a sampled write rewrites: the first body block and the second
     GROW_BLOCKS        = 1                                                                                                 ' blocks the growing write rewrites: the last block, which then links to the new one
-    GROW_MOVES         = 1                                                                                                 ' blocks the growing write moves: the new last block, which the rewrite of the block before it moves
+    GROW_ALLOCS        = 1                                                                                                 ' allocations the growing write makes beside the one rewriteAt() records for its chunk: the rewrite of the block before the new last block
 
 CON ' ---- Test Data ----
 
@@ -207,7 +206,6 @@ PUB go() | status, pFailedCall
     if status == flash.SUCCESS
         utils.startTest(@"format() leaves a formatted flash")
         utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
-        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
         utils.showChipAndDriverVersion()
@@ -266,12 +264,11 @@ PRI writeReadCase(caseIdx) | byteCount, handle, status, writeCount
     handle, status := utils.openWaitOnHandle(@edgeWriteFile, flash.FILEMODE_WRITE)
     utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
     if status == flash.SUCCESS
-        audit.steer()                                   ' the first block the write allocates is named; the close names the last
+        audit.allocates(audit.formatBlockCount(byteCount))                      ' the one call takes at most one block for each block the file holds, which the driver picks
         writeCount := flash.write(handle, @modelBuf, byteCount)
         utils.evaluateSubValue(writeCount, @"write()", byteCount)
-        status := audit.closeFile(handle, TRUE)
+        status := audit.closeFile(handle)                                       ' the close writes the last block
         utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
-    audit.unsteer()
     audit.expectNewFile(@edgeWriteFile, SEED_EDGE, byteCount)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the new file", TRUE)
 
@@ -297,14 +294,11 @@ PRI createFileCase(caseIdx) | byteCount, status
     bytefill(@modelBuf, CREATE_FILL, byteCount)
     utils.evaluateSubValue(audit.freshFlash(), @"format() leaves an empty filesystem", TRUE)
     audit.auditBegin()
-    audit.steer()                                       ' the file's head takes the named block; its other blocks take any other free block
+    audit.allocates(audit.formatBlockCount(byteCount))  ' create_file() takes one block for each block of the file, which the driver picks
     status := flash.create_file(@edgeCreateFile, CREATE_FILL, byteCount)
-    audit.unsteer()
     utils.evaluateSubStatus(status, @"create_file()", flash.SUCCESS)
     audit.expectRunFill(FILE_START, byteCount, CREATE_FILL)
     audit.expectNewFile(@edgeCreateFile, CREATE_FILL, byteCount)
-    if byteCount > TWO_FULL_BYTES
-        audit.expectMovedUpTo(CREATE_PICK_MOVES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): create_file() changed exactly and only the new file", TRUE)
 
     LONG[@createBlocks][caseIdx] := audit.recordChain(@edgeCreateFile, @chainAddrs, MAX_CHAIN_BLOCKS)
@@ -459,7 +453,7 @@ PRI writeStreamCase() | handle, status, callIdx, startOffset, endOffset, spanLen
             endOffset := streamCallEnd(callIdx)
             spanLen := endOffset - startOffset
             audit.patternFill(@spanBuf, startOffset, spanLen, SEED_W_SWEEP)
-            audit.steer()                               ' each call crosses one block boundary: the one block it allocates is named
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' each call crosses one block boundary: the one block it allocates is picked by the driver
             writeCount := flash.write(handle, @spanBuf, spanLen)
             writeError := flash.error()
             if writeCount <> spanLen OR writeError <> flash.SUCCESS
@@ -468,9 +462,8 @@ PRI writeStreamCase() | handle, status, callIdx, startOffset, endOffset, spanLen
                     firstFailIdx := callIdx
                     DEBUG("  first failing call ", udec_(callIdx), ": wrote ", sdec_(writeCount), " of ", udec_(spanLen), ", error ", sdec_(writeError))
             startOffset := endOffset
-        status := audit.closeFile(handle, TRUE)
+        status := audit.closeFile(handle)
         utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
-    audit.unsteer()
     audit.expectNewFile(@streamFile, SEED_W_SWEEP, W_STREAM_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the whole stream file, exactly and only", TRUE)
     utils.evaluateSubValue(failCount, @"calls that did not write every byte", NO_FAILURES)
@@ -585,10 +578,11 @@ PRI rmwSample(handle, sampleIdx) : bSampleGood | fileOffset, byteCount, bWritten
     byteCount := rmwLength(sampleIdx)
     audit.patternFill(@sweepModel + fileOffset, fileOffset, byteCount, SEED_RMW_SWEEP + sampleIdx)
     audit.auditBegin()
+    if sampleIdx == RMW_SAMPLES
+        audit.allocates(GROW_ALLOCS)                    ' the write that grows the file makes a second allocation, which the driver picks
     bWritten := audit.rewriteAt(handle, fileOffset, byteCount, SEED_RMW_SWEEP + sampleIdx)
-    audit.steer()                                       ' the flush rewrites the block the write left modified
+    audit.allocates(audit.AUDIT_ONE_BLOCK)              ' the flush rewrites the block the write left modified, which the driver picks
     flushStatus := flash.flush(handle)
-    audit.unsteer()
     audit.expectRun(FILE_START, SWEEP_BYTES, SEED_SWEEP)
     repeat priorIdx from 0 to sampleIdx                 ' every sample so far, in order: where two overlap, the later one's bytes are the file's
         audit.expectRun(rmwOffset(priorIdx), rmwLength(priorIdx), SEED_RMW_SWEEP + priorIdx)
@@ -596,7 +590,6 @@ PRI rmwSample(handle, sampleIdx) : bSampleGood | fileOffset, byteCount, bWritten
         audit.expectBlocksRewritten(@sweepFile, SAMPLE_BLOCKS)
     else
         audit.expectBlocksRewritten(@sweepFile, GROW_BLOCKS)
-        audit.expectMoved(GROW_MOVES)
     bEnd := audit.auditEnd()
     bSampleGood := bEnd AND bWritten AND flushStatus == flash.SUCCESS AND readBackSpan(handle, fileOffset, byteCount) == flash.SUCCESS
 

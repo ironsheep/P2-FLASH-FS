@@ -47,10 +47,10 @@
   it only when the ring names it newer, so they are audited across the mount() with the copy that rule
   names kept and every other copy cancelled, can_mount() FALSE with E_BAD_BLOCKS_REMOVED and mount()
   E_BAD_BLOCKS_REMOVED.  Three copies of a head ID are planted at three address orders, and of a body ID
-  at three, and four copies each newer than the one below it.  The audit steers the set-up writes onto
-  the highest free blocks, so these groups first write a spacer file of three blocks and delete it,
-  audited, after the three files: the blocks it held are the free blocks above them that a copy above
-  the original takes.
+  at three, and four copies each newer than the one below it.  The driver picks the blocks of the
+  set-up writes at random, so a group that needs free blocks on a side of the original checks that
+  they are there, and rewrites the two-block file, audited, until they are.  Every copy is planted in
+  a free block picked at random on the side its group names, never in a fixed region of the flash.
   A third copy whose CRC does not match, beside a V3 pair, is a bad block (V2), not a third copy.
 
   The write-protection group sets the chip's volatile status bits to protect the flash's last 4 KB
@@ -118,8 +118,10 @@ CON ' ---- Test Data ----
     DAMAGED_SEED        = $41
     OTHER_SEED          = $42
     SMALL_SEED          = $43
-    ROOM_BYTES          = audit.FORMAT_HEAD_BYTES + audit.FORMAT_BODY_BYTES + TAIL_BYTES  ' three blocks: one for each copy a group plants above the original, MAX_COPIES - 1
-    ROOM_SEED           = $48
+    NO_PLACE            = -1                                                              ' threeFilesStep(): no block of the two-block file needs free blocks beside it
+    NO_ROOM             = 0                                                               ' free blocks needed on a side: none
+    ONE_ABOVE           = 1                                                               ' free blocks needed above the original: one
+    PLACE_TRIES         = 8                                                               ' the most writes of the two-block file that look for room beside the block a group copies
     EDIT_SEED           = $44                                                             ' the bytes "r+" writes over the head
     EDIT_BYTES          = 50
     NEW_SEED            = $45
@@ -209,7 +211,6 @@ DAT  ' ---- Names ----
 damagedName     BYTE    "bb_damaged.bin", 0                         ' the three-block file whose block is damaged
 otherName       BYTE    "bb_other.bin", 0                           ' a two-block file
 smallName       BYTE    "bb_small.bin", 0                           ' a one-block file
-roomName        BYTE    "bb_room.bin", 0                            ' the spacer file written above the three files and deleted
 renamedName     BYTE    "bb_renamed.bin", 0                         ' the name a refused rename asks for
 newName         BYTE    "bb_new.bin", 0                             ' a new file written while the damaged block is named
 circName        BYTE    "bb_circular.bin", 0                        ' a circular file whose head is damaged
@@ -315,7 +316,7 @@ PRI damageGroup(groupIdx, pTitle) | place
 ' @local place - the place of the damaged block on the file's chain
 
     utils.startTestGroup(pTitle)
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     case groupIdx
         DMG_HEAD: place := HEAD_PLACE
         DMG_LAST: place := LAST_PLACE
@@ -335,26 +336,39 @@ PRI damageGroup(groupIdx, pTitle) | place
     repairStep()
     groupEndStep()
 
-PRI threeFilesStep(bRoom) | bWritten
-' Format and write the damaged file, the two-block file and the one-block file, each audited, and record the damaged file's blocks, as one test. With bRoom a spacer file of three blocks is written first and deleted, audited, after the three files: the audit steers the writes onto the highest free blocks, so the blocks it held are free blocks above the three files.
+PRI threeFilesStep(place, aboveCnt, belowCnt, bTop) | bWritten, tryCnt, nameStatus
+' Format and write the damaged file, the two-block file and the one-block file, each audited, and record the damaged file's blocks, as one test. The driver picks every block at random, so when a group needs free blocks beside a block of the two-block file, the file is deleted and written again, each audited, until that block has them, at most PLACE_TRIES writes in all. A group about the top block names it for the one-block file's head.
 
-' @param bRoom - TRUE to leave three free blocks above the three files
+' @param place - the block of the two-block file the group copies, HEAD_PLACE or BODY_PLACE, or NO_PLACE when none needs room
+' @param aboveCnt - free blocks needed above it
+' @param belowCnt - free blocks needed below it
+' @param bTop - TRUE to write the one-block file's head in the top block, FALSE to let the driver pick it
 
 ' Local Variables:
-' @local bWritten - TRUE when every write and the delete passed their audits
+' @local bWritten - TRUE when every write and delete passed its audit
+' @local tryCnt - writes of the two-block file
+' @local nameStatus - what naming the top block returned
 
-    if bRoom
-        utils.startTest(@"set up: format, write a spacer file, write three files, delete the spacer, each audited, and find the blocks of the file to damage")
-    else
-        utils.startTest(@"set up: format, write three files, each audited, and find the blocks of the file to damage")
+    utils.startTest(@"set up: format, write three files, each audited, and find the blocks of the file to damage")
     bWritten := countedFormat()
-    if bRoom
-        bWritten := countedWrite(@roomName, ROOM_BYTES, ROOM_SEED) and bWritten
     bWritten := countedWrite(@damagedName, DAMAGED_BYTES, DAMAGED_SEED) and bWritten
     bWritten := countedWrite(@otherName, OTHER_BYTES, OTHER_SEED) and bWritten
-    bWritten := countedWrite(@smallName, SMALL_BYTES, SMALL_SEED) and bWritten
-    if bRoom
-        bWritten := countedDelete(@roomName) and bWritten
+    if bTop
+        nameStatus := audit.steerTo(TOP_ADDR)           ' the one-block file's one allocation takes it
+        bWritten := countedWrite(@smallName, SMALL_BYTES, SMALL_SEED) and bWritten
+        audit.unsteer()                                 ' no later allocation takes the head away
+        utils.evaluateSubStatus(nameStatus, @"name the top block for the one-block file", flash.SUCCESS)
+        utils.evaluateSubValue(audit.fileBlock(@smallName, HEAD_PLACE), @"the one-block file's head is the top block", TOP_ADDR)
+        bWritten := bWritten and nameStatus == flash.SUCCESS and audit.fileBlock(@smallName, HEAD_PLACE) == TOP_ADDR
+    else
+        bWritten := countedWrite(@smallName, SMALL_BYTES, SMALL_SEED) and bWritten
+    tryCnt := ONE_BLOCK
+    repeat while bWritten and tryCnt < PLACE_TRIES and hasRoom(place, aboveCnt, belowCnt) == FALSE
+        DEBUG("  the two-block file's block at ", uhex_word_(audit.fileBlock(@otherName, place)), " has too few free blocks beside it: the file is written again")
+        bWritten := countedDelete(@otherName)
+        bWritten := countedWrite(@otherName, OTHER_BYTES, OTHER_SEED) and bWritten
+        tryCnt++
+    bWritten := bWritten and hasRoom(place, aboveCnt, belowCnt)
     bSetUp := bWritten and countedCheck(FALSE) and audit.recordChain(@damagedName, @chainAddrs, MAX_CHAIN) == MAX_CHAIN
     utils.evaluateSubValue(bSetUp, @"the three files are written and the damaged file's three blocks found", TRUE)
     pFirstKept := @otherName
@@ -525,7 +539,7 @@ PRI rplusSteps() | handle, written, position, readCount, status, callStatus, ste
     audit.auditBegin()
     handle := flash.open(@damagedName, flash.FILEMODE_READ_EXTENDED)
     utils.evaluateSubValue(audit.isUsableHandle(handle), @"open() 'r+'", TRUE)
-    bSetUp := bSetUp and audit.isUsableHandle(handle) and audit.writePattern(handle, FILE_START, EDIT_BYTES, EDIT_SEED, FALSE)
+    bSetUp := bSetUp and audit.isUsableHandle(handle) and audit.writePattern(handle, FILE_START, EDIT_BYTES, EDIT_SEED)
     audit.expectNoChange()                                                      ' the edit is inside the head block, which is rewritten only when the handle leaves it
     bSetUp := audit.auditEnd() and bSetUp
     utils.evaluateSubValue(bSetUp, @"auditEnd(): the handle is open with its edit, and no block changed", TRUE)
@@ -552,7 +566,8 @@ PRI rplusSteps() | handle, written, position, readCount, status, callStatus, ste
 
         utils.startTest(@"'r+': close(), audited: the head rewritten as a copy holding the edit, the damage left in place, nothing else changed")
         audit.auditBegin()
-        namedAddr := audit.pickTableFree()
+        namedAddr := audit.pickRandomFree()                                     ' a free block named, so the test knows where the head's copy goes
+        DEBUG("  the head's copy is named ", uhex_word_(namedAddr))
         steerStatus := audit.steerTo(namedAddr)
         callStatus := flash.close(handle)
         audit.unsteer()
@@ -586,7 +601,7 @@ PRI moveSteps() | handle, steerStatus, callStatus, bWritten
     if bSetUp
         audit.auditBegin()
         handle := flash.open(@otherName, flash.FILEMODE_APPEND)
-        bWritten := audit.writePattern(handle, OTHER_BYTES, APPEND_BYTES, OTHER_SEED, FALSE)
+        bWritten := audit.writePattern(handle, OTHER_BYTES, APPEND_BYTES, OTHER_SEED)
         steerStatus := audit.steerTo(chainAddrs[BODY_PLACE])
         ' the named block fails its CRC check, so it is not moved: the free block chosen for its copy is taken
         callStatus := flash.close(handle)
@@ -604,7 +619,7 @@ PRI moveSteps() | handle, steerStatus, callStatus, bWritten
     if bSetUp
         audit.auditBegin()
         handle := flash.open(@newName, flash.FILEMODE_WRITE)
-        bWritten := audit.writePattern(handle, FILE_START, SMALL_BYTES, NEW_SEED, FALSE)
+        bWritten := audit.writePattern(handle, FILE_START, SMALL_BYTES, NEW_SEED)
         steerStatus := audit.steerTo(chainAddrs[BODY_PLACE])
         callStatus := flash.close(handle)
         audit.unsteer()
@@ -645,16 +660,17 @@ PRI testNewFileHead() | handle, bWritten, position, written, status, bodyAddr
 ' @local bodyAddr - the one-byte body block the write left
 
     utils.startTestGroup(@"a 'w+' file whose inactive head copy is damaged")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pThirdKept := @damagedName                          ' the one-block file, which "w+" opens, must stay as it was too
     bodyAddr := NO_BLOCK
     utils.startTest(@"open() 'w+' on the one-block file and write past the head block, audited: an inactive head copy in the named block and a one-byte body block")
     if bSetUp
         handle := flash.open(@smallName, flash.FILEMODE_WRITE_EXTENDED)
-        namedAddr := audit.pickTableFree()
+        namedAddr := audit.pickRandomFree()             ' a free block named for the head copy's allocation, which the body's allocation then moves
+        DEBUG("  the head copy is named ", uhex_word_(namedAddr))
         audit.auditBegin()
         status := audit.steerTo(namedAddr)
-        bWritten := audit.writePattern(handle, FILE_START, WPLUS_BYTES, NEW_SEED, FALSE)
+        bWritten := audit.writePattern(handle, FILE_START, WPLUS_BYTES, NEW_SEED)
         audit.unsteer()
         audit.expectOpenWriter(@smallName, flash.FILEMODE_WRITE_EXTENDED, NEW_SEED, SMALL_BYTES, WPLUS_BYTES)
         audit.expectMoved(ONE_BLOCK)                    ' the body block, moved by the head copy's allocation
@@ -718,7 +734,7 @@ PRI testCircularTrim() | handle, bWritten, callStatus
 ' @local callStatus - what flush() and close() returned
 
     utils.startTestGroup(@"a circular file whose head block is damaged")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pThirdKept := @damagedName
     utils.startTest(@"write a circular file at its limit, audited, open it with 'a' and append bytes that stay in the buffer")
     if bSetUp
@@ -727,7 +743,7 @@ PRI testCircularTrim() | handle, bWritten, callStatus
         audit.auditBegin()
         handle := flash.open_circular(@circName, flash.FILEMODE_APPEND, CIRC_LIMIT)
         utils.evaluateSubValue(audit.isUsableHandle(handle), @"open_circular() 'a'", TRUE)
-        bSetUp := bSetUp and audit.isUsableHandle(handle) and audit.writePattern(handle, CIRC_TAIL_BYTES, CIRC_APPEND_BYTES, CIRC_SEED, FALSE)
+        bSetUp := bSetUp and audit.isUsableHandle(handle) and audit.writePattern(handle, CIRC_TAIL_BYTES, CIRC_APPEND_BYTES, CIRC_SEED)
         audit.expectNoChange()                          ' the bytes appended do not fill the last block, so they stay in the buffer
         bSetUp := audit.auditEnd() and bSetUp
         utils.evaluateSubValue(bSetUp, @"the circular file is written and open with bytes appended, and the open and the write changed no block", TRUE)
@@ -743,7 +759,7 @@ PRI testCircularTrim() | handle, bWritten, callStatus
 
         utils.startTest(@"circular: the handle still writes, and close(), audited, commits the append as a copy of the last block and gives E_BAD_BLOCK for the trim")
         audit.auditBegin()
-        bWritten := audit.writePattern(handle, CIRC_TAIL_BYTES + CIRC_APPEND_BYTES, CIRC_APPEND_BYTES, CIRC_SEED, FALSE)
+        bWritten := audit.writePattern(handle, CIRC_TAIL_BYTES + CIRC_APPEND_BYTES, CIRC_APPEND_BYTES, CIRC_SEED)
         utils.evaluateSubValue(bWritten, @"the handle still writes", TRUE)
         callStatus := commitCircular(handle, FALSE, CIRC_TAIL_BYTES + CIRC_APPEND_BYTES)
         utils.evaluateSubStatus(callStatus, @"close()", flash.E_BAD_BLOCK)
@@ -763,7 +779,8 @@ PRI commitCircular(handle, bFlush, blockOffset) : status | steerStatus
 ' Local Variables:
 ' @local steerStatus - what steerTo() returned
 
-    namedAddr := audit.pickTableFree()
+    namedAddr := audit.pickRandomFree()
+    DEBUG("  the commit's block is named ", uhex_word_(namedAddr))
     steerStatus := audit.steerTo(namedAddr)
     ' the trim reads the head first, which fails its CRC check, so it takes no block
     if bFlush
@@ -808,7 +825,7 @@ PRI testTwoGenerations() | otherBody
 ' @local otherBody - the two-block file's body block
 
     utils.startTestGroup(@"a duplicate ID: a copy of a body block one generation on, planted raw")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pThirdKept := @damagedName
     utils.startTest(@"unmount and plant a copy of the two-block file's body one generation on, active")
     if unmountedForPlant(TRUE)
@@ -816,7 +833,8 @@ PRI testTwoGenerations() | otherBody
         audit.clearPlantErrors()
         audit.copyBlock(otherBody)
         audit.sealActive(audit.formatNextLife(audit.formatLife(LONG[pPlant][0])))
-        namedAddr := audit.pickFreeAddr(TOP_ADDR)
+        namedAddr := audit.pickRandomRawFree(0, TOP_ADDR, @copyAddrs, NO_BLOCKS)
+        DEBUG("  the copy at ", uhex_word_(namedAddr), "; the body at ", uhex_word_(otherBody))
         audit.plantAt(namedAddr)
         utils.evaluateSubValue(audit.rawFirstLong(namedAddr), @"the copy reads back", LONG[pPlant][0])
         bSetUp := audit.plantErrorCount() == NO_ERRORS
@@ -841,7 +859,7 @@ PRI testUnorderedCopies(bThree) | original, copyIdx, keptIdx, copyCnt
 
     copyCnt := bThree ? THREE_COPIES : fsck.TWO_COPIES
     utils.startTestGroup(bThree ? @"three copies of one body ID, one of each lifecycle" : @"two copies of one body ID with one lifecycle")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pFirstKept := @damagedName                          ' the two-block file is not declared: the copy kept may be a planted one
     pSecondKept := @smallName
     pThirdKept := 0
@@ -859,7 +877,7 @@ PRI testUnorderedCopies(bThree) | original, copyIdx, keptIdx, copyCnt
             else
                 copyLives[copyIdx] := copyLives[0]
             audit.sealActive(copyLives[copyIdx])
-            copyAddrs[copyIdx] := audit.pickFreeAddr(copyIdx == 1 ? TOP_ADDR : copyAddrs[copyIdx - 1] - 1)
+            copyAddrs[copyIdx] := audit.pickRandomRawFree(0, TOP_ADDR, @copyAddrs, copyIdx)
             audit.plantAt(copyAddrs[copyIdx])
         utils.evaluateSubValue(audit.plantErrorCount(), @"every copy planted raw", NO_ERRORS)
         bSetUp := audit.plantErrorCount() == NO_ERRORS
@@ -907,7 +925,7 @@ PRI specKeptCopy(copyCnt) : keptIdx | scanIdx, lowAddr, lowIdx, takenMask, order
         elseif copyLives[lowIdx] == audit.formatNextLife(copyLives[keptIdx])
             keptIdx := lowIdx
 
-PRI testCopiesInOrder(pTitle, place, copyCnt, belowCnt, bRising) | original, aboveCnt, copyIdx, keptIdx, pickFrom, bOrdered
+PRI testCopiesInOrder(pTitle, place, copyCnt, belowCnt, bRising) | original, aboveCnt, copyIdx, keptIdx, bOrdered
 ' Copies of one ID of the two-block file that the lifecycles cannot order (V4), planted raw at a named address order: belowCnt copies below the original, the others above it. can_mount() FALSE with E_BAD_BLOCKS_REMOVED, and mount() E_BAD_BLOCKS_REMOVED, keeping the copy specKeptCopy() names and cancelling every other copy. The group ends with auditGroupEnd(), whose comparison of the driver's tables with the flash finds a block the mount left in a state its type does not give.
 
 ' @param pTitle - address of zstring naming the group
@@ -921,11 +939,10 @@ PRI testCopiesInOrder(pTitle, place, copyCnt, belowCnt, bRising) | original, abo
 ' @local aboveCnt - the copies planted above the original
 ' @local copyIdx - the copy taken
 ' @local keptIdx - the copy the addresses name kept
-' @local pickFrom - the address the search for a copy's block starts at
 ' @local bOrdered - TRUE while every copy's block lies on the side of the original the order names
 
     utils.startTestGroup(pTitle)
-    threeFilesStep(TRUE)                                ' the spacer's blocks, freed, are the blocks above the original
+    threeFilesStep(place, copyCnt - 1 - belowCnt, belowCnt, FALSE)
     pFirstKept := @damagedName                          ' the two-block file is not declared: the copy kept may be a planted one
     pSecondKept := @smallName
     pThirdKept := 0
@@ -938,17 +955,15 @@ PRI testCopiesInOrder(pTitle, place, copyCnt, belowCnt, bRising) | original, abo
         aboveCnt := copyCnt - 1 - belowCnt
         bOrdered := TRUE
         copyIdx := 0
-        repeat while ++copyIdx < copyCnt                ' the copies above the original are picked down from the top, the ones below it down from it
-            pickFrom := copyAddrs[copyIdx - 1] - 1
-            if copyIdx == 1
-                pickFrom := TOP_ADDR
-            if copyIdx == aboveCnt + 1
-                pickFrom := original - 1
-            copyAddrs[copyIdx] := audit.pickFreeAddr(pickFrom)
+        repeat while ++copyIdx < copyCnt                ' each copy above the original in a free block at random above it, each below it at random below it
             if copyIdx > aboveCnt
+                copyAddrs[copyIdx] := audit.pickRandomRawFree(0, original - ONE_BLOCK, @copyAddrs, copyIdx)
                 bOrdered := bOrdered and copyAddrs[copyIdx] >= 0
             else
+                copyAddrs[copyIdx] := audit.pickRandomRawFree(original + ONE_BLOCK, TOP_ADDR, @copyAddrs, copyIdx)
                 bOrdered := bOrdered and copyAddrs[copyIdx] > original
+        sortDown(@copyAddrs, ONE_BLOCK, aboveCnt)       ' the copies above the original, highest first, then those below it, highest first
+        sortDown(@copyAddrs, aboveCnt + 1, copyCnt - 1)
         copyIdx := 0
         repeat while ++copyIdx < copyCnt
             copyLives[copyIdx] := copyLives[0]
@@ -1008,15 +1023,17 @@ PRI testTwoPairs() | otherBody, smallHead, firstCopy, secondCopy
 ' @local secondCopy - the block the head's copy is planted in
 
     utils.startTestGroup(@"two duplicate IDs: a body and a head, each with a copy one generation on, planted raw")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pThirdKept := @damagedName
     utils.startTest(@"unmount and plant a copy of the two-block file's body and of the one-block file's head, each one generation on, active")
     if unmountedForPlant(TRUE)
         otherBody := audit.fileBlock(@otherName, BODY_PLACE)
         smallHead := audit.fileBlock(@smallName, HEAD_PLACE)
         audit.clearPlantErrors()
-        firstCopy := audit.pickFreeAddr(TOP_ADDR)
-        secondCopy := audit.pickFreeAddr(firstCopy - 1)
+        firstCopy := audit.pickRandomRawFree(0, TOP_ADDR, @copyAddrs, NO_BLOCKS)
+        copyAddrs[0] := firstCopy
+        secondCopy := audit.pickRandomRawFree(0, TOP_ADDR, @copyAddrs, ONE_BLOCK)
+        DEBUG("  the body's copy at ", uhex_word_(firstCopy), ", the head's copy at ", uhex_word_(secondCopy))
         sealCopy(otherBody, ONE_STEP)
         audit.plantAt(firstCopy)
         sealCopy(smallHead, ONE_STEP)
@@ -1041,25 +1058,28 @@ PRI testBadThirdCopy() | otherBody, newerCopy, badCopy
 ' @local badCopy - the block the copy whose CRC does not match is planted in
 
     utils.startTestGroup(@"a duplicate ID and a third copy whose CRC does not match, planted raw")
-    threeFilesStep(FALSE)
+    threeFilesStep(BODY_PLACE, ONE_ABOVE, NO_ROOM, FALSE)                                           ' the bad copy is planted above the body and its newer copy
     pThirdKept := @damagedName
     utils.startTest(@"unmount and plant a copy of the two-block file's body one generation on, and above it a copy two generations on with one data bit changed after its seal")
     if unmountedForPlant(TRUE)
         otherBody := audit.fileBlock(@otherName, BODY_PLACE)
         audit.clearPlantErrors()
-        badCopy := audit.pickFreeAddr(TOP_ADDR)
-        newerCopy := audit.pickFreeAddr(badCopy - 1)
+        copyAddrs[0] := otherBody
+        badCopy := audit.pickRandomRawFree(otherBody + ONE_BLOCK, TOP_ADDR, @copyAddrs, ONE_BLOCK)  ' above the body
+        copyAddrs[1] := badCopy
+        newerCopy := audit.pickRandomRawFree(0, badCopy - ONE_BLOCK, @copyAddrs, fsck.TWO_COPIES)   ' below the bad copy, on either side of the body
+        DEBUG("  the newer copy at ", uhex_word_(newerCopy), ", the bad copy at ", uhex_word_(badCopy), "; the body at ", uhex_word_(otherBody))
         sealCopy(otherBody, ONE_STEP)
         audit.plantAt(newerCopy)
         sealCopy(otherBody, TWO_STEPS)
-        BYTE[pPlant][DAMAGE_OFFSET] ^= DAMAGE_BIT                               ' after the seal: the stored CRC no longer matches
+        BYTE[pPlant][DAMAGE_OFFSET] ^= DAMAGE_BIT                                                   ' after the seal: the stored CRC no longer matches
         audit.plantAt(badCopy)
         utils.evaluateSubValue(audit.plantErrorCount(), @"both copies planted raw", NO_ERRORS)
         bSetUp := audit.plantErrorCount() == NO_ERRORS
         audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
         pAbsentName := 0
         audit.addExpect(fsck.V2_BLOCK_CRC, badCopy)
-        audit.addExpect(fsck.V3_TWO_GENERATIONS, otherBody)                     ' the older copy of the pair
+        audit.addExpect(fsck.V3_TWO_GENERATIONS, otherBody)                                         ' the older copy of the pair
     audit.auditForget()
     reportStep(TRUE)
     repairStep()
@@ -1087,7 +1107,7 @@ PRI testV14File() | blockAddr
 ' @local blockAddr - the planted block
 
     utils.startTestGroup(@"a v1.4 file planted raw beside v2 files")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pThirdKept := @v14Name
     utils.startTest(@"unmount and plant a one-block v1.4 file, its name CRC and block CRC computed here")
     if unmountedForPlant(FALSE)
@@ -1098,7 +1118,8 @@ PRI testV14File() | blockAddr
         bytemove(pPlant + audit.FORMAT_NAME_OFFSET, @v14Name, strsize(@v14Name) + audit.FORMAT_TERMINATOR_BYTES)
         audit.patternFill(pPlant + audit.FORMAT_HEAD_DATA, FILE_START, V14_BYTES, V14_SEED)
         audit.sealActive(audit.FORMAT_LIFE_FIRST)
-        blockAddr := audit.pickFreeAddr(TOP_ADDR)
+        blockAddr := audit.pickRandomRawFree(0, TOP_ADDR, @copyAddrs, NO_BLOCKS)
+        DEBUG("  the v1.4 head at ", uhex_word_(blockAddr))
         audit.plantAt(blockAddr)
         utils.evaluateSubValue(audit.rawFirstLong(blockAddr), @"the v1.4 head reads back", LONG[pPlant][0])
         bSetUp := audit.plantErrorCount() == NO_ERRORS
@@ -1230,7 +1251,7 @@ PRI testProtectedCancel() | digestBefore, mountStatus, errCode
     utils.startTest(@"clear the protection with $04, $50, then $01 $00: status register 1 reads $00")
     setProtection(SR1_UNPROTECTED)
     audit.auditForget()                                 ' the status register writes are outside any audit: the next begin scans
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, TRUE)    ' the one-block file's head in the top block, which the group protects
     pThirdKept := @damagedName
 
     utils.startTest(@"unmount and plant a copy of the top block one generation on, active: the top block holds the older copy")
@@ -1289,11 +1310,15 @@ PRI testProtectedCommit() | handle, bWritten, rawStatus, digestBefore, nameStatu
     utils.startTestGroup(@"w over a file in the pinned top block: the chip refuses both copies of the new head, the old file stays")
     utils.startTest(@"clear the protection with $04, $50, then $01 $00: status register 1 reads $00")
     setProtection(SR1_UNPROTECTED)
-    audit.auditForget()                                                                   ' the status register writes are outside any audit: the next begin scans
+    audit.auditForget()                                                            ' the status register writes are outside any audit: the next begin scans
 
     utils.startTest(@"set up: a one-block file in the top block, audited; the two free blocks below it programmed raw and read back; the file opened with w and its new bytes written")
     bSetUp := countedFormat()
+    nameStatus := audit.steerTo(TOP_ADDR)                                          ' the group is about the top block: the file's one allocation takes it
     bSetUp := countedWrite(@smallName, SMALL_BYTES, SMALL_SEED) and bSetUp
+    audit.unsteer()
+    utils.evaluateSubStatus(nameStatus, @"name the top block for the file", flash.SUCCESS)
+    bSetUp := bSetUp and nameStatus == flash.SUCCESS
     utils.evaluateSubValue(audit.fileBlock(@smallName, HEAD_PLACE), @"the file's head is the top block", TOP_ADDR)
     utils.evaluateSubValue(audit.pickTableFreeFrom(TOP_ADDR), @"the highest free block below the top", FIRST_REFUSED_ADDR)
     utils.evaluateSubValue(audit.pickTableFreeFrom(FIRST_REFUSED_ADDR - ONE_BLOCK), @"the next free block below it", SECOND_REFUSED_ADDR)
@@ -1304,12 +1329,12 @@ PRI testProtectedCommit() | handle, bWritten, rawStatus, digestBefore, nameStatu
     utils.evaluateSubStatus(rawStatus, @"raw_write_block() of the second free block", flash.SUCCESS)
     utils.evaluateSubValue(blockHolds(FIRST_REFUSED_ADDR, pPlant), @"positive control: the first free block reads back as programmed", TRUE)
     utils.evaluateSubValue(blockHolds(SECOND_REFUSED_ADDR, pPlant), @"positive control: the second free block reads back as programmed", TRUE)
-    audit.auditForget()                                                                   ' the raw writes changed the flash outside any audit
+    audit.auditForget()                                                            ' the raw writes changed the flash outside any audit
     handle := flash.open(@smallName, flash.FILEMODE_WRITE)
     utils.evaluateSubValue(audit.isUsableHandle(handle), @"the file is open for writing", TRUE)
     bWritten := FALSE
     if audit.isUsableHandle(handle)
-        bWritten := audit.writePattern(handle, FILE_START, SMALL_BYTES, NEW_SEED, FALSE)  ' they fit the block, in the buffer
+        bWritten := audit.writePattern(handle, FILE_START, SMALL_BYTES, NEW_SEED)  ' they fit the block, in the buffer
     utils.evaluateSubValue(bWritten, @"the new bytes are written", TRUE)
     bSetUp := bSetUp and bWritten and audit.fileBlock(@smallName, HEAD_PLACE) == TOP_ADDR
     bSetUp := bSetUp and audit.pickTableFreeFrom(TOP_ADDR) == FIRST_REFUSED_ADDR and audit.pickTableFreeFrom(FIRST_REFUSED_ADDR - ONE_BLOCK) == SECOND_REFUSED_ADDR
@@ -1323,7 +1348,7 @@ PRI testProtectedCommit() | handle, bWritten, rawStatus, digestBefore, nameStatu
     if bSetUp and bRegisterSet and countedCheck(TRUE)
         digestBefore := fsck.flash_digest()
         nameStatus := audit.steerTo(TOP_ADDR)
-        closeStatus := flash.close(handle)                                                ' each copy's erase and pages reach the chip, which refuses them; the chip is never busy
+        closeStatus := flash.close(handle)                                         ' each copy's erase and pages reach the chip, which refuses them; the chip is never busy
         errCode := flash.error()
         audit.unsteer()
         utils.evaluateSubStatus(nameStatus, @"name the top block", flash.SUCCESS)
@@ -1343,7 +1368,7 @@ PRI testProtectedCommit() | handle, bWritten, rawStatus, digestBefore, nameStatu
     utils.startTest(@"clear the protection with $04, $50, then $01 $00 before the recovering mount: status register 1 reads $00")
     setProtection(SR1_UNPROTECTED)
     audit.auditForget()
-    audit.beginExpect(TRUE, flash.SUCCESS)                                                ' the refused blocks are free and the old file whole: nothing to repair
+    audit.beginExpect(TRUE, flash.SUCCESS)                                         ' the refused blocks are free and the old file whole: nothing to repair
     pFirstKept := @smallName
     pSecondKept := 0
     pThirdKept := 0
@@ -1373,7 +1398,7 @@ PRI testHeldCancelErase() | armStatus, mountStatus, bArmed, disarmStatus
 ' @local disarmStatus - what TEST_holdWrites() returned when it disarmed the hold
 
     utils.startTestGroup(@"a duplicate ID: the older copy's cancel program and its resend held, so mount() erases the block")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pThirdKept := @damagedName
     utils.startTest(@"unmount and plant a copy of the two-block file's body one generation on, active")
     if unmountedForPlant(TRUE)
@@ -1420,7 +1445,7 @@ PRI testRefusedCancel() | armStatus, mountStatus, errCode, bArmed, disarmStatus,
 ' @local digestBefore - flash_digest() before the mount
 
     utils.startTestGroup(@"a duplicate ID: the older copy's cancel program, its resend and its erase held, so mount() fails")
-    threeFilesStep(FALSE)
+    threeFilesStep(NO_PLACE, NO_ROOM, NO_ROOM, FALSE)
     pThirdKept := @damagedName
     utils.startTest(@"unmount and plant a copy of the two-block file's body one generation on, active")
     if unmountedForPlant(TRUE)
@@ -1452,7 +1477,7 @@ PRI testRefusedCancel() | armStatus, mountStatus, errCode, bArmed, disarmStatus,
 #endif
 
 PRI plantNewerCopy(blockAddr)
-' Plant a copy of an active block one generation on, active, in the highest block below the top that is not active, and declare the violation the pair makes: V3 at the block, which becomes the older copy; mount() keeps the copy and cancels the block, and its status is SUCCESS.
+' Plant a copy of an active block one generation on, active, in a block below the top that is not active, picked at random, and declare the violation the pair makes: V3 at the block, which becomes the older copy; mount() keeps the copy and cancels the block, and its status is SUCCESS.
 
 ' @param blockAddr - the active block, the older copy
 
@@ -1461,13 +1486,15 @@ PRI plantNewerCopy(blockAddr)
     olderFirst := audit.rawFirstLong(blockAddr)
     audit.copyBlock(blockAddr)
     audit.sealActive(audit.formatNextLife(audit.formatLife(LONG[pPlant][0])))
-    newerAddr := audit.pickFreeAddr(TOP_ADDR)
+    copyAddrs[0] := blockAddr
+    newerAddr := audit.pickRandomRawFree(0, TOP_ADDR - ONE_BLOCK, @copyAddrs, ONE_BLOCK)  ' below the top, which the protection groups protect
+    DEBUG("  the newer copy at ", uhex_word_(newerAddr), "; the older at ", uhex_word_(blockAddr))
     audit.plantAt(newerAddr)
     utils.evaluateSubValue(audit.rawFirstLong(newerAddr), @"the copy reads back", LONG[pPlant][0])
     bSetUp := audit.plantErrorCount() == NO_ERRORS
     audit.beginExpect(FALSE, flash.SUCCESS)
     pAbsentName := 0
-    audit.addExpect(fsck.V3_TWO_GENERATIONS, blockAddr)                         ' the older copy
+    audit.addExpect(fsck.V3_TWO_GENERATIONS, blockAddr)                                   ' the older copy
 
 PRI setProtection(value) | status, statusValue, settleReads
 ' Write status register 1's volatile bits with writeStatus(), read the register once BUSY is clear, and record the write, the read and the value read as sub-checks. bRegisterSet is TRUE when all three passed.
@@ -1766,9 +1793,62 @@ PRI countedDelete(pName) : bDeleted | status
     status := flash.delete(pName)
     audit.expectFileRemoved(pName)
     bDeleted := audit.auditEnd()
-    utils.evaluateSubStatus(status, @"delete() of the spacer file", flash.SUCCESS)
-    utils.evaluateSubValue(bDeleted, @"auditEnd(): delete() cancelled every block of the spacer file, exactly and only", TRUE)
+    utils.evaluateSubStatus(status, @"delete() of the file to write again", flash.SUCCESS)
+    utils.evaluateSubValue(bDeleted, @"auditEnd(): delete() cancelled every block of the file, exactly and only", TRUE)
     bDeleted := bDeleted and status == flash.SUCCESS
+
+PRI hasRoom(place, aboveCnt, belowCnt) : bRoom | blockAddr
+' Tell whether a block of the two-block file has as many free blocks above it and below it as a group needs, from the mounted driver's table.
+
+' @param place - HEAD_PLACE or BODY_PLACE, or NO_PLACE when none needs room
+' @param aboveCnt - free blocks needed above it
+' @param belowCnt - free blocks needed below it
+' @returns bRoom - TRUE when it has them, or with NO_PLACE
+
+' Local Variables:
+' @local blockAddr - the block
+
+    bRoom := TRUE
+    if place <> NO_PLACE
+        blockAddr := audit.fileBlock(@otherName, place)
+        bRoom := blockAddr >= 0 and freeBetween(blockAddr + ONE_BLOCK, TOP_ADDR) >= aboveCnt and freeBetween(0, blockAddr - ONE_BLOCK) >= belowCnt
+
+PRI freeBetween(lowAddr, highAddr) : freeCnt | blockAddr
+' Count the blocks from one address to another, both included, that the mounted driver's table holds free.
+
+' @param lowAddr - the lowest block
+' @param highAddr - the highest block: below lowAddr, the count is 0
+' @returns freeCnt - the free blocks
+
+' Local Variables:
+' @local blockAddr - the block looked at
+
+    freeCnt := 0
+    blockAddr := lowAddr - 1
+    repeat while ++blockAddr <= highAddr
+        if flash.TEST_blockStateOf(blockAddr) == flash.B_FREE
+            freeCnt++
+
+PRI sortDown(pAddrs, firstIdx, lastIdx) | passIdx, scanIdx, heldAddr
+' Sort a run of a list of block addresses, highest first.
+
+' @param pAddrs - address of the list
+' @param firstIdx - the first entry of the run
+' @param lastIdx - the last entry of the run
+
+' Local Variables:
+' @local passIdx - the entry being placed
+' @local scanIdx - the entry compared with it
+' @local heldAddr - an address being exchanged
+
+    passIdx := firstIdx - 1
+    repeat while ++passIdx < lastIdx
+        scanIdx := passIdx
+        repeat while ++scanIdx <= lastIdx
+            if LONG[pAddrs][scanIdx] > LONG[pAddrs][passIdx]
+                heldAddr := LONG[pAddrs][passIdx]
+                LONG[pAddrs][passIdx] := LONG[pAddrs][scanIdx]
+                LONG[pAddrs][scanIdx] := heldAddr
 
 PRI countedCheck(bFull) : bChecked
 ' Run check() or check_full() with the harness's runCheck(), and record its verdict as a sub-check.

@@ -178,10 +178,9 @@ PUB go() | status
         utils.startTestGroup(@"rename() of a closed file")
         utils.startTest(@"format() leaves a formatted flash")
         utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
-        audit.steerReset()
 
         utils.startTest(@"set up the file")
-        utils.evaluateSubValue(audit.writeFile(@oldName, DATA_BYTES, SEED_DATA, TRUE), @"writeFile()", TRUE)
+        utils.evaluateSubValue(audit.writeFile(@oldName, DATA_BYTES, SEED_DATA), @"writeFile()", TRUE)
 
         renameSucceeds(@oldName, @newName)
 
@@ -210,17 +209,16 @@ PRI renameSucceeds(pOldName, pNewName) | status, errCode
 
     utils.startTest(@"rename() of a closed file")
     audit.auditBegin()
-    audit.steer()                                       ' the block the new head takes is named, so that no block moves
+    audit.allocates(audit.AUDIT_ONE_BLOCK)              ' the new head takes a block the driver picks, which may move a block first
     status := flash.rename(pOldName, pNewName)
     errCode := flash.error()                            ' read before anything else calls the driver
-    audit.unsteer()
     utils.evaluateSubStatus(status, @"rename()", flash.SUCCESS)
     utils.evaluateSubStatus(errCode, @"error() after rename()", flash.SUCCESS)
     audit.expectRenamed(pOldName, pNewName)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the head block was rewritten under the new name, exactly and only", TRUE)
 ```
 
-In `renameSucceeds()` the pattern is everything from `audit.auditBegin()` to `audit.auditEnd()`: begin, steer so that the call takes a named block and moves nothing, make the call and keep its status and `error()`, check both against what the test intends, declare what the call changed, and end. `go()` around it is the setup and the group end that every program repeats. The two top lines of the program's CON, `DEBUG_COGS` and `DEBUG_PIN_RX`, are required, as [Determine debug output routing](#determine-debug-output-routing-rt_spin2-files) explains. For a real starting point, copy **RT_rename_delete_tests.spin2**: it has the helpers for a call that succeeds, a call that is refused, a file made under audit and a group end, and it is small enough to read in one sitting.
+In `renameSucceeds()` the pattern is everything from `audit.auditBegin()` to `audit.auditEnd()`: begin, record the allocations the call makes, make the call and keep its status and `error()`, check both against what the test intends, declare what the call changed, and end. The driver picks the block as it does for any user, and the audit proves any block that pick moved. `go()` around it is the setup and the group end that every program repeats. The two top lines of the program's CON, `DEBUG_COGS` and `DEBUG_PIN_RX`, are required, as [Determine debug output routing](#determine-debug-output-routing-rt_spin2-files) explains. For a real starting point, copy **RT_rename_delete_tests.spin2**: it has the helpers for a call that succeeds, a call that is refused, a file made under audit and a group end, and it is small enough to read in one sitting.
 
 A test records its verdicts with **RT_utilities.spin2**, which keeps the pass and fail counts and prints the `RESULT:` line that the runner judges. Name the file `RT_<what>_tests.spin2`, and the runner picks it up with the others. The top of **RT_audit_utilities.spin2** lists every expectation and helper and says what each checks. When you add a program, add its row to [Regression Tests](RegresssionTests/README.md) and its behaviors to [Test Coverage](RegresssionTests/COVERAGE.md); the run's log gives its counts.
 

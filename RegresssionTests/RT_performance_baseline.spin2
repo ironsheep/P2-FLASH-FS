@@ -60,8 +60,10 @@
   sent with TEST_sendFlashCommand() and timed until status register 1 shows BUSY clear, on three sets
   of blocks: every block the timed whole-body-block writes of the 690 KB file programmed (the mean
   write less this mean is the time of a block write that is not the erase), the blocks at the top of
-  the flash, where every steered write of the suite starts, and as many blocks in the middle of the
-  flash, which the suite writes far less often.  The erases are made after the format of
+  the flash, and as many blocks in the middle of it: a difference between those two is wear one of
+  the regions took and the other did not.  The driver picks every block the timed writes take, as it
+  does for a user, so a write whose pick lands on a file's block includes the move of that block.
+  The erases are made after the format of
   the populated flash, on free blocks: an erased block is free, and the audit's proof of a format,
   made after them, finds the flash formatted.
 
@@ -129,8 +131,8 @@ CON ' ---- Chunks and Data ----
 CON ' ---- Sector Erases ----
 
     ERASE_SET_BLOCKS    = 8                                         ' blocks of each fixed set the sector erase is timed on
-    MOST_WRITTEN_TOP    = flash.BLOCKS - 1                          ' the highest block of the set the suite writes most: every steered write starts at the top
-    LEAST_WRITTEN_TOP   = flash.BLOCKS / 2                          ' the highest block of the set it writes far less often, in the middle of the flash
+    TOP_SET_HIGHEST     = flash.BLOCKS - 1                          ' the highest block of the set at the top of the flash
+    MIDDLE_SET_HIGHEST  = flash.BLOCKS / 2                          ' the highest block of the set in the middle of the flash, which the top set is compared with
     OP_READ_STATUS      = $05                                       ' read status register 1
     OP_WRITE_ENABLE     = $06                                       ' set the write enable latch, which the erase needs
     OP_ERASE_SECTOR     = $20                                       ' erase 4 KB, a 24-bit address after the opcode
@@ -166,9 +168,9 @@ CON ' ---- Table Rows ----
     '  ROW_SEEK_FAR                                   - seek to the last byte of the large file
     '  ROW_CAN_MOUNT, ROW_MOUNT, ROW_FORMAT           - can_mount(), mount() and format() of the populated flash
     '  ROW_ERASE_WRITTEN                              - mean sector erase of the blocks the timed whole-body-block writes programmed
-    '  ROW_ERASE_MOST, ROW_ERASE_LEAST                - mean sector erase of the top blocks, and of as many in the middle of the flash
+    '  ROW_ERASE_TOP, ROW_ERASE_MIDDLE                - mean sector erase of the top blocks, and of as many in the middle of the flash
     '  ROW_COUNT                                      - the number of rows
-    #0, ROW_OPEN_ONE, ROW_OPEN_FIFTY, ROW_OPEN_HUNDRED, ROW_NEW_ONE, ROW_NEW_FIFTY, ROW_NEW_HUNDRED, ROW_FLUSH_HEAD, ROW_WRITE_SMALL, ROW_READ_SMALL, ROW_WRITE_MEDIUM, ROW_READ_MEDIUM, ROW_WRITE_LARGE, ROW_READ_LARGE, ROW_BLOCK_MEAN, ROW_BLOCK_MAX, ROW_SEEK_FAR, ROW_CAN_MOUNT, ROW_MOUNT, ROW_FORMAT, ROW_ERASE_WRITTEN, ROW_ERASE_MOST, ROW_ERASE_LEAST, ROW_COUNT
+    #0, ROW_OPEN_ONE, ROW_OPEN_FIFTY, ROW_OPEN_HUNDRED, ROW_NEW_ONE, ROW_NEW_FIFTY, ROW_NEW_HUNDRED, ROW_FLUSH_HEAD, ROW_WRITE_SMALL, ROW_READ_SMALL, ROW_WRITE_MEDIUM, ROW_READ_MEDIUM, ROW_WRITE_LARGE, ROW_READ_LARGE, ROW_BLOCK_MEAN, ROW_BLOCK_MAX, ROW_SEEK_FAR, ROW_CAN_MOUNT, ROW_MOUNT, ROW_FORMAT, ROW_ERASE_WRITTEN, ROW_ERASE_TOP, ROW_ERASE_MIDDLE, ROW_COUNT
 
 DAT  ' ---- Files and Buffers ----
 
@@ -231,7 +233,6 @@ PUB go() | status, pFailedCall
     pFailedCall := @"format()"
     status := flash.format()
     bStartFormatted := audit.auditFormatted()           ' the proof of the format, before any bracket opens; reportAll() records it
-    audit.steerReset()                                  ' the blocks the writes are steered to start at the top
     if status == flash.SUCCESS
         pFailedCall := @"mount()"
         status := flash.mount()
@@ -422,14 +423,14 @@ PRI measureFlush() | handle, startMs, startCt, elapsedTicks, bSound, headCount, 
     handle := flash.open(@flushFile, flash.FILEMODE_WRITE)
     if handle >= utils.FIRST_HANDLE
         headCount := flash.write(handle, @chunkBuf, flash.BYTES_IN_HEAD_BLOCK)  ' fills the head block; nothing is programmed yet
-        audit.steer()                                                           ' names the block the next write takes, before the bracket
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                  ' the next write programs the head block in a block the driver picks
         startMs := getms()
         startCt := GETCT()
         flushCount := flash.write(handle, @chunkBuf + flash.BYTES_IN_HEAD_BLOCK, ONE_BYTE)
         elapsedTicks := GETCT() - startCt
         bSound := bracketSound(elapsedTicks, startMs)
         swAdd(elapsedTicks, bSound)
-        closeStatus := audit.closeFile(handle, TRUE)                            ' names the block the close takes, then clears the name
+        closeStatus := audit.closeFile(handle)                                  ' records the allocation the close makes
         bCompleted := headCount == flash.BYTES_IN_HEAD_BLOCK AND flushCount == ONE_BYTE AND closeStatus == flash.SUCCESS AND swSound
     audit.expectNewFile(@flushFile, SEED_FLUSH, FLUSH_FILE_BYTES)
     bAudited := audit.auditEnd()                                                ' after the bracket
@@ -514,7 +515,7 @@ PRI transferWrite(pFilename, byteCount, seed) : bCompleted | handle, chunkIdx, c
         repeat while writtenCount < byteCount
             chunkLen := chunkLength(chunkIdx, byteCount - writtenCount)
             audit.patternFill(@chunkBuf, writtenCount, chunkLen, seed)
-            audit.steer()                               ' names the block the call takes, before its bracket
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' the call may program a block the driver picks, before its bracket
             startMs := getms()
             startCt := GETCT()
             writeCount := flash.write(handle, @chunkBuf, chunkLen)
@@ -527,14 +528,13 @@ PRI transferWrite(pFilename, byteCount, seed) : bCompleted | handle, chunkIdx, c
             if writeCount <> chunkLen
                 quit
             writtenCount += writeCount
-        audit.steer()                                   ' names the block the close takes, before its bracket
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close programs the last block in a block the driver picks, before its bracket
         startMs := getms()
         startCt := GETCT()
         closeStatus := flash.close(handle)
         elapsedTicks := GETCT() - startCt
         bSound := bracketSound(elapsedTicks, startMs)
         swAdd(elapsedTicks, bSound)
-        audit.unsteer()                                 ' no later allocation takes the block it named
         bCompleted := writtenCount == byteCount AND closeStatus == flash.SUCCESS AND swSound
 
 PRI transferRead(pFilename, byteCount, seed) : bCompleted, bMatched | handle, chunkIdx, chunkLen, readTotal, readCount, startMs, startCt, elapsedTicks, bSound, closeStatus
@@ -747,13 +747,13 @@ PRI measureErases() | bErasesAudited
 ' @local bErasesAudited - TRUE when the proof of the formatted flash after the erases passed
 
     eraseRow(ROW_ERASE_WRITTEN, @largeChain, FULL_BODY_CALLS, bLargeChainOk)
-    fixedSetRow(ROW_ERASE_MOST, MOST_WRITTEN_TOP)
-    fixedSetRow(ROW_ERASE_LEAST, LEAST_WRITTEN_TOP)
+    fixedSetRow(ROW_ERASE_TOP, TOP_SET_HIGHEST)
+    fixedSetRow(ROW_ERASE_MIDDLE, MIDDLE_SET_HIGHEST)
     audit.auditForget()                                 ' the proof after the format holds the blocks as it left them: the erased ones are proved free from the flash alone
     bErasesAudited := audit.auditFormatted()
     setAudited(ROW_ERASE_WRITTEN, bErasesAudited)
-    setAudited(ROW_ERASE_MOST, bErasesAudited)
-    setAudited(ROW_ERASE_LEAST, bErasesAudited)
+    setAudited(ROW_ERASE_TOP, bErasesAudited)
+    setAudited(ROW_ERASE_MIDDLE, bErasesAudited)
 
 PRI fixedSetRow(rowIdx, topAddr) | blockIdx
 ' Time the sector erase of ERASE_SET_BLOCKS blocks, from a block down, as one row.
@@ -939,7 +939,7 @@ PRI rowName(rowIdx) : pName
         ROW_MOUNT: pName := @"mount() of the populated flash"
         ROW_FORMAT: pName := @"format() of the populated flash, including its mount"
         ROW_ERASE_WRITTEN: pName := @"sector erase alone: mean over the blocks the timed whole-body-block writes programmed"
-        ROW_ERASE_MOST: pName := @"sector erase alone: mean over the 8 top blocks, where every steered write starts"
+        ROW_ERASE_TOP: pName := @"sector erase alone: mean over the 8 top blocks"
         other: pName := @"sector erase alone: mean over 8 blocks in the middle of the flash"
 
 PRI recordRow(rowIdx, byteCount, bCompleted, bVerified)

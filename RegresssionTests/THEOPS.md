@@ -64,7 +64,7 @@ Additional pages:
 
 **A fork**: what an open writer has written and not yet committed, an inactive first block and the active body blocks after it, which no file's head reaches. `close()`, `flush()` or `sync()` commits it by activating the first block, and `abandon()` cancels it. See [What a correct flash holds](../THEOPSv2.md#what-a-correct-flash-holds).
 
-**Steering**: naming the free block a call will take, so that an audit is the same on every run. See [Steering](#steering).
+**An allocation**: a block the driver takes for a call, picked at random as it is for every user. A pick that lands on a file's block moves that block first. A test records each call's allocations with `allocates()`, and the audit allows that many moves. See [Allocations and moves](#allocations-and-moves).
 
 **A seed**: the number that fixes every byte of a file the suite writes. The bytes are regenerated from it when they are checked, never stored.
 
@@ -108,7 +108,7 @@ Here's a quick diagram of one audited call.
 auditBegin()          keep the last end's tables (the chain), or check() and snapshot()
    |                  the journal window is already open at the chain point
    v
-the call              steered, so the audit is the same on every run
+the call              its allocations recorded; the driver picks their blocks
    |
    v
 expect...()           one declaration for each change the call should make
@@ -152,11 +152,15 @@ Because nothing is stored, a file of 1 MB costs the suite no RAM and the compari
 
 The write helpers, `writeFile()`, `appendFile()`, `writeAndClose()`, `writePattern()`, `closeFile()` and `rewriteAt()`, write in chunks of at most one body block's data bytes, 4,088. A chunk then crosses at most one block end and makes at most one allocation.
 
-### Steering
+### Allocations and moves
 
-The driver chooses a free block at random, and may move a block it finds in the way, as [Locating a next block to allocate to a file](../THEOPSv2.md#locating-a-next-block-to-allocate-to-a-file-l) says. An audit that depended on that choice would differ from run to run. With `bSteer` set, a helper names a free block with `TEST_setTargetBlock()` before each call that can allocate, so the allocation takes the block named and moves nothing. Where a call really does move blocks, the test declares it with `expectMoved()`, `expectMovedUpTo()` or `expectMovedAny()`, and the audit proves each moved copy by its payload. A move of a new file's head after its commit is declared apart, with `expectHeadMoved()`, because nothing on the flash tells it from a head the driver activated a step on (R3).
+The driver chooses a block at random, and moves a file's block that the pick lands on, as [Locating a next block to allocate to a file](../THEOPSv2.md#locating-a-next-block-to-allocate-to-a-file-l) says. The suite leaves that choice to the driver, as every user does: a test that chose the blocks would certify a path no user runs, and it would wear one region of the flash. So each audit is not the same on every run, and it does not need to be. The write helpers record each allocation they make with `allocates()`, and a test records those of a call it makes itself. One allocation moves at most one block, so `auditEnd()` allows as many moves, a new file's head moved after its commit included, as the allocations recorded. It proves each moved copy by its payload. An audit with no allocation recorded and no move declared still expects no move. A test that knows a call must move a block declares it with `expectMoved()`, which is then the least the audit accepts.
 
-A block an open handle will replace is pinned: the block a `"w"` or `"a"` commit replaces, until that commit has cancelled it, and the block in the buffer of an `"r+"` or `"w+"` handle. No allocation moves it. A test that names a pinned block finds the allocation takes the highest free block at or below it, the block `steer()` would name from there and `pickTableFreeFrom()` gives, and the name stays set. With no free block there the name is cleared and the driver picks as it does with no name.
+The journal names every block a call erases or programs, so a move is never missed. A call whose allocations, each with a move, could send more commands than the journal's record memory holds is read whole instead: the harness sees that from the allocations recorded, and only then excuses the overflow.
+
+A test names one block for an allocation, with `steerTo()`, only when its question is about that block: a block planted raw, a block an open handle has pinned, a move forced on purpose, or the flash's top block, which the write-protection groups protect. Where any free block would do, it takes one at random with `pickRandomFree()`, and its log shows the block.
+
+A block an open handle will replace is pinned: the block a `"w"` or `"a"` commit replaces, until that commit has cancelled it, and the block in the buffer of an `"r+"` or `"w+"` handle. No allocation moves it. A test that names a pinned block finds the allocation takes the highest free block at or below it, the block `pickTableFreeFrom()` gives, and the name stays set. With no free block there the name is cleared and the driver picks as it does with no name.
 
 ### The rules inside the audit
 
@@ -173,7 +177,7 @@ The header of **RT_audit_utilities.spin2** states eight rules for how blocks wri
 | R7 | with a writer open, `expectNoChange()` means no block differs, a head copy or a body block included |
 | R8 | a fork of the begin that `abandon()` cancels is proved cancelled, every block of it, every byte |
 
-A commit or a rewrite always stands one lifecycle on from the copy it replaces, because that copy is pinned while its handle holds the lifecycle (see [Steering](#steering)). A copy that stands no step on is one step short of its one copy, and R3 counts it as two moves.
+A commit or a rewrite always stands one lifecycle on from the copy it replaces, because that copy is pinned while its handle holds the lifecycle (see [Allocations and moves](#allocations-and-moves)). A copy that stands no step on is one step short of its one copy, and R3 counts it as two moves.
 
 ### The chain
 

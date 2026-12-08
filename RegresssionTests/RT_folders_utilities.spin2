@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -333,13 +333,11 @@ PUB createFile(pPath, fillValue, byteCount) : status | bNamed, blockCnt
     if byteCount > 0
         blockCnt := audit.formatBlockCount(byteCount)
     if blockCnt > 0
-        audit.steer()                                   ' the first allocation takes the block named; any later one picks at random
+        audit.allocates(blockCnt)                       ' the call takes a block for each block of the file
     status := dfs.create_file(pPath, fillValue, byteCount)
-    audit.unsteer()
     if status == dfs.SUCCESS
         audit.expectRunFill(0, byteCount, fillValue)
         audit.expectNewFile(namedOrNone(bNamed, @nameA), 0, byteCount)
-        declareMoves(blockCnt)
     else
         audit.expectNoChange()
     auditEndOp(@"create_file()")
@@ -358,9 +356,8 @@ PUB renameFile(pOldPath, pNewPath) : status | bOldNamed, bNewNamed
     bOldNamed := resolvePath(pOldPath, @nameA, FALSE)
     bNewNamed := resolvePath(pNewPath, @nameB, FALSE)
     audit.auditBegin()
-    audit.steer()                                       ' the new head block takes the block named
+    audit.allocates(audit.AUDIT_ONE_BLOCK)              ' the call takes one block for the new head
     status := dfs.rename(pOldPath, pNewPath)
-    audit.unsteer()
     if status == dfs.SUCCESS
         audit.expectRenamed(namedOrNone(bOldNamed, @nameA), namedOrNone(bNewNamed, @nameB))
     else
@@ -428,9 +425,8 @@ PUB moveFile(pPath, pDestFolder) : status | bNamed, bDestFits, bMovedNamed
     bMovedNamed := movedName()
     bMovedNamed := bNamed and bDestFits and bMovedNamed                         ' a move to a destination that is no folder name leaves no name the audit can find
     audit.auditBegin()
-    audit.steer()                                                               ' the new head block takes the block named
+    audit.allocates(audit.AUDIT_ONE_BLOCK)                                      ' the call takes one block for the new head
     status := dfs.moveFile(pPath, pDestFolder)
-    audit.unsteer()
     if status == dfs.SUCCESS
         audit.expectRenamed(namedOrNone(bNamed, @nameA), namedOrNone(bMovedNamed, @nameB))
     else
@@ -465,27 +461,24 @@ PUB copyFile(pSrcPath, pDstPath, source, value, byteCount) : status | bSrcNamed,
     if byteCount > 0
         blockCnt := audit.formatBlockCount(byteCount)
     if blockCnt > 0
-        audit.steer()                                   ' the first allocation takes the block named; any later one picks at random
+        audit.allocates(blockCnt)                       ' the copy takes a block for each block it writes
     status := dfs.copyFile(pSrcPath, pDstPath)
-    audit.unsteer()
     if status == dfs.SUCCESS
         declareRun(source, value, 0, byteCount)
         if bReplaced
             audit.expectFileReplaced(namedOrNone(bDstNamed, @nameB), value, byteCount)
         else
             audit.expectNewFile(namedOrNone(bDstNamed, @nameB), value, byteCount)
-        declareMoves(blockCnt)
     elseif bDstNamed and copyWroteNothing(status, blockCnt) == FALSE
         audit.expectForkCancelled(@nameB)               ' a copy that fails part way is backed out: the destination as it was, and no block of the copy left active
-        declareMoves(blockCnt)
     else
         audit.expectNoChange()                          ' a copy that failed before any block of it could be written
     auditEndOp(@"copyFile()")
 
 PUB auditedWrite(pPath, mode, source, value, startOffset, byteCount) : status | bNamed, handle, bExisted, doneCnt, chunkCnt, writeCount, pChunk
 '' Write bytes to a file opened with "w" or "a" inside an audit: open, write FILL_CHUNK_BYTES at a time, close; a new file, a file replaced,
-'' bytes appended, a file removed when nothing is written over one, or no change when the open fails. Each call that can allocate has
-'' a block named for it, and no write reaches past the end of two blocks, so no block is moved. A write of more than
+'' bytes appended, a file removed when nothing is written over one, or no change when the open fails. Each write and the close record one
+'' allocation, as no write reaches past the end of two blocks. A write of more than
 '' audit.AUDIT_JOURNAL_WHOLE_BYTES is audited from auditBeginWhole(): its commands are more than the journal holds.
 ''
 '' @param pPath - address of the path of the file
@@ -516,12 +509,10 @@ PUB auditedWrite(pPath, mode, source, value, startOffset, byteCount) : status | 
     audit.auditBegin()
 #endif
     bExisted := bNamed and audit.fileBlock(@nameA, 0) <> NO_BLOCK_FOUND
-    audit.steer()
     handle := dfs.open(pPath, mode)
     status := dfs.SUCCESS
     if handle < 0
         status := handle
-        audit.unsteer()
         audit.expectNoChange()
     else
         doneCnt := 0
@@ -535,14 +526,14 @@ PUB auditedWrite(pPath, mode, source, value, startOffset, byteCount) : status | 
                     audit.patternFill(@fillBuf, startOffset + doneCnt, chunkCnt, value)
                 other:
                     pChunk := value + doneCnt
-            audit.steer()
+            audit.allocates(audit.AUDIT_ONE_BLOCK)                              ' a chunk reaches past the end of at most one block
             writeCount := flash.write(handle, pChunk, chunkCnt)
             if writeCount <> chunkCnt
                 status := flash.error()
                 if status == dfs.SUCCESS
                     status := dfs.E_BAD_FILE_LENGTH
             doneCnt += chunkCnt
-        keepFirst(@status, audit.closeFile(handle, TRUE))
+        keepFirst(@status, audit.closeFile(handle))
         if byteCount == 0
             if bExisted and mode == dfs.FILEMODE_WRITE
                 audit.expectFileRemoved(namedOrNone(bNamed, @nameA))            ' nothing written over a file: no file is left
@@ -580,9 +571,9 @@ PUB auditedOpenCircular(pPath, mode, limitBytes) : handle
     handle := openWriter(pPath, mode, TRUE, limitBytes)
 
 PUB auditedClose(handle, source, value, startOffset, byteCount) : status
-'' Close a file. The handle of the writer auditedOpen() began an audit for is closed with a block named for its commit, and the audit ends with
-'' what the close must have made of the name: a new file or a file replaced of the bytes written, bytes appended, a name removed when nothing was
-'' written over a file, or no change. Any other handle is closed as flash.close() closes it.
+'' Close a file. The handle of the writer auditedOpen() began an audit for is closed with the allocations of the writes it made and of its commit
+'' recorded, and the audit ends with what the close must have made of the name: a new file or a file replaced of the bytes written, bytes
+'' appended, a name removed when nothing was written over a file, or no change. Any other handle is closed as flash.close() closes it.
 ''
 '' @param handle - the handle to close
 '' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES: the bytes the file now holds from startOffset
@@ -592,15 +583,15 @@ PUB auditedClose(handle, source, value, startOffset, byteCount) : status
 '' @returns status - what close() returned, for the caller to compare with the status it intends
 
     if bWriterAudit and handle == writerHandle
-        status := audit.closeFile(handle, TRUE)
+        status := audit.closeFile(handle)
         if writerMode <> dfs.FILEMODE_READ_EXTENDED
             auditWriterCommitted(source, value, startOffset, byteCount)
     else
         status := flash.close(handle)
 
 PUB auditedFlush(handle, source, value, startOffset, byteCount) : status
-'' Flush a writer opened by auditedOpen(): the block the flush takes is named, the flush commits the bytes written so far as an audit
-'' of a commit, and the writer stays open with an audit that appends what it writes next.
+'' Flush a writer opened by auditedOpen(): the flush commits the bytes written so far as an audit of a commit, with the allocation of the
+'' commit recorded, and the writer stays open with an audit that appends what it writes next.
 ''
 '' @param handle - the handle of the writer
 '' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES: the bytes the writer has written since its last commit
@@ -609,20 +600,22 @@ PUB auditedFlush(handle, source, value, startOffset, byteCount) : status
 '' @param byteCount - the bytes written since the last commit
 '' @returns status - what flush() returned, for the caller to compare with the status it intends
 
-    audit.steer()
+    audit.allocates(audit.AUDIT_ONE_BLOCK)              ' the flush writes the last block
     status := flash.flush(handle)
-    audit.unsteer()
     auditWriterCommitted(source, value, startOffset, byteCount)
     auditResumeWriter(handle)
 
 PUB auditWriterCommitted(source, value, startOffset, byteCount)
 '' End the audit of the open writer as a commit of its bytes, for a commit that no auditedClose() makes: an unmount() or a flush().
+'' It records the allocations of the writes the handle made before the commit, which the driver picks. The allocation of the commit itself
+'' is recorded by the call that makes it: closeFile(), auditedFlush(), or the program before its unmount().
 ''
 '' @param source - SOURCE_FILL, SOURCE_PATTERN or SOURCE_BYTES
 '' @param value - the value of each byte, the seed of the pattern, or the address of the bytes
 '' @param startOffset - the file offset of the first byte written
 '' @param byteCount - the bytes the handle wrote
 
+    audit.allocates(writeAllocations(startOffset, byteCount))
     expectWriterEnd(source, value, startOffset, byteCount)
     auditEndOp(@"commit of the writer")
     bWriterAudit := FALSE
@@ -637,7 +630,6 @@ PUB auditResumeWriter(handle)
     writerHandle := handle
     writerMode := dfs.FILEMODE_APPEND
     bWriterExisted := TRUE
-    audit.steer()
 
 PUB auditEndWriter(pWhat)
 '' End the audit of a writer opened for "r+", after the program declared its expectations.
@@ -742,13 +734,11 @@ PRI openWriter(pPath, mode, bCircular, limitBytes) : handle | bNamed
             BYTE[@nameW][0] := 0
         audit.auditBegin()
         bWriterExisted := bNamed and audit.fileBlock(@nameW, 0) <> NO_BLOCK_FOUND
-        audit.steer()                                   ' a call that allocates takes the block named
         if bCircular
             handle := dfs.open_circular(pPath, mode, limitBytes)
         else
             handle := dfs.open(pPath, mode)
         if handle < 0
-            audit.unsteer()
             auditEndNoChange(@"open() that fails")
         else
             bWriterAudit := TRUE
@@ -796,18 +786,26 @@ PRI declareRun(source, value, fileOffset, byteCount)
         SOURCE_BYTES:
             audit.expectRunBytes(value, fileOffset, byteCount)
 
-PRI declareMoves(blockCnt)
-' Declare the most blocks wear leveling can move while a call writes a file of blockCnt blocks with one block named. The call
-' allocates once for each block. The first allocation takes the block named, which is free, and moves none; that block holds the
-' file's first block, not yet active, until the call commits, so no later allocation takes it again. Each later allocation picks at
-' random and moves at most the one block it picks: blockCnt - 1 moves at most, a block picked and moved a second time counting twice.
-' A file of one block moves none, and nothing is declared for it. The call allocates nothing once its commit has activated the head, so
-' no pick can move the new head and no head step is declared: a new head a step on from 011 fails the audit.
+PRI writeAllocations(startOffset, byteCount) : allocCnt | crossCnt
+' Count the most allocations the writes of an audited writer made before its commit, from the file offsets the bytes lie at. The
+' writes of a "w", "a" or circular handle allocate a block each time the bytes reach past the end of a block: the blocks the bytes
+' reach into, less the one they start in; the commit's own allocation is not counted. A "w+" handle grows into a new last block
+' with two allocations, one for the new block and one for the rewrite of the block that links to it, and its commit rewrites the
+' last block and writes the head once more at the most: one more when the bytes reached past the end of a block.
 '
-' @param blockCnt - the blocks the file takes
+' @param startOffset - the file offset of the first byte written
+' @param byteCount - the bytes written
+' @returns allocCnt - the allocations to record
 
-    if blockCnt > 1
-        audit.expectMovedUpTo(blockCnt - 1)
+' Local Variables:
+' @local crossCnt - the block ends the bytes reach past
+
+    crossCnt := audit.formatBlockCount(startOffset + byteCount) - audit.formatBlockCount(startOffset)
+    allocCnt := crossCnt
+    if writerMode == dfs.FILEMODE_WRITE_EXTENDED
+        allocCnt := crossCnt + crossCnt
+        if crossCnt > 0
+            allocCnt++
 
 PRI copyWroteNothing(status, blockCnt) : bNothing
 ' Tell from the code copyFile() returned, and the blocks its source holds, whether the copy failed before it could write a block.

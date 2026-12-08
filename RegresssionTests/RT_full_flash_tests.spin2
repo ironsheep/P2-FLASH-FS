@@ -22,7 +22,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 
@@ -60,8 +60,10 @@
   The fixed mode runs on audited flash (RT_audit_utilities), and a full-resource program keeps the block
   balance: every case accounts for the blocks it takes and the blocks it frees, with the audits of the
   flash and, after each audit, the free count the driver reports.  Each call that changes the flash is
-  inside an audit, steered: a free block is named for each block the call allocates, so that no random
-  pick of the allocator moves a block of the main file.  The main file is written once whole, in chunks
+  inside an audit, and the driver picks every block the call allocates, as it does for a user: at random,
+  a pick that lands on a block of a file moving that block first.  The audit records the allocations of
+  each call and allows as many moves, each proved by its payload; a refused allocation changes nothing,
+  whichever block it picks.  The main file is written once whole, in chunks
   of the data each block holds, and audited once whole.  Each route to E_DRIVE_FULL that is only refused
   (open(), open_circular(), create_file() and rename() with no block free, a flush() or a read that
   finds no block for its rewrite) is audited as a call that changes no block, THEOPSv2.md "When too few
@@ -77,11 +79,10 @@
   the writer declared; and the audit of the close begins with the writer's blocks on the flash and
   expects each of them cancelled as it was, and no file of the name made or changed.  A flush() that
   finds no block keeps the writer and its blocks: its audit declares the writer and expects no block
-  of the flash, the writer's included, to differ.  A call that allocates more than once takes the block named for its first allocation and picks the
-  others at random: create_file() of several blocks may move one block for each further block, and its
-  audit expects at most that many moves, each proved a move.  A new "w+" file that grows into a second
-  block allocates twice in one write(), so the block named is taken twice and its first holder moved:
-  one move, which the audit expects.  Where the outcome of a case is the blocks and the block IDs given
+  of the flash, the writer's included, to differ.  A call that allocates more than once records each allocation:
+  create_file() of several blocks makes one for each block, and a new "w+" file that grows into a second
+  block allocates twice in one write(), for its body block and its head copy; the audit allows at most
+  that many moves, each proved a move.  Where the outcome of a case is the blocks and the block IDs given
   back, the driver's tables are compared with the audited flash (auditTables()).
 
   The read calls (exists(), file_size(), stats() and a file read back) are made after the audit of the
@@ -229,8 +230,9 @@ CON ' ---- Open Writers ----
     '  WRITER_SLOTS  - the number of writers a case can hold
     #0, WRITER_FIRST, WRITER_SECOND, WRITER_SLOTS
 
-    NO_WRITER   = 0                                                 ' the name address of a slot that holds no writer
-    GROW_MOVES  = 1                                                 ' moves of a new "w+" file that one write() grows into a second block with a block named: the second allocation takes the named block again, and moves the new last block out of it
+    NO_WRITER          = 0                                          ' the name address of a slot that holds no writer
+    CLOSE_TRIM_ALLOCS  = 2                                          ' allocations of the close of a circular file whose last block is still to be written and whose trim has a free block: the last block, and the new head block
+    GROW_ALLOCS        = 2                                          ' allocations of a new "w+" file that one write() grows into a second block: its body block, and the copy of its head block that the write then rewrites
 
 CON ' ---- Test Data ----
 
@@ -323,7 +325,6 @@ PUB go() | status, pFailedCall, crcRead
     if status == flash.SUCCESS
         utils.startTest(@"format() leaves a formatted flash")
         utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
-        audit.steerReset()                                                      ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
         utils.showChipAndDriverVersion()
@@ -520,17 +521,15 @@ PRI testExactFill() | handle, status, writeCount, closeStatus
     clearWorkspace()
     expectValue(@"free blocks before the write", freeBlockCount(), WORK_BLOCKS)
     audit.patternFill(@writeBuf, FIRST_OFFSET, WORK_BYTES, SEED_EXACT)
-    audit.steerReset()
     audit.auditBegin()                                  ' one audit from the open to the close that commits the file
     handle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_WRITE)
     expectStatus(@"open(,w)", status, flash.SUCCESS)
     if status == flash.SUCCESS
-        writeCount := steeredWrite(handle, @writeBuf, WORK_BYTES, FALSE)
+        writeCount := chunkedWrite(handle, @writeBuf, WORK_BYTES, FALSE)
         expectValue(@"bytes write() returned", writeCount, WORK_BYTES)
         expectStatus(@"error() after the write", flash.error(), flash.SUCCESS)
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close writes the last block
         closeStatus := utils.closeHandle(handle)
-        audit.unsteer()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
     expectBufferRuns(@writeBuf, WORK_BYTES)
     audit.expectNewFile(@caseFile, FIRST_OFFSET, WORK_BYTES)
@@ -558,13 +557,12 @@ PRI testMidBlockWrite() | handle, status, writeCount, writeError, closeStatus
     clearWorkspace()
     expectValue(@"free blocks before the write", freeBlockCount(), WORK_BLOCKS)
     audit.patternFill(@writeBuf, FIRST_OFFSET, BUF_BYTES, SEED_MID)
-    audit.steerReset()
     audit.auditBegin()                                  ' one audit from the open to the close: the refused calls between change no block, the close commits the bytes accepted
     handle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_WRITE)
     expectStatus(@"open(,w)", status, flash.SUCCESS)
     if status == flash.SUCCESS
         ' the workspace holds WORK_BYTES, so the last call is cut short after that many bytes in all: each call before it is one block of data
-        writeCount := steeredWrite(handle, @writeBuf, BUF_BYTES, FALSE)
+        writeCount := chunkedWrite(handle, @writeBuf, BUF_BYTES, FALSE)
         writeError := flash.error()
         expectValue(@"bytes write() returned", writeCount, WORK_BYTES)
         expectStatus(@"error() after the write", writeError, flash.E_DRIVE_FULL)
@@ -586,9 +584,8 @@ PRI testMidBlockWrite() | handle, status, writeCount, writeError, closeStatus
     utils.startTest(@"close() keeps the bytes that were accepted")
     expectStatus(@"the file is open", status, flash.SUCCESS)
     if status == flash.SUCCESS
-        audit.steer()                                   ' the close takes the last free block, which is named for it
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close writes the last block, in the last free block
         closeStatus := utils.closeHandle(handle)
-        audit.unsteer()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
     expectBufferRuns(@writeBuf, WORK_BYTES)
     audit.expectNewFile(@caseFile, FIRST_OFFSET, WORK_BYTES)
@@ -706,7 +703,6 @@ PRI shortWriteCase(pTitle, kindIdx) | roomBytes, handle, status, writeCount, sho
     expectValue(@"free blocks before the write", freeBlockCount(), ONE_BLOCK)
     audit.patternFill(@writeBuf, FIRST_OFFSET, HEAD_BYTES, SEED_SHORT)
     shortTail(kindIdx)
-    audit.steerReset()
     audit.auditBegin()                                                          ' one audit from the open to the close that commits the bytes that fitted
     handle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_WRITE)
     expectStatus(@"open(,w)", status, flash.SUCCESS)
@@ -721,9 +717,8 @@ PRI shortWriteCase(pTitle, kindIdx) | roomBytes, handle, status, writeCount, sho
         bReported := shortStatus <> flash.SUCCESS
         expectValue(@"the short write is reported", bReported, TRUE)
         expectStatus(@"error() after the short write", shortError, flash.E_DRIVE_FULL)
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                  ' the close writes the one block of the file, in the one free block
         closeStatus := utils.closeHandle(handle)
-        audit.unsteer()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
     audit.expectRun(FIRST_OFFSET, HEAD_BYTES - roomBytes, SEED_SHORT)
     audit.expectRunBytes(@tailBuf, HEAD_BYTES - roomBytes, roomBytes)           ' the bytes of the value that fitted, least significant first
@@ -782,16 +777,14 @@ PRI testAppend() | handle, status, writeCount, writeError, closeStatus, closeErr
     expectStatus(@"pad of the workspace", padTo(ONE_BLOCK, @padFile), flash.SUCCESS)
     expectValue(@"free blocks before the append", freeBlockCount(), ONE_BLOCK)
     audit.patternFill(@writeBuf, APPEND_BASE_BYTES, APPEND_FIT_BYTES, SEED_APPEND)
-    audit.steerReset()
     audit.auditBegin()                                  ' one audit from the open to the close that commits the bytes appended
     handle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_APPEND)
     expectStatus(@"open(,a)", status, flash.SUCCESS)
     if status == flash.SUCCESS
         writeCount := flash.write(handle, @writeBuf, APPEND_FIT_BYTES)
         expectValue(@"bytes write() returned", writeCount, APPEND_FIT_BYTES)
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close writes the appended last block, in the one free block
         closeStatus := utils.closeHandle(handle)
-        audit.unsteer()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
     audit.expectAppended(@caseFile, SEED_APPEND, APPEND_BASE_BYTES, APPEND_FIT_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the last block rewritten with the bytes appended, nothing else changed", TRUE)
@@ -803,7 +796,6 @@ PRI testAppend() | handle, status, writeCount, writeError, closeStatus, closeErr
     utils.startTest(@"append that needs a second block fills the last block and stops with E_DRIVE_FULL, and close() commits the bytes that fitted")
     expectValue(@"free blocks before the append", freeBlockCount(), ONE_BLOCK)
     audit.patternFill(@writeBuf, fitBytes, APPEND_SPAN_BYTES, SEED_APPEND)
-    audit.steerReset()
     audit.auditBegin()                                  ' one audit from the open to the close: the write that stops short programs no block, and the close commits the bytes it took
     handle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_APPEND)
     expectStatus(@"open(,a)", status, flash.SUCCESS)
@@ -814,10 +806,9 @@ PRI testAppend() | handle, status, writeCount, writeError, closeStatus, closeErr
         ' One block is free, so the write takes the bytes the last block has room for and close() commits them
         writeCount := flash.write(handle, @writeBuf, APPEND_SPAN_BYTES)
         writeError := flash.error()
-        audit.steer()                                   ' the close takes the one free block, which is named for it
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close writes the last block, in the one free block
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
-        audit.unsteer()
         expectValue(@"bytes write() returned: the room the last block had", writeCount, APPEND_ROOM_BYTES)
         expectStatus(@"error() after the write", writeError, flash.E_DRIVE_FULL)
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
@@ -853,26 +844,22 @@ PRI testRewrite() | handle, status, writeCount, closeStatus
     audit.patternFill(@writeBuf, FIRST_OFFSET, RMW_BYTES, SEED_NEW)
     ' the write covers the whole head block and the start of the body block, so each block is rewritten: the head block by the
     ' write, when it runs into the body block, and the body block by the close. Each rewrite is one allocation, in its own audit
-    audit.steerReset()
     audit.auditBegin()                                                          ' the open and the write, which rewrites the head block and keeps its bytes for the body block in the buffer
     handle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_READ_EXTENDED)
     expectStatus(@"open(,r+)", status, flash.SUCCESS)
     if status == flash.SUCCESS
-        audit.steer()                                                           ' the rewrite takes the one free block, which is named for it
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                  ' the write rewrites the head block, in the one free block
         writeCount := flash.write(handle, @writeBuf, RMW_BYTES)
-        audit.unsteer()
         expectValue(@"bytes write() returned", writeCount, RMW_BYTES)
     audit.expectRun(FIRST_OFFSET, RMW_BASE_BYTES, SEED_BASE)
     audit.expectRun(FIRST_OFFSET, HEAD_BYTES, SEED_NEW)                         ' the later run replaces the bytes of the earlier: the head block holds the new pattern, the body block still the base pattern
     audit.expectBlocksRewritten(@caseFile, ONE_BLOCK)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write rewrote the head block with the new bytes, nothing else changed", TRUE)
     expectValue(@"free blocks once the write rewrote the head block", freeBlockCount(), ONE_BLOCK)
-    audit.steerReset()                                                          ' the block the rewrite freed can lie above the block it took
     audit.auditBegin()                                                          ' the close, which rewrites the body block
     if status == flash.SUCCESS
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                  ' the close rewrites the body block, in the one free block
         closeStatus := utils.closeHandle(handle)
-        audit.unsteer()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
     audit.expectRun(FIRST_OFFSET, RMW_BASE_BYTES, SEED_BASE)
     audit.expectRun(FIRST_OFFSET, RMW_BYTES, SEED_NEW)
@@ -910,19 +897,17 @@ PRI testCircular() | handle, status, writeCount, closeStatus, closeError
     expectStatus(@"pad of the workspace", padTo(CIRC_BLOCKS, @padFile), flash.SUCCESS)
     expectValue(@"free blocks before the write", freeBlockCount(), CIRC_BLOCKS)
     audit.patternFill(@writeBuf, FIRST_OFFSET, CIRC_BYTES, SEED_CIRC)
-    audit.steerReset()
     audit.auditBegin()                                                          ' one audit from the open to the close that commits the file whole
     handle := flash.open_circular(@caseFile, flash.FILEMODE_APPEND, CIRC_LIMIT_BYTES)
     status := flash.error()
     expectStatus(@"open_circular(,a)", status, flash.SUCCESS)
     if status == flash.SUCCESS
         ' the last block of the file is written by close(), which takes the last free block, so the trim has none
-        writeCount := steeredWrite(handle, @writeBuf, CIRC_BYTES, FALSE)
+        writeCount := chunkedWrite(handle, @writeBuf, CIRC_BYTES, FALSE)
         expectValue(@"bytes write() returned", writeCount, CIRC_BYTES)
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                  ' the close writes the last block, in the last free block; the trim's allocation finds none and changes nothing
         closeStatus := utils.closeHandle(handle)
-        closeError := flash.error()                                             ' read before the name is cleared: a test control leaves its own status in error()
-        audit.unsteer()
+        closeError := flash.error()
         expectStatus(@"close()", closeStatus, flash.E_DRIVE_FULL)
         expectStatus(@"error() after close()", closeError, flash.E_DRIVE_FULL)
     audit.expectNewFile(@caseFile, SEED_CIRC, CIRC_BYTES)                       ' the file is committed whole, over its limit: the trim found no block
@@ -940,22 +925,19 @@ PRI testCircular() | handle, status, writeCount, closeStatus, closeError
     clearWorkspace()
     expectStatus(@"pad of the workspace", padTo(CIRC_BLOCKS + ONE_BLOCK, @padFile), flash.SUCCESS)
     expectValue(@"free blocks before the write", freeBlockCount(), CIRC_BLOCKS + ONE_BLOCK)
-    audit.steerReset()
     audit.auditBegin()                                                          ' one audit from the open to the close that commits the file and trims it
     handle := flash.open_circular(@caseFile, flash.FILEMODE_APPEND, CIRC_LIMIT_BYTES)
     status := flash.error()
     expectStatus(@"open_circular(,a)", status, flash.SUCCESS)
     if status == flash.SUCCESS
-        writeCount := steeredWrite(handle, @writeBuf, CIRC_BYTES, FALSE)
+        writeCount := chunkedWrite(handle, @writeBuf, CIRC_BYTES, FALSE)
         expectValue(@"bytes write() returned", writeCount, CIRC_BYTES)
-        audit.steer()                                                           ' one block is named for the close: its second allocation, the trim's head, moves the commit's last block once
+        audit.allocates(CLOSE_TRIM_ALLOCS)                                      ' the close writes the last block, then the trim writes the new head
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
-        audit.unsteer()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
         expectStatus(@"error() after close()", closeError, flash.SUCCESS)
     audit.expectTrimmed(@caseFile, SEED_CIRC, NO_BYTES, CIRC_BYTES, CIRC_LIMIT_BYTES, FIRST_OFFSET)
-    audit.expectMoved(ONE_BLOCK)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file trimmed to its limit and nothing else changed", TRUE)
     checkWitness()
 
@@ -1006,20 +988,17 @@ PRI lastBlockCloseCase(pTitle, mode) | bNewFile, writeBytes, seed, committedByte
         else
             audit.patternFill(@writeBuf, FIRST_OFFSET, writeBytes, seed)
         expectValue(@"free blocks before the open", freeBlockCount(), WORK_BLOCKS - ONE_BLOCK)
-    audit.steerReset()
     audit.auditBegin()                                  ' the open and the write, and for a "w" or "a" file, whose write programs nothing, the pad file too
     handle, status := utils.openWaitOnHandle(@caseFile, mode)
     expectStatus(@"open()", status, flash.SUCCESS)
     if status == flash.SUCCESS
         holdWriter(WRITER_FIRST, @caseFile, mode, seed, committedBytes, writeBytes)
         ' the last block of the file is in the buffer, so nothing of it is written to the flash before close()
-        audit.steer()                                   ' the new "w+" file allocates twice in this call, for its body block and its head copy; a "w" or "a" file allocates nothing
-        writeCount := flash.write(handle, @writeBuf, writeBytes)
-        audit.unsteer()
-        expectValue(@"bytes write() returned", writeCount, writeBytes)
         if bNewFile
-            audit.expectMoved(GROW_MOVES)
-        else
+            audit.allocates(GROW_ALLOCS)                ' the new "w+" file allocates twice in the write, for its body block and its head copy; a "w" or "a" file allocates nothing
+        writeCount := flash.write(handle, @writeBuf, writeBytes)
+        expectValue(@"bytes write() returned", writeCount, writeBytes)
+        if bNewFile == FALSE
             expectStatus(@"pad of the workspace", padInsideAudit(WORK_BLOCKS - ONE_BLOCK, @padFile), flash.SUCCESS)
     expectWriters()
     utils.evaluateSubValue(audit.auditEnd(), bNewFile ? @"auditEnd(): the writer's head copy and body block written, no file of the name, nothing else changed" : @"auditEnd(): the pad file new, the writer's bytes in its buffer, nothing else changed", TRUE)
@@ -1030,7 +1009,6 @@ PRI lastBlockCloseCase(pTitle, mode) | bNewFile, writeBytes, seed, committedByte
         expectValue(@"free blocks before close()", freeBlockCount(), NO_BLOCKS)
         expectValue(@"blocks the flash holds free before close(): none, so no block ID is free either", flashFreeBlocks(), NO_BLOCKS)
         dropWriter(WRITER_FIRST)                        ' the close frees the handle whatever it returns
-        audit.steerReset()
         audit.auditBegin()                              ' the close that finds no block
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
@@ -1102,20 +1080,17 @@ PRI chainCloseCase(pTitle, mode, bOtherHandle) | firstBytes, firstOffset, handle
         firstBytes := HEAD_BYTES
         firstOffset := FIRST_OFFSET
     audit.patternFill(@writeBuf, firstOffset, firstBytes + CHAIN_SPAN_BYTES, SEED_NEW_CLOSE)  ' the pattern at the file offsets the bytes are written to
-    audit.steerReset()
     audit.auditBegin()                                                                        ' the open and the writes: the inactive copy of the first block and one body block are written, the last block is in the buffer
     handle, status := utils.openWaitOnHandle(@caseFile, mode)
     expectStatus(@"open()", status, flash.SUCCESS)
     if status == flash.SUCCESS
         holdWriter(WRITER_FIRST, @caseFile, mode, SEED_NEW_CLOSE, RENAME_BYTES, firstBytes + CHAIN_SPAN_BYTES)
-        ' one call for the data of each block, each with a free block named: the inactive copy of the first block and the body block
-        audit.steer()
+        ' one call for the data of each block: the first fills the first block and allocates nothing, the second writes the inactive copy of the first block, the third the body block
         writeCount := flash.write(handle, @writeBuf, firstBytes)
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                                ' the write of the second block's data writes the first block's inactive copy
         writeCount += flash.write(handle, @writeBuf + firstBytes, BODY_BYTES)
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                                ' the write of the third block's data writes the body block
         writeCount += flash.write(handle, @writeBuf + firstBytes + BODY_BYTES, NEW_CLOSE_BYTES)
-        audit.unsteer()                                                                       ' the block named last now holds the body block
         expectValue(@"bytes write() returned", writeCount, firstBytes + CHAIN_SPAN_BYTES)
     expectWriters()
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the writer's first block and body block written, the file as it was, nothing else changed", TRUE)
@@ -1132,8 +1107,7 @@ PRI chainCloseCase(pTitle, mode, bOtherHandle) | firstBytes, firstOffset, handle
             expectStatus(@"error() after create_file()", otherError, flash.SUCCESS)
         expectValue(@"free blocks before close()", freeBlockCount(), NO_BLOCKS)
         dropWriter(WRITER_FIRST)                                                              ' the close frees the handle whatever it returns
-        audit.steerReset()
-        audit.auditBegin()                                                                    ' the close that finds no block: no block is named for it
+        audit.auditBegin()                                                                    ' the close that finds no block
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
         audit.expectForkCancelled(@caseFile)                                                  ' the writer's two blocks, on the flash at the begin, each cancelled as it was, and the file as at its last commit
@@ -1243,21 +1217,18 @@ PRI flushFullCase(pTitle, bExisting) | mode, writeBytes, committedBytes, handle,
         committedBytes := NO_BYTES
     audit.patternFill(@writeBuf, FIRST_OFFSET, writeBytes, SEED_NEW_CLOSE)
     expectValue(@"free blocks before the open", freeBlockCount(), bExisting ? (WORK_BLOCKS - ONE_BLOCK) : WORK_BLOCKS)
-    audit.steerReset()
     audit.auditBegin()                                  ' the open and the write, and for the "w" file, whose write programs nothing, the pad file too
     handle, status := utils.openWaitOnHandle(@caseFile, mode)
     expectStatus(@"open()", status, flash.SUCCESS)
     if status == flash.SUCCESS
         holdWriter(WRITER_FIRST, @caseFile, mode, SEED_NEW_CLOSE, committedBytes, writeBytes)
         ' the last block of the file is in the buffer, so it is not written to the flash before the commit
-        audit.steer()                                   ' the new "w+" file allocates twice in this call, for its body block and its head copy; the "w" file allocates nothing
+        if bExisting == FALSE
+            audit.allocates(GROW_ALLOCS)                ' the new "w+" file allocates twice in the write, for its body block and its head copy; the "w" file allocates nothing
         writeCount := flash.write(handle, @writeBuf, writeBytes)
-        audit.unsteer()
         expectValue(@"bytes write() returned", writeCount, writeBytes)
         if bExisting
             expectStatus(@"pad of the workspace", padInsideAudit(WORK_BLOCKS - ONE_BLOCK, @padFile), flash.SUCCESS)
-        else
-            audit.expectMoved(GROW_MOVES)
     expectWriters()
     utils.evaluateSubValue(audit.auditEnd(), bExisting ? @"auditEnd(): the pad file new, the writer's bytes in its buffer, nothing else changed" : @"auditEnd(): the writer's head copy and body block written, no file of the name, nothing else changed", TRUE)
     if status == flash.SUCCESS
@@ -1265,7 +1236,6 @@ PRI flushFullCase(pTitle, bExisting) | mode, writeBytes, committedBytes, handle,
             expectStatus(@"pad of the workspace", padTo(NO_BLOCKS, @padFile), flash.SUCCESS)
         expectValue(@"free blocks before flush()", freeBlockCount(), NO_BLOCKS)
         expectValue(@"blocks the flash holds free before flush(): none, so no block ID is free either", flashFreeBlocks(), NO_BLOCKS)
-        audit.steerReset()
         audit.auditBegin()                              ' the flush that finds no block writes nothing and activates nothing
         expectFull(@"flush()", flash.flush(handle))
         expectWriters()                                 ' the writer still open: the "w" file with nothing on the flash, the "w+" file with the head copy and the body block it wrote..
@@ -1276,12 +1246,10 @@ PRI flushFullCase(pTitle, bExisting) | mode, writeBytes, committedBytes, handle,
         else
             expectValue(@"exists() of the file the flush did not create", flash.exists(@caseFile), FALSE)
         expectStatus(@"delete() of the pad file frees its blocks", auditedDelete(@padFile), flash.SUCCESS)
-        audit.steerReset()
         audit.auditBegin()                              ' the close that commits the bytes: it replaces the file, or makes the new one
-        audit.steer()                                   ' the "w" file's one block, or the rewrite of the "w+" file's body block: its head copy is activated where it is
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close writes the "w" file's one block, or rewrites the "w+" file's body block: its head copy is activated where it is
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
-        audit.unsteer()
         dropWriter(WRITER_FIRST)
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
         expectStatus(@"error() after close()", closeError, flash.SUCCESS)
@@ -1314,7 +1282,6 @@ PRI openEditedFile() : handle | status
     audit.patternFill(@writeBuf, FIRST_OFFSET, RMW_BASE_BYTES, SEED_BASE)
     expectStatus(@"write of the base file", writeBufferFile(@caseFile, @writeBuf, RMW_BASE_BYTES, FALSE), flash.SUCCESS)
     expectStatus(@"pad of the workspace", padTo(ONE_BLOCK, @padFile), flash.SUCCESS)
-    audit.steerReset()
     audit.auditBegin()                                  ' the open, the edit and the second pad file: the edit stays in the handle's buffer, so the pad file is the only change
     handle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_READ_EXTENDED)
     expectStatus(@"open(,r+)", status, flash.SUCCESS)
@@ -1354,12 +1321,10 @@ PRI testReadRewriteFull() | handle, readCount, readError, closeStatus
         expectValue(@"first byte that differs in the bytes read", mismatchAgainstModel(@readBuf, RMW_EDIT_BYTES, HEAD_REST_BYTES), audit.AUDIT_NO_MISMATCH)
         expectStatus(@"delete() of the second pad file frees its block", auditedDelete(@padTwoFile), flash.SUCCESS)
         ' the head block is still modified, so the next read rewrites it and reads on into the body block
-        audit.steerReset()
         audit.auditBegin()                              ' the rewrite of the head block the read makes
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the read rewrites the modified head block, in the one free block
         readCount := flash.read(handle, @readBuf + HEAD_REST_BYTES, RMW_REST_BYTES - HEAD_REST_BYTES)
         readError := flash.error()
-        audit.unsteer()
         expectEditedHead()
         expectValue(@"bytes the next read() returned", readCount, RMW_REST_BYTES - HEAD_REST_BYTES)
         expectStatus(@"error() after the next read", readError, flash.SUCCESS)
@@ -1389,12 +1354,10 @@ PRI testFlushRewriteFull() | handle, closeStatus, closeError
         noChangeEnd()
         expectStatus(@"delete() of the second pad file frees its block", auditedDelete(@padTwoFile), flash.SUCCESS)
         ' the block is still modified after the failed flush, so close() rewrites it
-        audit.steerReset()
         audit.auditBegin()                              ' the rewrite of the head block the close makes
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close rewrites the modified head block, in the one free block
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
-        audit.unsteer()
         expectEditedHead()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
         expectStatus(@"error() after close()", closeError, flash.SUCCESS)
@@ -1418,37 +1381,31 @@ PRI testFlushCircularFull() | handle, status, writeCount, closeStatus, closeErro
     expectStatus(@"pad of the workspace", padTo(CIRC_BLOCKS, @padFile), flash.SUCCESS)
     expectValue(@"free blocks before the write", freeBlockCount(), CIRC_BLOCKS)
     audit.patternFill(@writeBuf, FIRST_OFFSET, CIRC_BYTES, SEED_CIRC)
-    audit.steerReset()
     audit.auditBegin()                                                          ' the open and the write: the head block and the first body block are written and not committed, the last block is in the buffer
     handle := flash.open_circular(@caseFile, flash.FILEMODE_APPEND, CIRC_LIMIT_BYTES)
     status := flash.error()
     expectStatus(@"open_circular(,a)", status, flash.SUCCESS)
     if status == flash.SUCCESS
-        writeCount := steeredWrite(handle, @writeBuf, CIRC_BYTES, FALSE)
-        audit.unsteer()                                                         ' the block named last now holds the body block
+        writeCount := chunkedWrite(handle, @writeBuf, CIRC_BYTES, FALSE)
         expectValue(@"bytes write() returned", writeCount, CIRC_BYTES)
     audit.expectOpenWriter(@caseFile, flash.FILEMODE_APPEND, SEED_CIRC, NO_BYTES, CIRC_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the writer's head block and body block written, no file of the name, nothing else changed", TRUE)
     expectValue(@"exists() of the new file before the flush", flash.exists(@caseFile), FALSE)
     if status == flash.SUCCESS
         ' the flush writes the last block, which takes the last free block, so the trim after the commit has none
-        audit.steerReset()
         audit.auditBegin()                                                      ' the flush, which commits the file whole
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                  ' the flush writes the last block, in the last free block; the trim's allocation finds none and changes nothing
         expectFull(@"flush()", flash.flush(handle))
-        audit.unsteer()
         audit.expectNewFile(@caseFile, SEED_CIRC, CIRC_BYTES)                   ' over its limit: the trim found no block
         utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file committed whole and nothing else changed", TRUE)
         expectValue(@"free blocks after flush()", freeBlockCount(), NO_BLOCKS)
         expectValue(@"file_size() of the file the flush committed, whole", flash.file_size(@caseFile), CIRC_BYTES)
         expectStatus(@"delete() of the pad file frees its blocks", auditedDelete(@padFile), flash.SUCCESS)
         ' nothing more is written, and close() still makes the trim the flush could not
-        audit.steerReset()
         audit.auditBegin()                                                      ' the trim the close makes
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                  ' the close trims the file: the new head block
         closeStatus := utils.closeHandle(handle)
         closeError := flash.error()
-        audit.unsteer()
         expectStatus(@"close()", closeStatus, flash.SUCCESS)
         expectStatus(@"error() after close()", closeError, flash.SUCCESS)
         audit.expectTrimmed(@caseFile, SEED_CIRC, CIRC_BYTES, NO_BYTES, CIRC_LIMIT_BYTES, FIRST_OFFSET)
@@ -1483,7 +1440,6 @@ PRI testSyncFull() | existingHandle, plusHandle, status, plusStatus, writeCount,
     audit.patternFill(@writeBuf, FIRST_OFFSET, NEW_CLOSE_BYTES, SEED_NEW_CLOSE)
     audit.patternFill(@padBuf, FIRST_OFFSET, NEW_SPAN_BYTES, SEED_SHORT)
     bBothOpen := FALSE
-    audit.steerReset()
     audit.auditBegin()                                  ' the two opens and the two writes: the "w" file's bytes stay in its buffer, the "w+" file writes its head copy and its body block
     existingHandle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_WRITE)
     expectStatus(@"open(,w) over the existing file", status, flash.SUCCESS)
@@ -1498,12 +1454,10 @@ PRI testSyncFull() | existingHandle, plusHandle, status, plusStatus, writeCount,
             expectValue(@"the handle whose commit finds no block is the lower one", existingHandle < plusHandle, TRUE)
             writeCount := flash.write(existingHandle, @writeBuf, NEW_CLOSE_BYTES)
             expectValue(@"bytes write() to the w file returned", writeCount, NEW_CLOSE_BYTES)
-            audit.steer()                               ' the "w+" file allocates twice in this call, for its body block and its head copy
+            audit.allocates(GROW_ALLOCS)                ' the "w+" file allocates twice in this call, for its body block and its head copy
             writeCount := flash.write(plusHandle, @padBuf, NEW_SPAN_BYTES)
-            audit.unsteer()
             expectValue(@"bytes write() to the w+ file returned", writeCount, NEW_SPAN_BYTES)
     expectWriters()
-    audit.expectMoved(GROW_MOVES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the w+ file's head copy and body block written, the w file's bytes in its buffer, nothing else changed", TRUE)
     if bBothOpen
         syncBothOpen(existingHandle, plusHandle)
@@ -1536,11 +1490,9 @@ PRI syncBothOpen(existingHandle, plusHandle) | seekStatus, createStatus, createE
 
 ' the seek rewrites the modified body block, which takes a block and gives the old copy back, then brings the head block back
 
-    audit.steerReset()
     audit.auditBegin()                                  ' the seek
-    audit.steer()
+    audit.allocates(audit.AUDIT_ONE_BLOCK)              ' the seek rewrites the modified body block, in the one free block
     seekStatus := flash.seek(plusHandle, FIRST_OFFSET, flash.SK_FILE_START)
-    audit.unsteer()
     expectStatus(@"seek() of the w+ file to its start", seekStatus, flash.SUCCESS)
     expectWriters()
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the w+ file's body block rewritten with every byte written, nothing committed, nothing else changed", TRUE)
@@ -1550,7 +1502,6 @@ PRI syncBothOpen(existingHandle, plusHandle) | seekStatus, createStatus, createE
     expectValue(@"free blocks before sync()", freeBlockCount(), NO_BLOCKS)
     expectValue(@"blocks the flash holds free before sync(): none, so no block ID is free either", flashFreeBlocks(), NO_BLOCKS)
     expectValue(@"exists() of the w+ file before sync()", flash.exists(@otherFile), FALSE)
-    audit.steerReset()
     audit.auditBegin()                                  ' the sync that commits the "w+" file and finds no block for the "w" file
     syncStatus := flash.sync()
     syncError := flash.error()
@@ -1565,12 +1516,10 @@ PRI syncBothOpen(existingHandle, plusHandle) | seekStatus, createStatus, createE
     expectValue(@"file_size() of the file the sync did not replace", flash.file_size(@caseFile), RENAME_BYTES)
     expectStatus(@"delete() of the pad file frees its blocks", auditedDelete(@padFile), flash.SUCCESS)
     ' the failed commit left the w handle open with its bytes, so the next sync() commits them
-    audit.steerReset()
     audit.auditBegin()                                  ' the sync that commits the "w" file
-    audit.steer()
+    audit.allocates(audit.AUDIT_ONE_BLOCK)              ' the sync writes the "w" file's one block
     syncStatus := flash.sync()
     syncError := flash.error()
-    audit.unsteer()
     dropWriter(WRITER_FIRST)
     audit.expectFileReplaced(@caseFile, SEED_NEW_CLOSE, NEW_CLOSE_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the w file replaced by the bytes its handle held, nothing else changed", TRUE)
@@ -1602,7 +1551,6 @@ PRI testUnmountFailure() | writeHandle, readHandle, status, writeCount, unmountS
     expectStatus(@"write of the existing file", writeBufferFile(@caseFile, @modelBuf, RENAME_BYTES, FALSE), flash.SUCCESS)
     audit.patternFill(@writeBuf, FIRST_OFFSET, NEW_CLOSE_BYTES, SEED_NEW_CLOSE)
     expectValue(@"free blocks before the open", freeBlockCount(), WORK_BLOCKS - ONE_BLOCK)
-    audit.steerReset()
     audit.auditBegin()                                  ' the open, the write and the pad file: the "w" file holds its bytes in its buffer, so the pad file is the only change
     writeHandle, status := utils.openWaitOnHandle(@caseFile, flash.FILEMODE_WRITE)
     expectStatus(@"open(,w) over the existing file", status, flash.SUCCESS)
@@ -1648,11 +1596,9 @@ PRI testRename() | status
     expectStatus(@"write of the file", writeBufferFile(@caseFile, @writeBuf, RENAME_BYTES, FALSE), flash.SUCCESS)
     expectStatus(@"pad of the workspace", padTo(ONE_BLOCK, @padFile), flash.SUCCESS)
     expectValue(@"free blocks before the rename", freeBlockCount(), ONE_BLOCK)
-    audit.steerReset()
     audit.auditBegin()
-    audit.steer()                                       ' the head block is rewritten under the new name, in the one free block
+    audit.allocates(audit.AUDIT_ONE_BLOCK)              ' the head block is rewritten under the new name, in the one free block
     status := flash.rename(@caseFile, @otherFile)
-    audit.unsteer()
     expectStatus(@"rename()", status, flash.SUCCESS)
     audit.expectRenamed(@caseFile, @otherFile)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the head rewritten under the new name, nothing else changed", TRUE)
@@ -1714,15 +1660,12 @@ PRI testCreateInLoop() | status, createError
     clearWorkspace()
     expectStatus(@"pad of the workspace", padTo(CREATE_BLOCKS, @padFile), flash.SUCCESS)
     expectValue(@"free blocks before the create_file()", freeBlockCount(), CREATE_BLOCKS)
-    audit.steerReset()
     audit.auditBegin()                                  ' one audit of the refused call: the blocks it wrote are cancelled and no file is left
-    audit.steer()                                       ' the first block is named; each of the other two allocations picks a block at random and moves it
+    audit.allocates(CREATE_BLOCKS)                      ' the call takes one block for each of the free blocks; the allocation after them finds none and changes nothing
     flash.TEST_skipCreateChecks()
     ' with its checks skipped, create_file() writes blocks of a file that needs one block more than are free, and runs out part way
     expectFull(@"create_file() with its space checks skipped", flash.create_file(@otherFile, CREATE_FILL, CREATE_BYTES + ONE_BYTE))
-    audit.unsteer()
     audit.expectForkCancelled(@otherFile)
-    audit.expectMovedUpTo(CREATE_BLOCKS - ONE_BLOCK)    ' the second and the third allocation each move one block, unless its random pick lands on a free block; a block both of them moved counts two
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the blocks the call wrote are cancelled, no file is left, nothing else changed", TRUE)
     ' no block and no block ID is left taken: the driver's tables hold as free exactly the blocks and the IDs the audited flash does
     utils.evaluateSubValue(audit.auditTables(), @"auditTables(): the driver's blocks and block IDs after the refused create_file(), against the flash", TRUE)
@@ -1788,7 +1731,7 @@ PRI writeBufferFile(pFilename, pData, byteCount, bFillSource) : status
 ' @returns status - SUCCESS, or the first error of the open, the write and the close
 
     audit.auditBegin()
-    status := writeSteered(pFilename, pData, byteCount, bFillSource)
+    status := writeChunked(pFilename, pData, byteCount, bFillSource)
     if bFillSource
         audit.expectRunFill(FIRST_OFFSET, byteCount, BYTE[pData][FIRST_OFFSET])
     else
@@ -1797,8 +1740,8 @@ PRI writeBufferFile(pFilename, pData, byteCount, bFillSource) : status
     expectWriters()
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the close changed exactly the new file", TRUE)
 
-PRI writeSteered(pFilename, pData, byteCount, bFillSource) : status | handle, writeCount, closeStatus
-' Write bytes to a new file, a block of data at a time with a free block named for each, then close it. It begins and ends no audit: the caller's audit expects the file.
+PRI writeChunked(pFilename, pData, byteCount, bFillSource) : status | handle, writeCount, closeStatus
+' Write bytes to a new file, a block of data at a time, then close it, recording the allocations of each call. It begins and ends no audit: the caller's audit expects the file.
 
 ' @param pFilename - address of zstring with the file name
 ' @param pData - address of the bytes to write: one fill value, or the pattern of a seed from file offset 0; of a fill source, one block of data of one value
@@ -1811,17 +1754,15 @@ PRI writeSteered(pFilename, pData, byteCount, bFillSource) : status | handle, wr
 ' @local writeCount - what the writes accepted
 ' @local closeStatus - what close() returned
 
-    audit.steerReset()
     handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE)
     if status == flash.SUCCESS
-        writeCount := steeredWrite(handle, pData, byteCount, bFillSource)
+        writeCount := chunkedWrite(handle, pData, byteCount, bFillSource)
         if writeCount <> byteCount
             status := flash.error()
             if status == flash.SUCCESS
                 status := flash.E_SHORT_TRANSER
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the close writes the last block
         closeStatus := utils.closeHandle(handle)
-        audit.unsteer()
         if status == flash.SUCCESS
             status := closeStatus
 
@@ -1837,7 +1778,7 @@ PRI padInsideAudit(padBlocks, pPadFile) : status | padBytes
 
     padBytes := bytesFor(padBlocks)
     bytefill(@padBuf, PAD_FILL, BODY_BYTES)             ' one block of the fill: the file writes it again for each block
-    status := writeSteered(pPadFile, @padBuf, padBytes, TRUE)
+    status := writeChunked(pPadFile, @padBuf, padBytes, TRUE)
     audit.expectRunFill(FIRST_OFFSET, padBytes, PAD_FILL)
     audit.expectNewFile(pPadFile, FIRST_OFFSET, padBytes)
 
@@ -1887,8 +1828,8 @@ PRI flashFreeBlocks() : blockCount | blockAddr
         if fsck.block_class(blockAddr) <> fsck.CLASS_ACTIVE AND (fsck.block_flags(blockAddr) & fsck.FLAG_REACHED_FORK) == 0
             blockCount++
 
-PRI steeredWrite(handle, pData, byteCount, bFillSource) : accepted | chunkLen, writeCount, remainBytes
-' Write bytes to a file open for writing from its start, one block of data to a call with a free block named before each call, so that no random pick of the allocator moves a block; the last call takes what is left of up to a body block and OVERFLOW_BYTES more, and of a fill source no more than a body block.
+PRI chunkedWrite(handle, pData, byteCount, bFillSource) : accepted | chunkLen, writeCount, remainBytes
+' Write bytes to a file open for writing from its start, one block of data to a call, recording the allocations each call may make; the last call takes what is left of up to a body block and OVERFLOW_BYTES more, and of a fill source no more than a body block.
 
 ' @param handle - handle of the file
 ' @param pData - address of the bytes to write
@@ -1909,8 +1850,8 @@ PRI steeredWrite(handle, pData, byteCount, bFillSource) : accepted | chunkLen, w
         else
             chunkLen := accepted == NO_BYTES ? HEAD_BYTES : BODY_BYTES
         if bFillSource
-            chunkLen <#= BODY_BYTES                     ' the source holds one block of data
-        audit.steer()
+            chunkLen <#= BODY_BYTES                                             ' the source holds one block of data
+        audit.allocates((chunkLen + BODY_BYTES - ONE_BYTE) / BODY_BYTES)        ' each body block of data a call holds may write the full block before it: one allocation, and two for the last call of a write that runs past a block
         if bFillSource
             writeCount := flash.write(handle, pData, chunkLen)
         else
@@ -1941,7 +1882,7 @@ PRI expectBufferRuns(pData, byteCount) | byteIdx, bConstant
         audit.expectRun(FIRST_OFFSET, byteCount, BYTE[pData][FIRST_OFFSET])     ' the pattern of a seed at offset 0 starts with the seed
 
 PRI auditedCreate(pFilename, fillValue, byteCount) : status, errorAfter | blockCount
-' Make a file with create_file() inside an audit that expects the new file, and each writer the case holds open as it was. A free block is named for the file's first block. create_file() allocates once for each block in the one call, and the block named is taken by the first allocation only, so each further allocation picks at random and may move one block: the audit expects at most that many moves, a block moved by two of them counting two.
+' Make a file with create_file() inside an audit that expects the new file, and each writer the case holds open as it was. create_file() allocates once for each block of the file in the one call, which the audit records: it allows at most that many moves, each proved a move, a block moved by two of them counting two.
 
 ' @param pFilename - address of zstring with the file name
 ' @param fillValue - the value of every byte
@@ -1953,16 +1894,12 @@ PRI auditedCreate(pFilename, fillValue, byteCount) : status, errorAfter | blockC
 ' @local blockCount - blocks the file takes
 
     blockCount := blocksFor(byteCount)
-    audit.steerReset()
     audit.auditBegin()
-    audit.steer()
+    audit.allocates(blockCount)                         ' one allocation for each block of the file
     status := flash.create_file(pFilename, fillValue, byteCount)
-    errorAfter := flash.error()                         ' read before the name is cleared: a test control leaves its own status in error()
-    audit.unsteer()
+    errorAfter := flash.error()
     audit.expectRunFill(FIRST_OFFSET, byteCount, fillValue)
     audit.expectNewFile(pFilename, FIRST_OFFSET, byteCount)
-    if blockCount > ONE_BLOCK
-        audit.expectMovedUpTo(blockCount - ONE_BLOCK)
     expectWriters()
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the new file is the only change", TRUE)
 
@@ -1981,7 +1918,6 @@ PRI auditedDelete(pFilename) : status
 PRI noChangeBegin()
 ' Begin the audit of calls that change no block: the calls refused for lack of a block, the close of a handle that holds nothing to write, and the unmount and mount of the filesystem.
 
-    audit.steerReset()
     audit.auditBegin()
 
 PRI noChangeEnd()
@@ -2005,7 +1941,6 @@ PRI writeMainFile(byteCount) : status | handle, writtenCount, chunkLen, writeCou
 ' @local closeStatus - what close() returned
 
     bytefill(@chunkBuf, MAIN_FILL, CHUNK_BYTES)
-    audit.steerReset()
     audit.auditBeginWhole()                                                                                 ' one audit of the whole file, from the open to the close that commits it: more blocks than the journal holds the commands of
     handle, status := utils.openWaitOnHandle(@mainFile, flash.FILEMODE_WRITE)
     if status == flash.SUCCESS
@@ -2013,7 +1948,7 @@ PRI writeMainFile(byteCount) : status | handle, writtenCount, chunkLen, writeCou
         chunkIdx := 0
         repeat while writtenCount < byteCount
             chunkLen := (writtenCount == NO_BYTES ? HEAD_BYTES : BODY_BYTES) <# (byteCount - writtenCount)  ' a chunk is the data one block holds: one allocation each
-            audit.steer()                                                                                   ' a free block is named for the block the chunk allocates, so no random pick moves a block of the file
+            audit.allocates(audit.AUDIT_ONE_BLOCK)                                                          ' the chunk allocates one block, which the driver picks: a pick on a block of the file moves it
             writeCount := flash.write(handle, @chunkBuf, chunkLen)
             if writeCount <> chunkLen
                 status := flash.error()
@@ -2024,9 +1959,8 @@ PRI writeMainFile(byteCount) : status | handle, writtenCount, chunkLen, writeCou
             chunkIdx++
             if chunkIdx // PROGRESS_CHUNKS == 0
                 DEBUG("  main file bytes written: ", udec_(writtenCount))
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                                              ' the close writes the last block
         closeStatus := utils.closeHandle(handle)
-        audit.unsteer()
         if status == flash.SUCCESS
             status := closeStatus
     audit.expectRunFill(FIRST_OFFSET, byteCount, MAIN_FILL)

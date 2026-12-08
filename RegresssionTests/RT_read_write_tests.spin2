@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 
@@ -23,6 +23,10 @@
   The strings of the string file are the runs of that pattern that end at its zero bytes.  Each group
   that writes or creates a file ends with auditGroupEnd(); the group of odd size reads has none, and the
   group that unmounts and mounts ends with its audit, which proves that no block changed.
+
+  The last group replaces a file with "w" while the write's first allocation, named with steerTo(),
+  moves a body block of the file it replaces: the close cancels the old chain by its IDs, and so
+  cancels the block's moved copy, which the audit's R9 accounts for.
 }
 
 CON
@@ -80,6 +84,9 @@ CON ' ---- Test Geometry ----
     SEED_HEAD_FULL     = $26
     SEED_HEAD_PLUS     = $27
     SEED_THREE         = $28
+    SEED_MOVED_COPY    = $29                                                    ' the seed of the replacement whose first allocation moves a block of the file it replaces
+
+    ONE_MOVE           = 1                                                      ' blocks moved by the allocation that takes the named block
 
 DAT  ' ---- Files and Buffers ----
 
@@ -135,7 +142,6 @@ PUB go() | status, pFailedCall
     if status == flash.SUCCESS
         utils.startTest(@"format() leaves a formatted flash")
         utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
-        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
         runTests()
     else
@@ -205,6 +211,9 @@ PRI runTests() | handle
     ' TEST CF2 - create new file filling with $A5's - validate length and content
     createGroup(@"CF2 - create 2kb file filled with 0xA5", @testfile9, FILL_A5_VALUE, FILL_A5_BYTES, FALSE)
 
+    ' --- a replacement whose own allocation moves a block of the chain its close cancels
+    movedCopyGroup()
+
 PRI groupEnd()
 ' End a test group that changed the flash with the full audit: the flash is whole, and an unmount and a mount change nothing.
 
@@ -232,6 +241,41 @@ PRI stringsGroup()
     utils.startTestGroup(@"Head block only - partially filled with 10 STRINGs")
     writeStringFile(@testfile4, STRING_COUNT, SEED_STRINGS)
     verifyStringFile(@testfile4, STRING_COUNT, SEED_STRINGS)
+    groupEnd()
+
+PRI movedCopyGroup() | movedAddr, handle, status, bWritten
+' Write the three-block file again, then replace it with "w", naming its first body block for the write's first allocation: the allocation moves that block, the write takes its block, and the close's cancel of the old chain by its IDs cancels the moved copy, in one audit; then read the file back.
+
+' Local Variables:
+' @local movedAddr - the first body block of the file at the begin, named for the first allocation
+' @local handle - handle of the file being written
+' @local status - what steerTo() and close() returned
+' @local bWritten - TRUE when every byte was written
+
+    utils.startTestGroup(@"Replace a file with 'w' while its first allocation moves a body block of the file it replaces")
+    utils.startTest(@"the three-block file is written again, the format of CF1 having erased it")
+    utils.evaluateSubValue(audit.auditedWrite(@testfile7, THREE_LONGS * utils.VALUE_LONG, SEED_THREE), @"auditedWrite(): the file and its audit", TRUE)
+
+    utils.startTest(@"'w' over the three-block file, its first allocation naming the file's first body block: the close cancels the block's moved copy with the old chain")
+    audit.auditBegin()
+    movedAddr := audit.fileBlock(@testfile7, audit.AUDIT_FIRST_BODY_PLACE)
+    utils.evaluateSubValue(movedAddr <> audit.AUDIT_NO_BLOCK, @"the block to be moved is the first body block of the file", TRUE)
+    DEBUG("  the block named for the first allocation: ", uhex_word_(movedAddr))
+    handle := flash.open(@testfile7, flash.FILEMODE_WRITE)
+    utils.evaluateSubValue(audit.isUsableHandle(handle), @"open() 'w' returns a handle", TRUE)
+    if audit.isUsableHandle(handle)
+        status := audit.steerTo(movedAddr)
+        utils.evaluateSubStatus(status, @"steerTo(): the body block is named for the first allocation", flash.SUCCESS)
+        bWritten := audit.writePattern(handle, FILE_START, THREE_LONGS * utils.VALUE_LONG, SEED_MOVED_COPY)  ' its first allocation takes the named block
+        audit.unsteer()
+        utils.evaluateSubValue(bWritten, @"the bytes are written", TRUE)
+        status := audit.closeFile(handle)
+        utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
+    audit.expectFileReplaced(@testfile7, SEED_MOVED_COPY, THREE_LONGS * utils.VALUE_LONG)
+    audit.expectMoved(ONE_MOVE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file replaced, the named block moved and its copy cancelled with the old chain, nothing else changed", TRUE)
+    utils.evaluateSubValue(flash.file_size(@testfile7), @"file_size(): the replacement's length", THREE_LONGS * utils.VALUE_LONG)
+    verifyTypedFile(@testfile7, utils.VALUE_LONG, THREE_LONGS, SEED_MOVED_COPY)
     groupEnd()
 
 PRI writeValue(handle, valueBytes, value) : status
@@ -299,7 +343,7 @@ PRI callName(valueBytes, bWrite) : pName
         pName := valueTitle(valueBytes, @"rd_byte()", @"rd_word()", @"rd_long()")
 
 PRI writeTypedFile(pFilename, valueBytes, count, seed, bReplace) | handle, openStatus, valueIdx, writeStatus, closeStatus
-' Write the values of a seed's pattern to a file with "w" inside an audit that expects the file new, or replaced, steering each allocation to a free block.
+' Write the values of a seed's pattern to a file with "w" inside an audit that expects the file new, or replaced, recording each allocation the driver may make.
 
 ' @param pFilename - address of zstring with the file name
 ' @param valueBytes - utils.VALUE_BYTE, VALUE_WORD or VALUE_LONG
@@ -325,7 +369,7 @@ PRI writeTypedFile(pFilename, valueBytes, count, seed, bReplace) | handle, openS
         utils.startTest(valueTitle(valueBytes, @"Write N BYTEs", @"Write N WORDs", @"Write N LONGs"))
         writeStatus := flash.SUCCESS
         repeat valueIdx from 0 to count - 1
-            audit.steer()                               ' the block this write may allocate is named, so that no block moves
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' the write may take one block, which the driver picks
             writeStatus := writeValue(handle, valueBytes, audit.patternValue(valueIdx * valueBytes, valueBytes, seed))
             utils.evaluateSubStatus(writeStatus, callName(valueBytes, TRUE), flash.SUCCESS)
             if writeStatus <> flash.SUCCESS
@@ -338,11 +382,10 @@ PRI writeTypedFile(pFilename, valueBytes, count, seed, bReplace) | handle, openS
         utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
 
         utils.startTest(@"Close written file")
-        closeStatus := audit.closeFile(handle, TRUE)
+        closeStatus := audit.closeFile(handle)
         utils.releaseHandle(handle)
         utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
 
-    audit.unsteer()
     endWrite(pFilename, seed, count * valueBytes, bReplace)
 
 PRI endWrite(pFilename, seed, byteCount, bReplace)
@@ -421,7 +464,7 @@ PRI stringEnd(startOffset, seed) : terminatorOffset
         terminatorOffset++
 
 PRI writeStringFile(pFilename, count, seed) | handle, openStatus, stringIdx, fileOffset, endOffset, writeStatus, closeStatus
-' Write the strings of a seed's pattern with wr_str() inside an audit that expects the file new, steering each allocation to a free block.
+' Write the strings of a seed's pattern with wr_str() inside an audit that expects the file new, recording each allocation the driver may make.
 
 ' @param pFilename - address of zstring with the file name
 ' @param count - strings to write
@@ -450,7 +493,7 @@ PRI writeStringFile(pFilename, count, seed) | handle, openStatus, stringIdx, fil
         repeat stringIdx from 0 to count - 1
             endOffset := stringEnd(fileOffset, seed)
             audit.patternFill(@writeString, fileOffset, endOffset - fileOffset + 1, seed)  ' the string and its terminator
-            audit.steer()
+            audit.allocates(audit.AUDIT_ONE_BLOCK)                                         ' the write may take one block, which the driver picks
             writeStatus := flash.wr_str(handle, @writeString)
             utils.evaluateSubStatus(writeStatus, @"wr_str()", flash.SUCCESS)
             if writeStatus <> flash.SUCCESS
@@ -461,11 +504,10 @@ PRI writeStringFile(pFilename, count, seed) | handle, openStatus, stringIdx, fil
         utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
 
         utils.startTest(@"Close written file")
-        closeStatus := audit.closeFile(handle, TRUE)
+        closeStatus := audit.closeFile(handle)
         utils.releaseHandle(handle)
         utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
 
-    audit.unsteer()
     endWrite(pFilename, seed, fileOffset, FALSE)
 
 PRI verifyStringFile(pFilename, count, seed) | handle, openStatus, stringIdx, fileOffset, endOffset, readLength, readStatus, closeStatus
@@ -634,9 +676,8 @@ PRI createGroup(pTitle, pFilename, fillValue, byteCount, bFresh) | createStatus,
         utils.evaluateSubValue(audit.freshFlash(), @"format()", TRUE)
     audit.auditBegin()
     utils.startTest(@"create zero filled file")
-    audit.steer()                                       ' the file's head takes the named block; its body block takes any other free block
+    audit.allocates(audit.formatBlockCount(byteCount))  ' create_file() takes one block for each block of the file, which the driver picks
     createStatus := flash.create_file(pFilename, fillValue, byteCount)
-    audit.unsteer()
     utils.evaluateResultNegError(createStatus, flash.SUCCESS)
 
     '  the audit proves the file's blocks and bytes on the flash

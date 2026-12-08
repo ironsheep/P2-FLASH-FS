@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... AUG 2023
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 
@@ -23,9 +23,14 @@
   leaves the file within its limit is a new file or an append; a close that takes it past its limit
   appends and trims, and is declared with expectTrimmed(): the blocks dropped from the front are
   cancelled, the head moves on with its data offset, and the file holds the newest records up to its
-  limit.  The one block named for such a close is taken by the commit and moved by the trim's
-  allocation, so it also declares the one move.  Each group that appends ends with auditGroupEnd(); the group that
-  only seeks and reads has none, and the audit of the next append proves that it changed no block.
+  limit.  The driver picks the blocks of the writes, the commit and the trim at random, as it does for a
+  user: each audit records those allocations, so that it allows the moves a pick may make, each proved by
+  its payload.  Each group that appends ends with auditGroupEnd(); the group that only seeks and reads
+  has none, and the audit of the next append proves that it changed no block.
+
+  The last group, F1, runs after the unmount on a fresh flash: an append past the limit whose commit's
+  allocation, named with steerTo(), moves a body block that the trim then drops, so that the trim's
+  cancel of the dropped blocks by their IDs takes the block's moved copy (the audit's R9).
 }
 
 CON
@@ -67,7 +72,10 @@ CON
     RECORD_HEADER_BYTES        = 8                                  ' the marker and the number
     RECORD_CRC_BYTES           = 4                                  ' the CRC the record ends with
     NO_SEED                    = 0                                  ' the seed of an expectation whose bytes are all declared with runs
-    ONE_MOVE                   = 1                                  ' the moves of a close that trims: the block named for it is taken by the commit and moved by the trim
+    TRIM_ALLOCS                = 1                                  ' the allocations of a close that trims beyond the one for its commit: the new head block the trim writes
+    F1_FIRST_RECORDS           = 8                                  ' F1: the file at its limit, 3 blocks: the head, the first body block and 148 bytes in the last..
+    F1_ADDED_RECORDS           = 4                                  ' ..and the records appended: the trim keeps from data position 4,096, 140 bytes into the first body block, so it drops the head and that block
+    ONE_MOVE                   = 1                                  ' blocks moved by the allocation that takes the named block
 
 DAT
 
@@ -85,6 +93,7 @@ testfileD1      BYTE    "rw9KB-D1-blocks.bin", 0
 testfileD2      BYTE    "rw9KB-D2-blocks.bin", 0
 testfileE1      BYTE    "rw8KB-E1-blocks.bin", 0
 testfileE2      BYTE    "rw8KB-E2-blocks.bin", 0
+testfileF1      BYTE    "rw8KB-F1-blocks.bin", 0
 
                         ALIGNL
 recordBuf       LONG    0[RECORD_LEN / 4]                           ' the record being written, or declared
@@ -115,7 +124,6 @@ PUB go()
 
     utils.startTest(@"format() leaves a formatted flash")
     utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
-    audit.steerReset()                                                                               ' the blocks a write is steered to start at the top
 
     utils.showChipAndDriverVersion()
 
@@ -247,6 +255,9 @@ PUB go()
     status := flash.unmount()                                                                        ' Comment out this line to not erase all files
     utils.evaluateResultNegError(status, flash.SUCCESS)
 
+    '     F1 - append past the limit while the commit's allocation moves a body block the trim then drops
+    groupMovedDropped()
+
     DEBUG("* Test Complete")
     utils.ShowTestResult(@"RT_read_write_circular_tests")
 
@@ -255,6 +266,69 @@ PRI groupEnd()
 
     utils.startTest(@"the group's flash is whole and mount-stable")
     utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
+
+PRI groupMovedDropped()
+' F1: on a fresh flash, write the circular file at its limit, then append past the limit with its commit's allocation named on the file's first body block, which the trim then drops; read the file back, and unmount.
+
+    utils.startTestGroup(@"F1 Append 4KB circular to 8kb file while the commit's allocation moves a body block the trim drops")
+    utils.startTest(@"format() leaves an empty filesystem")
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubValue(audit.freshFlash(), @"format()", TRUE)
+    testAppendRecords(@testfileF1, 0, F1_FIRST_RECORDS)                         ' this creates file (8,192 = 3 blocks)
+    appendMovingDropped(@testfileF1, F1_FIRST_RECORDS, F1_ADDED_RECORDS)        ' this appends to file (trims to 8,192 = 3 blocks)
+    utils.testVerifyRecords(@testfileF1, F1_FIRST_RECORDS + F1_ADDED_RECORDS, @recordBuf, RECORD_LEN, CIRCULAR_LEN_IN_BYTES)
+    groupEnd()
+
+    utils.startTest(@"Unmount Flash at the end of F1")
+    utils.evaluateResultNegError(flash.unmount(), flash.SUCCESS)
+
+PRI appendMovingDropped(pFilename, recordsWritten, recordCount) | movedAddr, handle, recordNbr, writeLength, callStatus, heldBytes, addBytes
+' Audit one open_circular(,a), write and close past the limit whose commit's allocation is named on the file's first body block: the allocation moves that block and the commit's last block is written at its block; the trim drops the block, and its cancel by the IDs cancels the block's moved copy (the audit's R9).
+
+' @param pFilename - address of zstring with file name, a circular file at its limit
+' @param recordsWritten - records earlier calls wrote to the file
+' @param recordCount - records this call appends
+
+' Local Variables:
+' @local movedAddr - the first body block of the file at the begin, named for the commit's allocation
+' @local handle - handle of the file being written
+' @local recordNbr - number of the record being written
+' @local writeLength - what write() returned
+' @local callStatus - what error(), steerTo() and close() reported
+' @local heldBytes - bytes the file holds before this call
+' @local addBytes - bytes this call appends
+
+    heldBytes := recordsWritten * RECORD_LEN <# CIRCULAR_LEN_IN_BYTES
+    addBytes := recordCount * RECORD_LEN
+    audit.auditBegin()
+    utils.startTest(@"open_circular(,a) past the limit, the commit's allocation naming the file's first body block: the trim drops the block and cancels its moved copy")
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubValue(flash.file_size(pFilename), @"file_size() before the append: the file at its limit", heldBytes)
+    movedAddr := audit.fileBlock(pFilename, audit.AUDIT_FIRST_BODY_PLACE)
+    utils.evaluateSubValue(movedAddr <> audit.AUDIT_NO_BLOCK, @"the block to be moved is the first body block of the file", TRUE)
+    DEBUG("  the block named for the commit's allocation: ", uhex_word_(movedAddr))
+    handle := flash.open_circular(pFilename, flash.FILEMODE_APPEND, CIRCULAR_LEN_IN_BYTES)
+    utils.evaluateSubValue(audit.isUsableHandle(handle), @"open_circular(,'a') returns a handle", TRUE)
+    if audit.isUsableHandle(handle)
+        repeat recordNbr from recordsWritten + 1 to recordsWritten + recordCount
+            buildRecord(recordNbr, RECORD_LEN, RECORD_MARK, RECORD_FILL_BASE)
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' the write may take one block, which the driver picks
+            writeLength := flash.write(handle, @recordBuf, RECORD_LEN)
+            utils.evaluateSubValue(writeLength, @"write()", RECORD_LEN)
+            utils.evaluateSubStatus(flash.error(), @"error() after write()", flash.SUCCESS)
+        callStatus := audit.steerTo(movedAddr)
+        utils.evaluateSubStatus(callStatus, @"steerTo(): the body block is named for the commit's allocation", flash.SUCCESS)
+        audit.allocates(TRIM_ALLOCS)                    ' the trim's head, which the driver picks
+        callStatus := audit.closeFile(handle)
+        audit.unsteer()
+        utils.evaluateSubStatus(callStatus, @"close()", flash.SUCCESS)
+    declareRecords(recordsWritten + recordCount - CIRCULAR_LEN_IN_BYTES / RECORD_LEN + 1, recordsWritten + recordCount, RECORD_LEN, RECORD_MARK, RECORD_FILL_BASE)
+    audit.expectTrimmed(pFilename, NO_SEED, heldBytes, addBytes, CIRCULAR_LEN_IN_BYTES, recordsWritten * RECORD_LEN - heldBytes)
+    audit.expectMoved(ONE_MOVE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the append trimmed, the named block moved and its copy cancelled with the blocks dropped, nothing else changed", TRUE)
+
+    utils.startTest(@"Ensure expected file stats")
+    utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", CIRCULAR_LEN_IN_BYTES)
 
 PRI testAppendRecords(pFilename, recordsWritten, recordCount)
 ' Append records to a circular file with open_circular(,a), declare what the close leaves on the flash, then check the file's size.
@@ -331,7 +405,7 @@ PRI appendRecordsOf(pFilename, recordsWritten, recordCount, recordLen, limitByte
         writeStatus := flash.SUCCESS
         repeat recordNbr from recordsWritten + 1 to recordsWritten + recordCount
             buildRecord(recordNbr, recordLen, mark, fillBase)
-            audit.steer()                               ' the block this write may allocate is named, so that no block moves
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' the write may take one block, which the driver picks
             writeLength := flash.write(handle, @recordBuf, recordLen)
             utils.evaluateSubValue(writeLength, @"write()", recordLen)
             writeStatus := flash.error()
@@ -340,12 +414,13 @@ PRI appendRecordsOf(pFilename, recordsWritten, recordCount, recordLen, limitByte
         utils.startTest(@"ensure no errors on Record writes")
         utils.evaluateResultNegError(writeStatus, flash.SUCCESS)
 
-        '  close file: one block is named for the close, which the commit takes
+        '  close file: the commit takes one block, and a close past the limit trims, which takes one more
         utils.startTest(@"Close written file")
-        closeStatus := audit.closeFile(handle, TRUE)
+        if totalBytes > limitBytes
+            audit.allocates(TRIM_ALLOCS)
+        closeStatus := audit.closeFile(handle)
         utils.releaseHandle(handle)
         utils.evaluateResultNegError(closeStatus, flash.SUCCESS)
-    audit.unsteer()
 
     declareClose(pFilename, recordsWritten, recordCount, recordLen, limitBytes, mark, fillBase, priorBytes, heldBytes, addBytes, totalBytes)
 
@@ -358,7 +433,7 @@ PRI appendRecordsOf(pFilename, recordsWritten, recordCount, recordLen, limitByte
     utils.evaluateSingleValue(flash.file_size(pFilename), @"file_size()", totalBytes <# limitBytes)
 
 PRI declareClose(pFilename, recordsWritten, recordCount, recordLen, limitBytes, mark, fillBase, priorBytes, heldBytes, addBytes, totalBytes) | firstRecord
-' Declare what the close of an appending write leaves, from the sizes the file had and the records written: within the limit a new file or an append, past it an append that the trim cuts back to the limit and one move.
+' Declare what the close of an appending write leaves, from the sizes the file had and the records written: within the limit a new file or an append, past it an append that the trim cuts back to the limit.
 
 ' @param pFilename - address of zstring with file name
 ' @param recordsWritten - records earlier calls wrote to the file, 0 when the file does not exist yet
@@ -379,7 +454,6 @@ PRI declareClose(pFilename, recordsWritten, recordCount, recordLen, limitBytes, 
         firstRecord := recordsWritten + recordCount - limitBytes / recordLen + 1
         declareRecords(firstRecord, recordsWritten + recordCount, recordLen, mark, fillBase)
         audit.expectTrimmed(pFilename, NO_SEED, heldBytes, addBytes, limitBytes, priorBytes - heldBytes)
-        audit.expectMoved(ONE_MOVE)
     elseif recordsWritten == 0                          ' a new file: every record is declared
         declareRecords(1, recordCount, recordLen, mark, fillBase)
         audit.expectNewFile(pFilename, NO_SEED, addBytes)

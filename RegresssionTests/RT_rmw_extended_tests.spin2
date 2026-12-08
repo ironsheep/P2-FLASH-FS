@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 
@@ -97,7 +97,7 @@ CON ' ---- Test Data ----
     SEED_EXTENSION             = 4                                  ' pattern of bytes written past the end
     SEED_EDIT                  = 5                                  ' pattern of an in-place edit, plus the number of the edit
     MAX_EDITS                  = 4                                  ' edits one file keeps
-    WPLUS_MOVES                = 2                                  ' moves a "w+" writer makes as its file grows into two blocks: one for each block it grows into
+    WPLUS_GROW_ALLOCS          = 2                                  ' allocations a "w+" writer makes as its file grows into two blocks beyond the one for each chunk the write helper records: each growth takes a block for the new last block and one for the rewrite of the block before it
     POISON_BYTE                = $A5                                ' value read buffers are filled with before a read
     STRING_TAIL_ONE            = $11                                ' bytes that follow the string in the string file
     STRING_TAIL_TWO            = $22
@@ -166,7 +166,6 @@ PUB go() | status, pFailedCall
     if status == flash.SUCCESS
         utils.startTest(@"format() leaves a formatted flash")
         utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
-        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
 
         utils.showChipAndDriverVersion()
@@ -229,7 +228,6 @@ PRI testModeStrings() | handle
     utils.startTest(@"W+ handle replaces the file with what is written")
     if requireHandle(handle)
         closeAndCheck(handle)
-    audit.unsteer()
     audit.expectFileReplaced(@modelFile, SEED_REPLACEMENT, SMALL_EDIT_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the commit replaced the file, exactly and only", TRUE)
     checkFileContent(@modelFile, @editBuf, SMALL_EDIT_BYTES)
@@ -351,6 +349,7 @@ PRI testReadWriteSeekCycle() | handle
     audit.auditBegin()
     utils.startTest(@"move into the next block: the head block is rewritten with the edit")
     if requireHandle(handle)
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the seek out of the modified head block rewrites it to a block the driver picks
         seekAndCheck(handle, OFFSET_IN_BODY)
     flashHoldsAll()
     endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the head block was rewritten, exactly and only")
@@ -359,7 +358,6 @@ PRI testReadWriteSeekCycle() | handle
     utils.startTest(@"read, skip forward with a relative seek and overwrite: the body block waits in the buffer")
     if requireHandle(handle)
         readAndCheck(handle, OFFSET_IN_BODY, EDIT_BYTES)
-        audit.steer()
         utils.evaluateSubValue(flash.seek(handle, RELATIVE_SKIP, flash.SK_CURRENT_POSN), @"relative seek()", OFFSET_IN_BODY + EDIT_BYTES + RELATIVE_SKIP)
         editAndWrite(handle, OFFSET_IN_BODY + EDIT_BYTES + RELATIVE_SKIP, EDIT_BYTES)
     endNoChange(@"auditEnd(): the write changed no block")
@@ -367,6 +365,7 @@ PRI testReadWriteSeekCycle() | handle
     audit.auditBegin()
     utils.startTest(@"return to the first block: the body block is rewritten, and the earlier overwrite reads back")
     if requireHandle(handle)
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the seek out of the modified body block rewrites it to a block the driver picks
         seekAndCheck(handle, FILE_START)
     flashHoldsAll()
     endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the first body block was rewritten, exactly and only")
@@ -438,7 +437,7 @@ PRI testFlushRemount() | handle, roundIdx, status
         utils.startTest(@"write then flush: the flush rewrites the head block with every edit so far")
         if requireHandle(handle)
             editAndWrite(handle, roundIdx * EDIT_BYTES, EDIT_BYTES)
-            audit.steer()
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' the flush rewrites the head block to a block the driver picks
             status := flash.flush(handle)
             utils.evaluateSubStatus(status, @"flush()", flash.SUCCESS)
             utils.evaluateSubStatus(flash.error(), @"error() after flush()", flash.SUCCESS)
@@ -473,9 +472,10 @@ PRI testWritePlusFlushSeek() | handle, status
     handle := openChecked(@modelFile, flash.FILEMODE_WRITE_EXTENDED, @"open(,w+) over an existing three block file")
     utils.startTest(@"write three blocks, then seek into the head block: the old file is whole and the new head copy is inactive")
     if requireHandle(handle)
+        audit.allocates(WPLUS_GROW_ALLOCS)              ' each growth into a new block makes a second allocation the write helper does not record
         writePending(handle, FILE_START, MODEL_BYTES, SEED_REPLACEMENT)
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the seek out of the modified last block rewrites it to a block the driver picks
         seekAndCheck(handle, OFFSET_IN_HEAD)
-    audit.expectMoved(WPLUS_MOVES)
     endWriter(flash.FILEMODE_WRITE_EXTENDED, SEED_REPLACEMENT, MODEL_BYTES, MODEL_BYTES, @"auditEnd(): the old file is as it was and the writer's fork is on the flash")
 
     ' the flush commits the file under the head block ID of the file it replaces, and returns to this position: the new head takes the old head's ID and its next lifecycle and is
@@ -483,11 +483,10 @@ PRI testWritePlusFlushSeek() | handle, status
     audit.auditBegin()
     utils.startTest(@"flush() commits the file: the new head takes the old head's ID, the old chain is cancelled")
     if requireHandle(handle)
-        audit.steer()
+        audit.allocates(audit.AUDIT_ONE_BLOCK)          ' the commit writes the new head to a block the driver picks
         status := flash.flush(handle)
         utils.evaluateSubStatus(status, @"flush()", flash.SUCCESS)
         utils.evaluateSubStatus(flash.error(), @"error() after flush()", flash.SUCCESS)
-    audit.unsteer()
     audit.expectFileReplaced(@modelFile, SEED_REPLACEMENT, MODEL_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the flush replaced the file, exactly and only", TRUE)
 
@@ -534,7 +533,6 @@ PRI testSeekPastEnd() | handle
     utils.startTest(@"seek past the end is refused and changes no block")
     if requireHandle(handle)
         ' the block chain has no holes, so a position beyond the end is an error
-        audit.steer()
         utils.evaluateSubStatus(flash.seek(handle, SMALL_BYTES + 1, flash.SK_FILE_START), @"seek() past the end", flash.E_FILE_SEEK)
         utils.evaluateSubStatus(flash.error(), @"error() after the refused seek", flash.E_FILE_SEEK)
     endNoChange(@"auditEnd(): the refused seek changed no block")
@@ -588,7 +586,6 @@ PRI testNewFileNeighbor() | handle
     utils.startTest(@"w+ new file holds what was written and the other file is intact")
     if requireHandle(handle)
         closeAndCheck(handle)
-    audit.unsteer()
     audit.expectNewFile(@modelFile, SEED_REPLACEMENT, SMALL_EDIT_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the close made the new file and no other block changed", TRUE)
     checkFileContent(@modelFile, @editBuf, SMALL_EDIT_BYTES)
@@ -630,7 +627,6 @@ PRI testNewFileReadSeekRewrite() | handle
     utils.startTest(@"w+ new file: close() makes the file with the rewrite in it")
     if requireHandle(handle)
         closeAndCheck(handle)
-    audit.unsteer()
     flashHoldsAll()
     declareFlash()
     audit.expectNewFile(@modelFile, SEED_ORIGINAL, SMALL_BYTES)
@@ -698,7 +694,6 @@ PRI endOutcome(outcome, bFilePresent)
 ' @param outcome - what the file must hold afterwards, an OUTCOME_ value
 ' @param bFilePresent - TRUE when the file existed before the open
 
-    audit.unsteer()
     case outcome
         OUTCOME_ABSENT:
             if bFilePresent
@@ -764,6 +759,8 @@ PRI seekAfterWriteCase(pTitle, firstOffset, secondOffset, bWriteSecond, bReplace
     if requireHandle(handle)
         seekAndCheck(handle, firstOffset)
         editAndWrite(handle, firstOffset, EDIT_BYTES)
+        if bLeavesBlock
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' the seek out of the modified block rewrites it to a block the driver picks
         seekAndCheck(handle, secondOffset)
     if bLeavesBlock
         flashHoldsAll()
@@ -810,13 +807,14 @@ PRI extendCase(pTitle, originalBytes, writeOffset, writeBytes, bIntoNewBlock, bR
     utils.startTest(@"write at and past the end, close and check the file grew")
     if requireHandle(handle)
         seekAndCheck(handle, writeOffset)
+        if bIntoNewBlock
+            audit.allocates(audit.AUDIT_ONE_BLOCK)      ' the growth into a new block makes a second allocation the write helper does not record: the new last block and the rewrite of the head block
         editWithSeed(handle, writeOffset, writeBytes, SEED_EXTENSION)
     if bIntoNewBlock
-        ' the write ends the full last block with a link to a new last block: the head block is rewritten and the new block, which the rewrite moves, is written
+        ' the write ends the full last block with a link to a new last block: the head block is rewritten and the new block is written
         if requireHandle(handle)
             closeAndCheck(handle)
         flashHoldsAll()
-        audit.expectMoved(ONE_BLOCK)
         endRewritten(@modelFile, ONE_BLOCK, @"auditEnd(): the head block was rewritten and one block is new, exactly and only")
     else
         endNoChange(@"auditEnd(): the write changed no block")
@@ -833,7 +831,6 @@ PRI endNoChange(pMessage)
 
 ' @param pMessage - address of zstring naming the verdict
 
-    audit.unsteer()
     audit.expectNoChange()
     utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
 
@@ -844,7 +841,6 @@ PRI endRewritten(pFilename, blockCnt, pMessage)
 ' @param blockCnt - blocks the step rewrote
 ' @param pMessage - address of zstring naming the verdict
 
-    audit.unsteer()
     declareFlash()
     audit.expectBlocksRewritten(pFilename, blockCnt)
     utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
@@ -858,7 +854,6 @@ PRI endWriter(mode, seed, committedLength, pendingLength, pMessage)
 ' @param pendingLength - bytes the writer has written
 ' @param pMessage - address of zstring naming the verdict
 
-    audit.unsteer()
     audit.expectOpenWriter(@modelFile, mode, seed, committedLength, pendingLength)
     utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
 
@@ -905,7 +900,7 @@ PRI editAndWrite(handle, fileOffset, byteCount)
     editWithSeed(handle, fileOffset, byteCount, SEED_EDIT + editCount)
 
 PRI editWithSeed(handle, fileOffset, byteCount, seed)
-' Write the bytes of a seed at an offset through the handle, a block named for each write, and note the edit in the model of the file.
+' Write the bytes of a seed at an offset through the handle, and note the edit in the model of the file.
 
 ' @param handle - handle of the open file, positioned at fileOffset
 ' @param fileOffset - file offset the write starts at
@@ -922,14 +917,14 @@ PRI editWithSeed(handle, fileOffset, byteCount, seed)
     writePending(handle, fileOffset, byteCount, seed)
 
 PRI writePending(handle, fileOffset, byteCount, seed)
-' Write the bytes of a seed at an offset through the handle, a block named for each write, as checks of the running test.
+' Write the bytes of a seed at an offset through the handle, as checks of the running test.
 
 ' @param handle - handle of the open file, positioned at fileOffset
 ' @param fileOffset - file offset the write starts at
 ' @param byteCount - number of bytes to write
 ' @param seed - the seed of the bytes
 
-    utils.evaluateSubValue(audit.writePattern(handle, fileOffset, byteCount, seed, TRUE), @"write()", TRUE)
+    utils.evaluateSubValue(audit.writePattern(handle, fileOffset, byteCount, seed), @"write()", TRUE)
     utils.evaluateSubStatus(flash.error(), @"error() after write()", flash.SUCCESS)
 
 PRI freshFilesystem()
@@ -964,7 +959,7 @@ PRI createFile(pDescription, pFilename, seed, byteCount, bReplace)
     utils.startTest(pDescription)
     utils.evaluateSubValue(flash.exists(pFilename), @"exists() before the write", bReplace)
     audit.auditBegin()
-    utils.evaluateSubValue(audit.writeFile(pFilename, byteCount, seed, TRUE), @"open(,w), write() and close()", TRUE)
+    utils.evaluateSubValue(audit.writeFile(pFilename, byteCount, seed), @"open(,w), write() and close()", TRUE)
     if bReplace
         audit.expectFileReplaced(pFilename, seed, byteCount)
     else
@@ -988,11 +983,9 @@ PRI createBytesFile(pDescription, pFilename, pBytes, byteCount) | handle, status
     handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE)
     utils.evaluateSubStatus(status, @"open(,w)", flash.SUCCESS)
     if status == flash.SUCCESS
-        audit.steer()
         utils.evaluateSubValue(flash.write(handle, pBytes, byteCount), @"write()", byteCount)
-        utils.evaluateSubStatus(audit.closeFile(handle, TRUE), @"close()", flash.SUCCESS)
+        utils.evaluateSubStatus(audit.closeFile(handle), @"close()", flash.SUCCESS)
         utils.releaseHandle(handle)
-    audit.unsteer()
     audit.expectRunBytes(pBytes, FILE_START, byteCount)
     audit.expectNewFile(pFilename, NO_BYTES, byteCount)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the write changed exactly and only the file", TRUE)
@@ -1025,25 +1018,24 @@ PRI requireHandle(handle) : bUsable
         utils.evaluateSubValue(handle, @"usable handle", utils.FIRST_HANDLE)
 
 PRI closeAndCheck(handle) | status
-' Close a handle, a block named for the write the close may make, and check that close() and error() both report success.
+' Close a handle, recording the allocation the close may make, and check that close() and error() both report success.
 
 ' @param handle - handle to close
 
 ' Local Variables:
 ' @local status - status close() returned
 
-    status := audit.closeFile(handle, TRUE)
+    status := audit.closeFile(handle)
     utils.releaseHandle(handle)
     utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
-    utils.evaluateSubStatus(audit.callError(), @"error() after close()", flash.SUCCESS)  ' error() as close() left it: clearing the named block has replaced it since
+    utils.evaluateSubStatus(audit.callError(), @"error() after close()", flash.SUCCESS)  ' error() as close() left it: the harness kept it before any later call replaced it
 
 PRI seekAndCheck(handle, position)
-' Seek to a file offset, a block named for the write the seek may make, and check the seek reports that offset.
+' Seek to a file offset and check the seek reports that offset. A seek that leaves a modified block rewrites it: the caller records that allocation first.
 
 ' @param handle - handle of the open file
 ' @param position - file offset to seek to
 
-    audit.steer()
     utils.evaluateSubValue(flash.seek(handle, position, flash.SK_FILE_START), @"seek()", position)
 
 PRI readAndCheck(handle, fileOffset, byteCount) | readCount

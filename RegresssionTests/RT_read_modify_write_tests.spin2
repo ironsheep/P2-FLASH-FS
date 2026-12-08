@@ -10,7 +10,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... DEC 2023
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 
@@ -28,6 +28,13 @@
 
   A head block holds 3,956 bytes of data and a body block 4,088, so the record numbers of the cases
   are chosen against these block ends.
+
+  Groups 5 and 6 replace a file with "w+" while the commit's head allocation, named with
+  steerTo(), moves a block of the file it replaces: a body block, whose moved copy the commit's
+  cancel of the old chain takes (the audit's R9), and the old head, which the head is then written
+  over two lifecycles on (the audit's R5).  Group 7 names the old head for the allocation of the
+  write that grows the new file past its head, before the commit: the commit reads the old head
+  from the moved copy, writes the head at another block and cancels the copy (the audit's R10).
 }
 
 CON
@@ -66,18 +73,23 @@ CON ' ---- Cases ----
     '  G2 - 20 records, 2 blocks: record 4 in the head, record 11 runs from the head into the first body block
     '  G3 - 21 records, 3 blocks: record 8 in the head, record 21 runs from the first body block into the last
     '  G4 - 32 records, 4 blocks: records 1, 16 and 32, record 32 running from the third block into the last
-    G1_RECORDS      = 40
-    G1_MID_RECORD   = G1_RECORDS / 2
-    G1_AWAY_OFFSET  = (G1_RECORDS - 3) * RECORD_LEN                 ' a seek that stays in the block the last record is in
-    G2_RECORDS      = 20
-    G2_HEAD_RECORD  = 4
-    G2_SPAN_RECORD  = 11
-    G3_RECORDS      = 21
-    G3_HEAD_RECORD  = 8
-    G3_SPAN_RECORD  = 21
-    G4_RECORDS      = 32
-    G4_MID_RECORD   = G4_RECORDS / 2
-    G4_LAST_CUT     = 228                                           ' bytes of record 32 in the third block, which the write's own rewrite holds
+    G1_RECORDS           = 40
+    G1_MID_RECORD        = G1_RECORDS / 2
+    G1_AWAY_OFFSET       = (G1_RECORDS - 3) * RECORD_LEN            ' a seek that stays in the block the last record is in
+    G2_RECORDS           = 20
+    G2_HEAD_RECORD       = 4
+    G2_SPAN_RECORD       = 11
+    G3_RECORDS           = 21
+    G3_HEAD_RECORD       = 8
+    G3_SPAN_RECORD       = 21
+    G4_RECORDS           = 32
+    G4_MID_RECORD        = G4_RECORDS / 2
+    G4_LAST_CUT          = 228                                      ' bytes of record 32 in the third block, which the write's own rewrite holds
+    '  G5, G6 - a "w+" replacement of 4 records, all in the head: its close allocates once, for the head, so the block named is the head's
+    W_PLUS_RECORDS       = 4
+    '  G7 - a "w+" replacement of 11 records, 4,224 bytes, that grows from its head into a body block: the growth's first allocation takes the block named
+    W_PLUS_GROW_RECORDS  = 11
+    ONE_MOVE             = 1                                        ' blocks moved by the allocation that takes the named block
 
 CON ' ---- Test Data ----
 
@@ -85,6 +97,9 @@ CON ' ---- Test Data ----
     SEED_G2    = 13
     SEED_G3    = 17
     SEED_G4    = 19
+    SEED_G5    = 23
+    SEED_G6    = 29
+    SEED_G7    = 31
     EDIT_SEED  = 101                                                ' a replacement record's seed is this plus its record number
     MAX_EDITS  = 4                                                  ' replaced records one file keeps
     NO_BYTES   = 0                                                  ' bytes of a replaced record the flash holds before its block is rewritten
@@ -137,7 +152,6 @@ PUB go() | status, pFailedCall
     if status == flash.SUCCESS
         utils.startTest(@"format() leaves a formatted flash")
         utils.evaluateSingleValue(audit.auditFormatted(), @"auditFormatted()", TRUE)
-        audit.steerReset()                              ' the blocks a write is steered to start at the top
         utils.checkDriverInstance(flash.MAX_FILES_OPEN)
         runTests()
     else
@@ -158,6 +172,11 @@ PRI runTests()
     groupReplaceSpan()
     groupReplaceLast()
     groupRewriteOverWrite()
+    ' a "w+" replacement whose head allocation moves a block of the file it replaces: a body block, then the old head
+    groupMovedByCommit(@"TEST #5  W+ (file exists) - the commit's head allocation moves a body block of the file it replaces", @testfile3, audit.AUDIT_FIRST_BODY_PLACE, SEED_G5)
+    groupMovedByCommit(@"TEST #6  W+ (file exists) - the commit's head allocation moves the head of the file it replaces", @testfile, audit.AUDIT_HEAD_PLACE, SEED_G6)
+    ' a "w+" replacement whose growth moves the old head before the commit, which writes the head elsewhere from the moved copy
+    groupHeadMovedBeforeCommit()
 
 PRI groupReplaceThree() | handle
 ' TEST #1  R+ (file exists): replace the first, a middle and the last record of a four block file, seek inside the last block, close.
@@ -323,6 +342,85 @@ PRI groupRewriteOverWrite() | handle
     verifyRecords(@testfile2, G4_RECORDS)
     groupEnd()
 
+PRI groupMovedByCommit(pTitle, pFilename, place, seed) | movedAddr, handle, status, bWritten
+' TEST #5 and #6  W+ (file exists): replace a file with "w+" with records that all fit in the head, naming a block of the file it replaces for the commit's one allocation, its head's; then read the file back.
+' -- a body block is moved, the head written at its block, and the commit's cancel of the old chain by its IDs cancels the block's moved copy (the audit's R9)
+' -- the old head is moved, the head written at its block two lifecycles on, and the cancel takes the old head's moved copy (the audit's R5)
+
+' @param pTitle - address of zstring naming the group
+' @param pFilename - address of zstring with the file name
+' @param place - the named block's place on the file's chain at the begin: 0 for the head
+' @param seed - the seed of the replacement's bytes
+
+' Local Variables:
+' @local movedAddr - the block of the file at the begin named for the head allocation
+' @local handle - handle of the file opened with "w+"
+' @local status - what open(), steerTo() and close() reported
+' @local bWritten - TRUE when every byte was written
+
+    utils.startTestGroup(pTitle)
+    modelSeed := seed
+    modelBytes := W_PLUS_RECORDS * RECORD_LEN
+    editCount := 0
+    audit.auditBegin()
+    utils.startTest(@"'w+' over the file, its commit's head allocation naming a block of the file it replaces: the commit cancels the block's moved copy with the old chain")
+    movedAddr := audit.fileBlock(pFilename, place)
+    utils.evaluateSubValue(movedAddr <> audit.AUDIT_NO_BLOCK, @"the block to be moved is a block of the file", TRUE)
+    DEBUG("  the block named for the head allocation: ", uhex_word_(movedAddr))
+    handle, status := utils.openWaitOnHandle(pFilename, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubStatus(status, @"open(,w+)", flash.SUCCESS)
+    if status == flash.SUCCESS
+        bWritten := audit.writePattern(handle, FILE_START, modelBytes, seed)    ' the records fit in the head buffer: no block is allocated
+        utils.evaluateSubValue(bWritten, @"the records are written", TRUE)
+        status := audit.steerTo(movedAddr)
+        utils.evaluateSubStatus(status, @"steerTo(): the block is named for the commit's head allocation", flash.SUCCESS)
+        closeAudited(handle)
+        audit.unsteer()
+    audit.expectFileReplaced(pFilename, seed, modelBytes)
+    audit.expectMoved(ONE_MOVE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file replaced, the named block moved and its copy cancelled with the old chain, nothing else changed", TRUE)
+    utils.startTest(@"Ensure expected file stats")
+    checkFileSize(pFilename, modelBytes)
+    verifyRecords(pFilename, W_PLUS_RECORDS)
+    groupEnd()
+
+PRI groupHeadMovedBeforeCommit() | headAddr, handle, status, bWritten
+' TEST #7  W+ (file exists): replace the four-block file with "w+" with records that grow from the head into a body block, naming the old head for the growth's first allocation: the allocation moves the old head and the new body block is written at its block; the commit then reads the old head through its ID from the moved copy, writes the head at another block one lifecycle on from that copy, and cancels the copy with the old chain (the audit's R10); then read the file back.
+' -- the commit also rewrites the new body block it finds modified in the buffer, so the old head's block ends cancelled, a copy of that body block
+
+' Local Variables:
+' @local headAddr - the old head at the begin, named for the growth's first allocation
+' @local handle - handle of the file opened with "w+"
+' @local status - what open() and steerTo() reported
+' @local bWritten - TRUE when every byte was written
+
+    utils.startTestGroup(@"TEST #7  W+ (file exists) - the growth's allocation moves the head of the file it replaces, and the commit writes the head from the moved copy")
+    modelSeed := SEED_G7
+    modelBytes := W_PLUS_GROW_RECORDS * RECORD_LEN
+    editCount := 0
+    audit.auditBegin()
+    utils.startTest(@"'w+' over the file, growing past its head with the old head named for the growth's first allocation: the commit writes the head elsewhere from the old head's moved copy and cancels the copy")
+    headAddr := audit.fileBlock(@testfile2, audit.AUDIT_HEAD_PLACE)
+    utils.evaluateSubValue(headAddr <> audit.AUDIT_NO_BLOCK, @"the block to be moved is the head of the file", TRUE)
+    DEBUG("  the block named for the growth's first allocation: ", uhex_word_(headAddr))
+    handle, status := utils.openWaitOnHandle(@testfile2, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubStatus(status, @"open(,w+)", flash.SUCCESS)
+    if status == flash.SUCCESS
+        status := audit.steerTo(headAddr)
+        utils.evaluateSubStatus(status, @"steerTo(): the old head is named for the growth's first allocation", flash.SUCCESS)
+        audit.allocates(audit.AUDIT_ONE_BLOCK)                                   ' the growth's second allocation, the rewrite of the head copy, which writePattern() does not record
+        bWritten := audit.writePattern(handle, FILE_START, modelBytes, SEED_G7)  ' the growth's first allocation takes the named block
+        audit.unsteer()
+        utils.evaluateSubValue(bWritten, @"the records are written", TRUE)
+        closeAudited(handle)
+    audit.expectFileReplaced(@testfile2, SEED_G7, modelBytes)
+    audit.expectMoved(ONE_MOVE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the file replaced, its head written from the old head's moved copy and the copy cancelled with the old chain, nothing else changed", TRUE)
+    utils.startTest(@"Ensure expected file stats")
+    checkFileSize(@testfile2, modelBytes)
+    verifyRecords(@testfile2, W_PLUS_GROW_RECORDS)
+    groupEnd()
+
 PRI groupEnd()
 ' End a test group with the full audit: the flash is whole, and an unmount and a mount change nothing.
 
@@ -330,7 +428,7 @@ PRI groupEnd()
     utils.evaluateSubValue(audit.auditGroupEnd(), @"auditGroupEnd()", TRUE)
 
 PRI seekAwayFromWrite(handle, seekOffset) | endPosn
-' Seek to another location of the file, the block named first so that no block moves.
+' Seek to another location of the file inside the block the handle holds modified: the seek writes nothing.
 
 ' @param handle - handle of the file opened for modify write
 ' @param seekOffset - file offset to seek to
@@ -339,7 +437,6 @@ PRI seekAwayFromWrite(handle, seekOffset) | endPosn
 ' @local endPosn - what seek() returned
 
     utils.startTest(@"seek away from write location")
-    audit.steer()
     endPosn := flash.seek(handle, seekOffset, flash.SK_FILE_START)
     utils.evaluateSubValue(endPosn, @"seek()", seekOffset)
     utils.evaluateSubStatus(flash.error(), @"seek()", flash.SUCCESS)
@@ -349,7 +446,6 @@ PRI endNoChange(pMessage)
 
 ' @param pMessage - address of zstring naming the verdict
 
-    audit.unsteer()
     audit.expectNoChange()
     utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
 
@@ -360,7 +456,6 @@ PRI endRewritten(pFilename, blockCnt, pMessage)
 ' @param blockCnt - blocks the step rewrote
 ' @param pMessage - address of zstring naming the verdict
 
-    audit.unsteer()
     declareFlash()
     audit.expectBlocksRewritten(pFilename, blockCnt)
     utils.evaluateSubValue(audit.auditEnd(), pMessage, TRUE)
@@ -436,7 +531,7 @@ PRI openForModify(pFilename) : handle | status
         DEBUG("* ERROR filed to open file for modify")
 
 PRI editRecord(handle, recordNbr) | recordOffset
-' Seek to a record and write the bytes of its replacement, a block named for the rewrite the seek may make and for each write.
+' Seek to a record and write the bytes of its replacement, recording the allocations of the rewrite the seek may make and of the write.
 
 ' @param handle - handle of the file opened for modify write
 ' @param recordNbr - number of the record, counting from 1
@@ -451,14 +546,14 @@ PRI editRecord(handle, recordNbr) | recordOffset
     noteEdit(recordNbr)
 
 PRI closeAudited(handle) | status
-' Close the file under modify write, a block named for the rewrite the close may make, as a check of the running test.
+' Close the file under modify write, recording the allocation of the rewrite the close may make, as a check of the running test.
 
 ' @param handle - handle of the file
 
 ' Local Variables:
 ' @local status - what close() returned
 
-    status := audit.closeFile(handle, TRUE)
+    status := audit.closeFile(handle)
     utils.releaseHandle(handle)
     utils.evaluateSubStatus(status, @"close()", flash.SUCCESS)
 
@@ -528,7 +623,7 @@ PRI writeRecordsFile(pFilename, recordCount, seed, bReplace) | status, handle, r
     status := flash.SUCCESS
     repeat recordNbr from 1 TO recordCount
         setMsgRcdNbr(recordNbr)
-        bWritten := audit.writePattern(handle, (recordNbr - 1) * RECORD_LEN, RECORD_LEN, seed, TRUE)
+        bWritten := audit.writePattern(handle, (recordNbr - 1) * RECORD_LEN, RECORD_LEN, seed)
         utils.evaluateSubValue(bWritten, @writeMsg, TRUE)
         status := flash.error()
         utils.evaluateSubStatus(status, @writeMsg, flash.SUCCESS)
@@ -541,10 +636,9 @@ PRI writeRecordsFile(pFilename, recordCount, seed, bReplace) | status, handle, r
 
     '  close file
     utils.startTest(@"Close written file")
-    status := audit.closeFile(handle, TRUE)
+    status := audit.closeFile(handle)
     utils.releaseHandle(handle)
     utils.evaluateResultNegError(status, flash.SUCCESS)
-    audit.unsteer()
 
     '  the audit proves the file's blocks and bytes on the flash
     utils.startTest(@"Ensure expected file system changes")
