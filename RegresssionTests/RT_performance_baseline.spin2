@@ -4,13 +4,14 @@
 ''   Purpose.... This object times the flash filesystem: write and read of 4 KB, 64 KB and 690 KB,
 ''               open() of a file and of a new name with 1, 50 and 100 files present, the write that
 ''               programs a full block, a seek to the far end of a file, and mount(), can_mount() and
-''               format() on a populated flash, then shows every measurement as one row of a table.
+''               format() on a populated flash, and the chip's sector erase alone on three sets of
+''               blocks, then shows every measurement as one row of a table.
 ''               The flash is audited after each timed step, outside the timed window
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 08 DEC 2026
 ''
 '' =================================================================================================
 
@@ -53,6 +54,16 @@
   block before it, so the mean of those calls is the time to write one 4 KB block, and the slowest of
   them is the longest a write() holds the filesystem lock.  The data is verified by comparing each chunk
   read back with the pattern the file was written from, outside the timed brackets.
+
+  Most of a block write is the chip's own time: the sector erase is the largest part, and it varies
+  from run to run and from block to block.  So the last measurements time the sector erase alone,
+  sent with TEST_sendFlashCommand() and timed until status register 1 shows BUSY clear, on three sets
+  of blocks: every block the timed whole-body-block writes of the 690 KB file programmed (the mean
+  write less this mean is the time of a block write that is not the erase), the blocks at the top of
+  the flash, where every steered write of the suite starts, and as many blocks in the middle of the
+  flash, which the suite writes far less often.  The erases are made after the format of
+  the populated flash, on free blocks: an erased block is free, and the audit's proof of a format,
+  made after them, finds the flash formatted.
 
   The files of the run take the blocks of 4 KB, 64 KB and 690 KB files, one block for each of 100 small
   files, and a few more.  The program checks that the formatted flash has that many free blocks, and its
@@ -115,6 +126,24 @@ CON ' ---- Chunks and Data ----
     POISON_BYTE   = $A5                                             ' value read buffers are filled with before a read
     NO_MISMATCH   = audit.AUDIT_NO_MISMATCH                         ' firstMismatch() result when the buffers agree
 
+CON ' ---- Sector Erases ----
+
+    ERASE_SET_BLOCKS    = 8                                         ' blocks of each fixed set the sector erase is timed on
+    MOST_WRITTEN_TOP    = flash.BLOCKS - 1                          ' the highest block of the set the suite writes most: every steered write starts at the top
+    LEAST_WRITTEN_TOP   = flash.BLOCKS / 2                          ' the highest block of the set it writes far less often, in the middle of the flash
+    OP_READ_STATUS      = $05                                       ' read status register 1
+    OP_WRITE_ENABLE     = $06                                       ' set the write enable latch, which the erase needs
+    OP_ERASE_SECTOR     = $20                                       ' erase 4 KB, a 24-bit address after the opcode
+    OPCODE_ONLY         = 1                                         ' bytes sent: the opcode alone
+    ERASE_SEND          = 4                                         ' bytes sent: the opcode and the 24-bit address
+    BLOCK_ADDR_SHIFT    = 20                                        ' a block's flash address, (FIRST_BLOCK + block) << 12, placed in bits 31..8 of the command
+    NO_REPLY            = 0                                         ' the reply address of a command that receives nothing
+    LEAVE_OPEN          = 0                                         ' bytes received: none, chip select is left low until the next command
+    STATUS_REPLY_BYTES  = 1                                         ' bytes of status register 1
+    SR1_BUSY            = %0000_0001                                ' status register 1's BUSY bit
+    ERASE_BOUND_MS      = 1000                                      ' the longest an erase is polled for, the driver's own bound on a flash wait
+    ERASED_LONG         = $FFFF_FFFF                                ' every long of an erased block
+
 CON ' ---- Time Conversion ----
 
     MILLIS_PER_SECOND     = 1000                                    ' milliseconds in a second
@@ -136,8 +165,10 @@ CON ' ---- Table Rows ----
     '  ROW_BLOCK_MEAN, ROW_BLOCK_MAX                  - mean and slowest write of a whole body block in the large file
     '  ROW_SEEK_FAR                                   - seek to the last byte of the large file
     '  ROW_CAN_MOUNT, ROW_MOUNT, ROW_FORMAT           - can_mount(), mount() and format() of the populated flash
+    '  ROW_ERASE_WRITTEN                              - mean sector erase of the blocks the timed whole-body-block writes programmed
+    '  ROW_ERASE_MOST, ROW_ERASE_LEAST                - mean sector erase of the top blocks, and of as many in the middle of the flash
     '  ROW_COUNT                                      - the number of rows
-    #0, ROW_OPEN_ONE, ROW_OPEN_FIFTY, ROW_OPEN_HUNDRED, ROW_NEW_ONE, ROW_NEW_FIFTY, ROW_NEW_HUNDRED, ROW_FLUSH_HEAD, ROW_WRITE_SMALL, ROW_READ_SMALL, ROW_WRITE_MEDIUM, ROW_READ_MEDIUM, ROW_WRITE_LARGE, ROW_READ_LARGE, ROW_BLOCK_MEAN, ROW_BLOCK_MAX, ROW_SEEK_FAR, ROW_CAN_MOUNT, ROW_MOUNT, ROW_FORMAT, ROW_COUNT
+    #0, ROW_OPEN_ONE, ROW_OPEN_FIFTY, ROW_OPEN_HUNDRED, ROW_NEW_ONE, ROW_NEW_FIFTY, ROW_NEW_HUNDRED, ROW_FLUSH_HEAD, ROW_WRITE_SMALL, ROW_READ_SMALL, ROW_WRITE_MEDIUM, ROW_READ_MEDIUM, ROW_WRITE_LARGE, ROW_READ_LARGE, ROW_BLOCK_MEAN, ROW_BLOCK_MAX, ROW_SEEK_FAR, ROW_CAN_MOUNT, ROW_MOUNT, ROW_FORMAT, ROW_ERASE_WRITTEN, ROW_ERASE_MOST, ROW_ERASE_LEAST, ROW_COUNT
 
 DAT  ' ---- Files and Buffers ----
 
@@ -184,6 +215,10 @@ popUsedBlocks       LONG    0                                       ' blocks in 
 popFileCount        LONG    0                                       ' files present before the flash is unmounted
 bSpaceOk            LONG    FALSE                                   ' TRUE when the formatted flash had room for every file of the run
 bStartFormatted     LONG    FALSE                                   ' TRUE when the proof of the format that starts the run passed
+bLargeChainOk       LONG    FALSE                                   ' TRUE when largeChain holds every block the timed whole-body-block writes programmed
+largeChain          LONG    0[FULL_BODY_CALLS]                      ' the 690 KB file's blocks, head first, as many as its whole-body-block writes programmed
+setAddrs            LONG    0[ERASE_SET_BLOCKS]                     ' the blocks of the fixed set being erased, highest first
+statusReply         LONG    0                                       ' the byte status register 1 is read into
 
 PUB go() | status, pFailedCall
 '' Run every measurement, then show the table and the result.
@@ -220,9 +255,11 @@ PRI measureAll()
     bOpensGroupOk := audit.auditGroupEnd()
     measureFlush()
     measureTransfers()
+    bLargeChainOk := audit.recordChain(@largeFile, @largeChain, FULL_BODY_CALLS) == FULL_BODY_CALLS  ' the blocks the timed writes programmed, while the file is on the flash
     measureSeek()
     bTransfersGroupOk := audit.auditGroupEnd()
     measureMountOps()
+    measureErases()
 
 PRI checkSpace() | freeBlocks, neededBlocks
 ' Record whether the formatted flash has room for every file of the run.
@@ -703,6 +740,109 @@ PRI measureFormat() | startMs, startCt, elapsedTicks, bSound, status, usedBlocks
     recordRow(ROW_FORMAT, NO_BYTES, status == flash.SUCCESS AND swSound, bEmpty)
     setAudited(ROW_FORMAT, bAudited)
 
+PRI measureErases() | bErasesAudited
+' Time the chip's sector erase alone on the blocks the timed whole-body-block writes programmed, on the blocks at the top of the flash and on as many in the middle of it, as three rows; the flash the format left is then proved formatted again.
+
+' Local Variables:
+' @local bErasesAudited - TRUE when the proof of the formatted flash after the erases passed
+
+    eraseRow(ROW_ERASE_WRITTEN, @largeChain, FULL_BODY_CALLS, bLargeChainOk)
+    fixedSetRow(ROW_ERASE_MOST, MOST_WRITTEN_TOP)
+    fixedSetRow(ROW_ERASE_LEAST, LEAST_WRITTEN_TOP)
+    audit.auditForget()                                 ' the proof after the format holds the blocks as it left them: the erased ones are proved free from the flash alone
+    bErasesAudited := audit.auditFormatted()
+    setAudited(ROW_ERASE_WRITTEN, bErasesAudited)
+    setAudited(ROW_ERASE_MOST, bErasesAudited)
+    setAudited(ROW_ERASE_LEAST, bErasesAudited)
+
+PRI fixedSetRow(rowIdx, topAddr) | blockIdx
+' Time the sector erase of ERASE_SET_BLOCKS blocks, from a block down, as one row.
+
+' @param rowIdx - the row, one of the ROW_ values
+' @param topAddr - the highest block of the set
+
+' Local Variables:
+' @local blockIdx - index of the block within the set
+
+    repeat ERASE_SET_BLOCKS with blockIdx
+        setAddrs[blockIdx] := topAddr - blockIdx
+    eraseRow(rowIdx, @setAddrs, ERASE_SET_BLOCKS, TRUE)
+
+PRI eraseRow(rowIdx, pAddrs, addrCount, bListed) | blockIdx, elapsedTicks, bSound, bErased, bAllErased, meanHigh, meanLow
+' Time the sector erase of each block of a list, as one row of the mean erase; a block is verified when it then reads erased whole.
+
+' @param rowIdx - the row, one of the ROW_ values
+' @param pAddrs - address of the list of addrCount block addresses
+' @param addrCount - blocks the list holds
+' @param bListed - TRUE when the list holds every block it should
+
+' Local Variables:
+' @local blockIdx - index of the block being erased
+' @local elapsedTicks - ticks the erase took
+' @local bSound - TRUE when the erase was sent, ended inside its bound, and its bracket agrees with getms()
+' @local bErased - TRUE when the block reads erased whole
+' @local bAllErased - TRUE while every block erased so far reads erased whole
+' @local meanHigh - whole billions of ticks of the mean erase
+' @local meanLow - ticks of the mean erase below a billion
+
+    swReset()
+    bAllErased := bListed
+    if bListed
+        blockIdx := -1
+        repeat while ++blockIdx < addrCount
+            elapsedTicks, bSound := timeErase(LONG[pAddrs][blockIdx])
+            swAdd(elapsedTicks, bSound)
+            bErased := blockErased(LONG[pAddrs][blockIdx])
+            bAllErased := bAllErased AND bErased
+    meanHigh, meanLow := meanTicks(swHigh, swLow, swCalls)
+    recordRowTicks(rowIdx, NO_BYTES, swCalls, meanHigh, meanLow, bListed AND swSound AND swCalls == addrCount, bAllErased)
+
+PRI timeErase(blockAddr) : elapsedTicks, bSound | startMs, startCt, enableStatus, eraseStatus, pollStatus, bBusy
+' Send a write enable and a sector erase of one block, then read status register 1 until BUSY is clear, and give the ticks from the first read, whose raising of chip select starts the erase, to the read that finds BUSY clear.
+
+' @param blockAddr - the block, inside the file system
+' @returns elapsedTicks - the ticks of the erase, to within one status read
+' @returns bSound - TRUE when both commands were sent, every read succeeded, BUSY cleared inside ERASE_BOUND_MS, and the ticks agree with getms()
+
+' Local Variables:
+' @local startMs - getms() before the first read
+' @local startCt - getct() before the first read
+' @local enableStatus - what the write enable's send returned
+' @local eraseStatus - what the erase's send returned
+' @local pollStatus - what the last status read returned
+' @local bBusy - TRUE while the last read found BUSY set
+
+    enableStatus := flash.TEST_sendFlashCommand(OP_WRITE_ENABLE, OPCODE_ONLY, NO_REPLY, LEAVE_OPEN)
+    eraseStatus := flash.TEST_sendFlashCommand(OP_ERASE_SECTOR | (flash.FIRST_BLOCK + blockAddr) << BLOCK_ADDR_SHIFT, ERASE_SEND, NO_REPLY, LEAVE_OPEN)
+    startMs := getms()
+    startCt := GETCT()
+    repeat
+        pollStatus := flash.TEST_sendFlashCommand(OP_READ_STATUS, OPCODE_ONLY, @statusReply, STATUS_REPLY_BYTES)
+        bBusy := (statusReply & SR1_BUSY) <> 0
+        if pollStatus <> flash.SUCCESS OR bBusy == FALSE OR getms() - startMs > ERASE_BOUND_MS
+            quit
+    elapsedTicks := GETCT() - startCt
+    bSound := bracketSound(elapsedTicks, startMs)
+    bSound := bSound AND enableStatus == flash.SUCCESS AND eraseStatus == flash.SUCCESS AND pollStatus == flash.SUCCESS AND bBusy == FALSE
+
+PRI blockErased(blockAddr) : bErased | pBlock, longIdx
+' Tell whether a block reads erased whole, read raw.
+
+' @param blockAddr - the block
+' @returns bErased - TRUE when every long of the block reads ERASED_LONG
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+' @local longIdx - index of the long compared
+
+    pBlock := flash.raw_read_block(blockAddr)
+    bErased := pBlock >= 0                              ' a hub address is never negative: a negative value is the driver's code
+    if bErased
+        repeat audit.FORMAT_BLOCK_LONGS with longIdx
+            if LONG[pBlock][longIdx] <> ERASED_LONG
+                bErased := FALSE
+                quit
+
 PRI readWholeFile(pFilename, byteCount) : readCount | handle, closeStatus
 ' Read a file whole into the check buffer, outside any bracket.
 
@@ -797,7 +937,10 @@ PRI rowName(rowIdx) : pName
         ROW_SEEK_FAR: pName := @"seek() from the start to the last byte of the 690 KB file"
         ROW_CAN_MOUNT: pName := @"can_mount() of the unmounted populated flash"
         ROW_MOUNT: pName := @"mount() of the populated flash"
-        other: pName := @"format() of the populated flash, including its mount"
+        ROW_FORMAT: pName := @"format() of the populated flash, including its mount"
+        ROW_ERASE_WRITTEN: pName := @"sector erase alone: mean over the blocks the timed whole-body-block writes programmed"
+        ROW_ERASE_MOST: pName := @"sector erase alone: mean over the 8 top blocks, where every steered write starts"
+        other: pName := @"sector erase alone: mean over 8 blocks in the middle of the flash"
 
 PRI recordRow(rowIdx, byteCount, bCompleted, bVerified)
 ' Record a row from the count the stopwatch holds.
