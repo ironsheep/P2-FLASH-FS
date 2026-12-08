@@ -328,6 +328,24 @@ CON { PRIVATE driver constants }
     FAULT_OFF                   = 0
     FAULT_THIS_WAIT             = 1
 
+    ' The kinds of flash write the write hold (fsWriteHold) counts, held in its byte 3:
+    '  WR_KIND_LIFECYCLE - a program of a block's first byte (an activation or a cancel, and its resend), and the
+    '                      erase of a block whose cancel did not take
+    '  WR_KIND_BLOCK     - the erase and each of the 16 page programs of a block
+    ' Its byte 2 holds the writes held in a row, and its word 0 counts the writes of its kind down to the first of
+    ' them. A held write sends none of its commands, neither the write enable nor the erase or program after it, and
+    ' still makes its flash wait. The values of the hold with a meaning of their own:
+    '  HOLD_OFF        - no write is held: every write is sent
+    '  HOLD_THIS_WRITE - the countdown at which a write of the hold's kind is held
+    HOLD_OFF                    = 0
+    HOLD_THIS_WRITE             = 1
+    WR_KIND_LIFECYCLE           = 1
+    WR_KIND_BLOCK               = 2
+
+    LIFECYCLE_CANCEL            = %00011111                         ' the first byte a cancel programs: every lifecycle bit cleared
+    LIFECYCLE_SENDS             = 2                                 ' times a lifecycle program is sent before it is taken to have failed
+    ERASED_BYTE                 = $FF                               ' a byte of an erased block
+
 DAT { pre-initialized: driver state tracking tables }
 
 '-------+-----+---------+-------+---------------+-------+-----------------------+
@@ -338,9 +356,10 @@ fsFreeHndlCt        LONG    MAX_FILES_OPEN
 fsCogCts            LONG    ELECT_UNSET[ELECT_ENTRIES]              ' cog counts: one for each cog that is attempting to start the filesystem
 showRTdebug         LONG    FALSE
 fsMounted           LONG    FALSE                                   ' T/F where T means the filesystem is mounted
-fsDeviceFault       LONG    FALSE                                   ' T/F where T means a flash wait timed out or a block program was refused; every block program is refused until it is cleared
+fsDeviceFault       LONG    FALSE                                   ' T/F where T means a flash write did not finish or did not take, or a block program was refused; every block program is refused until it is cleared
 fsFlashWaitMs       LONG    FLASH_TIMEOUT_MS                        ' the longest one flash wait lets the chip stay busy, in milliseconds
 fsFaultCountdown    LONG    FAULT_OFF                               ' FAULT_OFF in normal operation; else counts flash waits down to the one that reports a timeout
+fsWriteHold         LONG    HOLD_OFF                                ' HOLD_OFF in normal operation; else the kind, the run and the countdown of writes held, which send no command
 
 ' physically: 3/4 of a word (12 bits) for every valid block ID, 12 bits per ID
 ' logically: a "BLOCKS"-sized array of 12-bit variables, 1 for ea. block ID - indexed by block ID
@@ -4072,6 +4091,8 @@ PRI head_data_start_of_format(head_block_id, bOldFmt) : startOfs | filenameCrcWo
 
 PRI delete_chain_from_id(block_id, EndID, delete_mode, KeepFirstIDValid) | block_address, signature
 ' remove selected part of a file chain
+' -- each block's header is read before the block is cancelled: a cancel changes only the lifecycle bits, which the
+'    walk does not use, but a cancel that takes only by erasing the block leaves no header to read after it
 ' -- a cancel that fails raises fsDeviceFault and ends the walk there: the rest of the chain stays on the flash, as
 '    a power loss at that point would leave it, and no block is read from a chip that may still be busy
 ' -- modes 1 and 2 stop only at the block EndID names: they have no guard for the end of the chain, so the caller
@@ -4105,10 +4126,11 @@ PRI delete_chain_from_id(block_id, EndID, delete_mode, KeepFirstIDValid) | block
             field[IDValid][block_id]~                                           ' clear block ID valid flag
         block_address := field[IDToBlock][block_id]                             ' translate block ID to block
         field[BlockState][block_address] := B_FREE                              ' set block state to sFREE
+        if fsDeviceFault == FALSE                                               ' (no read while a failed write may leave the chip busy)
+            flash_read_block_addr(block_address, @signature, $000, $003)        ' read block header, before the cancel
         flash_cancel_block(block_address)                                       ' cancel block
         if fsDeviceFault                                                        ' the flash failed: the walk ends here
             quit
-        flash_read_block_addr(block_address, @signature, $000, $003)            ' read block header
         block_id := signature.[31..20]                                          ' get block ID of next block
     while lookupz(delete_mode: signature.[0],           ...    ' mode 0: delete to last block
         signature.[19..8] <> EndID,                     ...    ' mode 1: delete to ThisID = EndID
@@ -4791,6 +4813,9 @@ PRI flash_program_block(block_address, p_buffer, cycle_bits) | pageIndex
 ' flash. A wait that times out raises fsDeviceFault and stops the programming there, so no later page is sent;
 ' the block is left erased or part programmed and inactive, as a power loss at that point would leave it.
 '
+' The erase and each page program are a write of kind WR_KIND_BLOCK: one that fsWriteHold holds sends none of its
+' commands, and its wait is still made.
+'
 ' @param block_address - the block offset within the file system
 ' @param p_buffer - memory location from which to get the data
 ' @param cycle_bits - lifeCycle bit-pattern to place into block
@@ -4798,29 +4823,29 @@ PRI flash_program_block(block_address, p_buffer, cycle_bits) | pageIndex
 ' Local Variables:
 ' @local pageIndex - index [0-15] of 256-Byte page within 4KB block
 
-    if block_address < 0 OR block_address > BLOCKS - 1                                         ' refuse a block outside the file system, before any command reaches the chip
+    if block_address < 0 OR block_address > BLOCKS - 1                                             ' refuse a block outside the file system, before any command reaches the chip
         fsRefusedBlocks++
         fsDeviceFault := TRUE
-    elseif fsDeviceFault == FALSE                                                              ' no flash wait has timed out and no program was refused
+    elseif fsDeviceFault == FALSE                                                                  ' no flash wait has timed out and no program was refused
         if showRTdebug
             DEBUG("- program_block() ", uhex_word(block_address))
 
-        flash_command($06, 1)                                                                  ' enable write
-        flash_command($20 | (FIRST_BLOCK + block_address) << 20, 4)                            ' erase 4KB block
+        if flash_write_enable(WR_KIND_BLOCK)                                                       ' enable write; a held write sends nothing..
+            flash_command($20 | (FIRST_BLOCK + block_address) << 20, 4)                            ' ..erase 4KB block
 
-        BYTE[p_buffer].[7..5] := cycle_bits                                                    ' install lifecycle for CRC computation
-        LONG[p_buffer + $FFC] := block_crc(p_buffer)                                           ' compute and install CRC
-        BYTE[p_buffer].[7..5]~~                                                                ' remove lifecycle (:= %111), block will be inactive until activated
+        BYTE[p_buffer].[7..5] := cycle_bits                                                        ' install lifecycle for CRC computation
+        LONG[p_buffer + $FFC] := block_crc(p_buffer)                                               ' compute and install CRC
+        BYTE[p_buffer].[7..5]~~                                                                    ' remove lifecycle (:= %111), block will be inactive until activated
 
-        if flash_wait() == SUCCESS                                                             ' wait for erasure to complete (~45ms); a timeout sends no page
-            repeat 16 with pageIndex                                                           ' program 16 pages within 4KB block
-                flash_command($06, 1)                                                          ' enable write
-                flash_command($02 | (FIRST_BLOCK + block_address) << 20 | pageIndex << 16, 4)  ' program
-                flash_send(p_buffer + pageIndex << 8, 256)                                     ' send 256 bytes
-                if flash_wait() <> SUCCESS                                                     ' wait for programming to complete (~400us)..
-                    quit                                                                       ' ..a timeout sends no further page
+        if flash_wait() == SUCCESS                                                                 ' wait for erasure to complete (~45ms); a timeout sends no page
+            repeat 16 with pageIndex                                                               ' program 16 pages within 4KB block
+                if flash_write_enable(WR_KIND_BLOCK)                                               ' enable write; a held write sends nothing..
+                    flash_command($02 | (FIRST_BLOCK + block_address) << 20 | pageIndex << 16, 4)  ' ..program
+                    flash_send(p_buffer + pageIndex << 8, 256)                                     ' ..send 256 bytes
+                if flash_wait() <> SUCCESS                                                         ' wait for programming to complete (~400us)..
+                    quit                                                                           ' ..a timeout sends no further page
 
-        BYTE[p_buffer].[7..5] := cycle_bits                                                    ' the buffer again matches the block once activated, so a rewrite from it takes the next lifecycle
+        BYTE[p_buffer].[7..5] := cycle_bits                                                        ' the buffer again matches the block once activated, so a rewrite from it takes the next lifecycle
 
 PRI flash_activate_block(block_address, cycle_bits)
 ' Write new activation pattern into block
@@ -4840,28 +4865,88 @@ PRI flash_cancel_block(block_address)
     if showRTdebug
         DEBUG("- cancel_block() ", uhex_word(block_address))
 
-    flash_program_bit(block_address, %00011111)         ' clear all cycle bits to cancel block
+    flash_program_bit(block_address, LIFECYCLE_CANCEL)  ' clear all cycle bits to cancel block
 
-PRI flash_program_bit(block_address, bit_pattern)
+PRI flash_program_bit(block_address, bit_pattern) | readByte, bCancel, bTaken
 ' Write new bit_pattern into 1st byte of block (this contains the life-cycle bits) this is our most atomic operation
+'
+' Each program is read back once its wait finds the chip ready; no read follows a wait that did not finish. An
+' activation has taken when the lifecycle bits read back are the ones bit_pattern asks for. A cancel (bit_pattern
+' LIFECYCLE_CANCEL) has taken when two or more of the lifecycle bits read 0, the values every reader takes as
+' cancelled. A program that has not taken is sent once more: a program only clears bits, and the same pattern sent
+' again clears no other. An activation that still has not taken raises fsDeviceFault. A cancel that still has not
+' taken erases the block, and has taken when its first byte then reads ERASED_BYTE, a free block; otherwise
+' fsDeviceFault is raised.
+'
+' Each program, the resend and the erase are a write of kind WR_KIND_LIFECYCLE: one that fsWriteHold holds sends
+' none of its commands, its wait is still made, and the byte read back after it is the one before it.
 '
 ' A block_address outside 0..BLOCKS-1 is refused before any command reaches the chip: nothing is
 ' sent to the flash, fsRefusedBlocks is incremented and fsDeviceFault is raised.
 '
 ' While fsDeviceFault is set every block is refused the same way, without the count: nothing is sent to the
-' flash. A wait that times out raises fsDeviceFault.
+' flash. A write that did not finish or did not take raises fsDeviceFault.
 '
 ' @param block_address - the block offset within the file system
 ' @param bit_pattern - the value to be placed in first byte of block
 
-    if block_address < 0 OR block_address > BLOCKS - 1                          ' refuse a block outside the file system, before any command reaches the chip
+' Local Variables:
+' @local readByte - the first byte of the block read back after a program or the erase, in bits 7..0
+' @local bCancel - TRUE when bit_pattern cancels the block, FALSE when it activates it
+' @local bTaken - TRUE once the byte read back shows that the program, or the erase, has taken
+
+    if block_address < 0 OR block_address > BLOCKS - 1                           ' refuse a block outside the file system, before any command reaches the chip
         fsRefusedBlocks++
         fsDeviceFault := TRUE
-    elseif fsDeviceFault == FALSE                                               ' no flash wait has timed out and no program was refused
-        flash_command($06, 1)                                                   ' enable write
-        flash_command($02 | (FIRST_BLOCK + block_address) << 20, 4)             ' program
-        flash_send(@bit_pattern, 1)                                             ' send byte with bit pattern
-        flash_wait()                                                            ' wait for programming to complete; a timeout raises fsDeviceFault
+    elseif fsDeviceFault == FALSE                                                ' no flash write has failed and no program was refused
+        bCancel := bit_pattern == LIFECYCLE_CANCEL
+        bTaken := FALSE
+        repeat LIFECYCLE_SENDS                                                   ' the program, then one resend if it has not taken
+            if flash_write_enable(WR_KIND_LIFECYCLE)                             ' enable write; a held write sends nothing..
+                flash_command($02 | (FIRST_BLOCK + block_address) << 20, 4)      ' ..program
+                flash_send(@bit_pattern, 1)                                      ' ..send byte with bit pattern
+            if flash_wait() <> SUCCESS                                           ' wait for programming to complete; a wait that does not finish raises fsDeviceFault..
+                quit                                                             ' ..and no read follows it
+            flash_read_block_addr(block_address, @readByte, $000, $000)          ' read the lifecycle back
+            if bCancel                                                           ' a cancel: two or more lifecycle bits read 0
+                bTaken := lookdown(readByte.[7..5] : %000, %001, %010, %100) <> 0
+            else                                                                 ' an activation: the lifecycle asked for
+                bTaken := readByte.[7..5] == bit_pattern.[7..5]
+            if bTaken
+                quit
+        if bTaken == FALSE AND fsDeviceFault == FALSE                            ' sent twice, and not taken
+            if bCancel                                                           ' a cancel: erase the block instead
+                if flash_write_enable(WR_KIND_LIFECYCLE)                         ' enable write; a held write sends nothing..
+                    flash_command($20 | (FIRST_BLOCK + block_address) << 20, 4)  ' ..erase 4KB block
+                if flash_wait() == SUCCESS                                       ' a wait that does not finish raises fsDeviceFault, and no read follows it
+                    flash_read_block_addr(block_address, @readByte, $000, $000)
+                    bTaken := readByte.[7..0] == ERASED_BYTE                     ' an erased block: free
+            ifnot bTaken                                                         ' an activation, or an erase, that did not take
+                fsDeviceFault := TRUE
+
+PRI flash_write_enable(writeKind) : bSent
+' Send the write enable ($06) that an erase or a program needs before it, unless the write is held
+'
+' While fsWriteHold is armed for writeKind it counts the writes of that kind: from the one its countdown reaches,
+' as many writes in a row as it holds are held, and the last of them disarms it. A held write sends no write
+' enable, and its caller sends no erase or program either, so nothing of it reaches the chip; the caller still
+' makes the write's flash wait. A write of the other kind is sent as usual and not counted.
+'
+' @param writeKind - the kind of write that follows: WR_KIND_LIFECYCLE or WR_KIND_BLOCK
+' @returns bSent - TRUE when the write enable was sent and the caller sends its erase or program, FALSE when the
+' .. write is held and the caller sends nothing
+
+    bSent := TRUE
+    if fsWriteHold.BYTE[3] == writeKind                 ' armed for this kind of write (the one test in normal operation)
+        if fsWriteHold.WORD[0] > HOLD_THIS_WRITE        ' ..not yet the first write held: count it
+            fsWriteHold--
+        else                                            ' ..held: the last of the run disarms
+            bSent := FALSE
+            ifnot --fsWriteHold.BYTE[2]
+                fsWriteHold := HOLD_OFF
+
+    if bSent
+        flash_command($06, 1)                           ' enable write
 
 PRI flash_wait() : status | statusBits, startTicks, boundTicks
 ' Wait for FLASH Chip to become ready, for no longer than fsFlashWaitMs
@@ -5035,6 +5120,16 @@ CON { constants exposed for regression testing }
     TEST_CORRUPT_BIT           = %0000_0100                         ' a reserved bit of the first byte of a block, covered by the block CRC
 
     TEST_BLOCK_BELOW_FS        = -4                                 ' relative block just below the file system: flash sector $07C000, in the boot image area
+
+    ' The kinds of write TEST_holdWrites() counts:
+    '  TEST_HOLD_LIFECYCLE - each program of a block's first byte (an activation or a cancel, and its resend), and the
+    '                        erase of a block whose cancel did not take
+    '  TEST_HOLD_BLOCK     - the erase and each of the 16 page programs of a block write
+    TEST_HOLD_LIFECYCLE        = WR_KIND_LIFECYCLE
+    TEST_HOLD_BLOCK            = WR_KIND_BLOCK
+    TEST_HOLD_OFF              = 0                                  ' the writeCount that disarms a hold
+    TEST_HOLD_MAX_COUNT        = $FFFF                              ' farthest write TEST_holdWrites() counts to
+    TEST_HOLD_MAX_RUN          = $FF                                ' most writes TEST_holdWrites() holds in a row
 
     ' The counts TEST_setElectionCounts() places in the entries of the lock election:
     '  TEST_COUNT_UNSET  - the count every entry holds at power-up, before any cog has entered the election
@@ -5576,6 +5671,54 @@ PUB TEST_setTargetBlock(block_address) : status
         fsTargetBlock := block_address
 
     LONG[@errorCode][COGID()] := status
+
+PUB TEST_holdWrites(writeKind, writeCount, holdCount) : status | holdValue
+'' TEST METHOD: hold later flash writes of one kind, so that none of their commands reaches the chip
+''
+'' The writeCount-th write of writeKind from now (1 is the next one), and the holdCount - 1 writes of that kind
+'' after it, are held: a held write sends neither its write enable nor its erase or program, and still makes its
+'' flash wait, so every flash wait is counted as it would be without the hold. The last write held disarms the
+'' hold. Writes of the other kind are sent as usual and not counted. A writeCount of TEST_HOLD_OFF disarms a hold
+'' that is armed, whatever writeKind and holdCount are. The hold is shared by every cog, arming it sends nothing to
+'' the chip, and the lock is not taken.
+''
+'' @param writeKind - TEST_HOLD_LIFECYCLE or TEST_HOLD_BLOCK
+'' @param writeCount - the write, counted from 1, that is the first held, at most TEST_HOLD_MAX_COUNT; or
+'' .. TEST_HOLD_OFF to disarm
+'' @param holdCount - the writes held in a row, 1..TEST_HOLD_MAX_RUN
+'' @returns status - SUCCESS (0) if the hold was armed or disarmed, E_TEST_BAD_BLOCK_ARG if writeKind is neither
+'' .. kind, writeCount is outside 1..TEST_HOLD_MAX_COUNT, or holdCount is outside 1..TEST_HOLD_MAX_RUN (the hold
+'' .. is then left as it was)
+
+' Local Variables:
+' @local holdValue - the hold built from the arguments, stored in one write
+
+    status := SUCCESS
+    if writeCount == TEST_HOLD_OFF                      ' disarm
+        fsWriteHold := HOLD_OFF
+    elseif NOT lookdown(writeKind : TEST_HOLD_LIFECYCLE, TEST_HOLD_BLOCK)
+        status := E_TEST_BAD_BLOCK_ARG                  ' refuse a kind the hold does not count
+    elseif writeCount < 1 OR writeCount > TEST_HOLD_MAX_COUNT
+        status := E_TEST_BAD_BLOCK_ARG                  ' refuse a count the countdown cannot hold
+    elseif holdCount < 1 OR holdCount > TEST_HOLD_MAX_RUN
+        status := E_TEST_BAD_BLOCK_ARG                  ' refuse a run the hold cannot hold
+    else
+        holdValue := HOLD_OFF
+        holdValue.WORD[0] := writeCount
+        holdValue.BYTE[2] := holdCount
+        holdValue.BYTE[3] := writeKind
+        fsWriteHold := holdValue                        ' armed by one write, whole
+
+    LONG[@errorCode][COGID()] := status
+
+PUB TEST_writeHoldArmed() : bArmed
+'' TEST METHOD: tell whether a hold that TEST_holdWrites() armed still has writes to hold
+''
+'' Nothing is changed and the lock is not taken.
+''
+'' @returns bArmed - TRUE while the hold is armed, FALSE once its last write has been held or it was disarmed
+
+    bArmed := fsWriteHold <> HOLD_OFF
 
 ' ----------------------------------------------------------------------------------------------
 #endif
