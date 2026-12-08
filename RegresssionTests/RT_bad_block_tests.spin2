@@ -13,7 +13,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... DEC 2026
-''   Updated.... 04 DEC 2026
+''   Updated.... 07 DEC 2026
 ''
 '' =================================================================================================
 
@@ -44,6 +44,13 @@
   the lifecycles cannot order: THEOPSv2.md decides them by the addresses, so they are audited across the
   mount() with the copy it names kept and every other copy cancelled, can_mount() FALSE with SUCCESS and
   mount() SUCCESS, as its table "What mount() repairs" says.
+
+  The write-protection group sets the chip's volatile status bits to protect the flash's last 4 KB
+  sector, the top block, and sends it a raw_write_block() and a sector erase: the audit's journal shows
+  both reached the chip, and the block is read back as it was.  Programmed and read back equal before
+  the protection and after it is cleared, the block is the group's control.  Each status register write
+  is $50 then $01, so the non-volatile bits are never written, and the protection is cleared at the
+  group's start and end.
 }
 
 CON
@@ -117,6 +124,40 @@ CON ' ---- Test Data ----
     '  DMG_MOVE   - the first body block, named for the allocation of an append and of a new file
     #0, DMG_READ, DMG_HEAD, DMG_LAST, DMG_RPLUS, DMG_MOVE
 
+CON ' ---- Write Protection Probe ----
+
+    ' The flash commands the probe sends with TEST_sendFlashCommand(): the opcode is the low byte of the command,
+    ' and the byte after it goes in bits 31..24, so a status register value is shifted up by DATA_SHIFT
+    OP_WRITE_STATUS     = $01                                       ' write status register 1, one data byte after the opcode
+    OP_WRITE_DISABLE    = $04                                       ' clear the write enable latch
+    OP_READ_STATUS      = $05                                       ' read status register 1
+    OP_WRITE_ENABLE     = $06                                       ' set the write enable latch: sent before an erase or a program, never before a status register write
+    OP_ERASE_SECTOR     = $20                                       ' erase 4 KB, a 24-bit address after the opcode
+    OP_VOLATILE_ENABLE  = $50                                       ' allow the next status register write to change the volatile bits only
+    OPCODE_ONLY         = 1                                         ' bytes sent: the opcode alone
+    STATUS_WRITE_SEND   = 2                                         ' bytes sent: the opcode and one status register byte
+    ERASE_SEND          = 4                                         ' bytes sent: the opcode and a 24-bit address
+    STATUS_REPLY_BYTES  = 1                                         ' bytes of status register 1
+    DATA_SHIFT          = 24                                        ' the first byte after the opcode is bits 31..24 of the command
+    BLOCK_ADDR_SHIFT    = 20                                        ' a block number at bits 31..20 puts its 24-bit flash address at bits 31..8
+    LEAVE_OPEN          = 0                                         ' receive nothing: chip select stays low until the next command raises it
+    NO_REPLY            = 0                                         ' no reply buffer, for a command left open
+    BYTE_MASK           = $FF
+
+    SR1_BUSY            = %0000_0001
+    SR1_PROTECT_MASK    = %0111_1100                                ' SEC, TB, BP2, BP1 and BP0
+    SR1_WRITABLE        = %1111_1100                                ' the bits a status register write sets
+    SR1_UNPROTECTED     = $00
+    SR1_TOP_PROTECTED   = $44                                       ' SEC = 1, TB = 0, BP = 001: protects FFF000h to FFFFFFh, the flash's last 4 KB sector
+    NO_BITS             = 0
+    NEVER_BUSY          = 0                                         ' reads of status register 1 that find BUSY set after a command the chip does not execute
+    NO_FINDINGS         = 0
+    ONE_FINDING         = 1
+    BUSY_BOUND_MS       = 500                                       ' the longest the probe polls for BUSY to clear
+    US_PER_SECOND       = 1_000_000
+    PROBE_SEED_FIRST    = $51                                       ' the pattern of the first positive control
+    PROBE_SEED_SECOND   = $52                                       ' the pattern the protected program asks for and the second positive control writes
+
 DAT  ' ---- Names ----
 
 damagedName     BYTE    "bb_damaged.bin", 0                         ' the three-block file whose block is damaged
@@ -141,6 +182,7 @@ pAbsentName     LONG    0                                           ' a name tha
 pPlant          LONG    0                                           ' the harness's plant image, as plantBuffer() gives it
 copyAddrs       LONG    0[MAX_COPIES]                               ' the copies of one ID a V4 group plants, the original first
 copyLives       LONG    0[MAX_COPIES]                               ' their lifecycles
+statusReply     LONG    0                                           ' the byte status register 1 is read into
 
 DAT  ' ---- Buffers ----
 
@@ -181,6 +223,7 @@ PUB go() | status, pFailedCall
         testUnorderedCopies(FALSE)
         testUnorderedCopies(TRUE)
         testV14File()
+        testWriteProtection()
     else
         utils.showError(pFailedCall, status)
         utils.startTest(@"format() and mount()")        ' a filesystem that did not mount is a failed run
@@ -812,6 +855,202 @@ PRI testV14File() | blockAddr
         if countedCheck(FALSE)
             utils.evaluateSubValue(audit.expectFileData(@v14Name, V14_BYTES, V14_SEED, FILE_START), @v14Name, TRUE)
     groupEndStep()
+
+PRI testWriteProtection() | status, statusValue, savedValue, blockClass, busyReads, busyTicks, firstValue, pollStatus, enableStatus, eraseStatus, settleReads
+' The chip's volatile write protection of the flash's last 4 KB sector, the file system's top block: programmed and read back equal with the protection clear, then with the volatile bits set to protect it a raw_write_block() and a sector erase are sent, whose journal names the block, and the block is left as it was; the protection is cleared again and the block programmed and read back equal. Every status register write is $50 then $01, never $06 then $01, so the non-volatile bits are never written.
+
+' The pattern blocks have the lifecycle bits of their first byte clear, so that check() takes them as cancelled, free blocks and
+' the audit that runs while the block is protected begins from a flash with no violation. The audit is made to fail: its journal
+' names the protected block, which no expectation accounts for, and journalFindings() counts that one block and none of the
+' journal's other checks. The status register writes are made outside any audit window, because the logger counts an opcode the
+' driver never sends as a finding.
+
+' Local Variables:
+' @local status - what a call returned
+' @local statusValue - status register 1 as read
+' @local savedValue - status register 1 as read before anything was written
+' @local blockClass - the class the last check gave the top block
+' @local busyReads - reads of status register 1 after the erase that found BUSY set
+' @local busyTicks - the ticks from the erase to the read that found BUSY clear, 0 when no read found it set
+' @local firstValue - status register 1 as the first read after the erase found it
+' @local pollStatus - what the last of those reads returned
+' @local enableStatus - what the write enable returned
+' @local eraseStatus - what the sector erase returned
+' @local settleReads - reads after a status register write that found BUSY set before the register was read
+
+    utils.startTestGroup(@"the chip's volatile write protection of the top block")
+
+    utils.startTest(@"format, read status register 1 and keep it, clear the protection with $50 then $01")
+    if countedFormat()
+        blockClass := fsck.block_class(TOP_ADDR)
+        utils.evaluateSubValue(blockClass == fsck.CLASS_ERASED or blockClass == fsck.CLASS_CANCELLED, @"the top block is free after the format: no raw write there changes a file", TRUE)
+    audit.auditForget()                                                         ' the writes below change the flash outside any audit: the next begin scans, and no window records them
+    savedValue, status := readStatus()
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status register read", flash.SUCCESS)
+    utils.evaluateSubValue(savedValue & SR1_BUSY, @"status register 1 at the start: BUSY clear", NO_BITS)
+    DEBUG("  status register 1 at the start: ", uhex_byte_(savedValue))
+    if (savedValue & SR1_PROTECT_MASK) <> NO_BITS
+        DEBUG("  note: status register 1 held protection bits at the start: restoring it restores them")
+    status := writeStatus(SR1_UNPROTECTED)
+    utils.evaluateSubStatus(status, @"the volatile status register write that clears the protection", flash.SUCCESS)
+    statusValue, settleReads, status := settledStatus()
+    DEBUG("  status register write that clears: BUSY set in ", udec_(settleReads), " reads")
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status register read after the clear", flash.SUCCESS)
+    utils.evaluateSubValue(statusValue, @"status register 1 after the clear", SR1_UNPROTECTED)
+
+    utils.startTest(@"positive control: program the top block raw, read it back equal, and the flash has no violation")
+    fillImage(pPlant, PROBE_SEED_FIRST)
+    status := flash.raw_write_block(TOP_ADDR, pPlant)
+    utils.evaluateSubStatus(status, @"raw_write_block() of the top block", flash.SUCCESS)
+    utils.evaluateSubValue(blockHolds(pPlant), @"the top block reads back as programmed", TRUE)
+    if countedCheck(FALSE)
+        utils.evaluateSubValue(fsck.violation_count(), @"check() finds no violation: the pattern block is a free block", NO_FINDINGS)
+
+    utils.startTest(@"set the volatile bits to protect the top block with $50 then $01 $44: status register 1 reads $44")
+    status := writeStatus(SR1_TOP_PROTECTED)
+    utils.evaluateSubStatus(status, @"the volatile status register write that protects the top block", flash.SUCCESS)
+    statusValue, settleReads, status := settledStatus()
+    DEBUG("  status register write that protects: BUSY set in ", udec_(settleReads), " reads")
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status register read while protected", flash.SUCCESS)
+    utils.evaluateSubValue(statusValue, @"status register 1 while protected", SR1_TOP_PROTECTED)
+
+    utils.startTest(@"protected: raw_write_block() and a sector erase of the top block reach the chip and leave the block as it was")
+    fillImage(@chunkBuf, PROBE_SEED_SECOND)
+    audit.auditBegin()                                                          ' scans: the audits before were forgotten, and the block holds the first pattern
+    status := flash.raw_write_block(TOP_ADDR, @chunkBuf)
+    enableStatus := flash.TEST_sendFlashCommand(OP_WRITE_ENABLE, OPCODE_ONLY, NO_REPLY, LEAVE_OPEN)
+    eraseStatus := -1
+    if enableStatus == flash.SUCCESS
+        eraseStatus := flash.TEST_sendFlashCommand(OP_ERASE_SECTOR | (flash.FIRST_BLOCK + TOP_ADDR) << BLOCK_ADDR_SHIFT, ERASE_SEND, NO_REPLY, LEAVE_OPEN)
+    busyReads, busyTicks, firstValue, pollStatus, statusValue := pollBusy()     ' the first read raises chip select, which ends the erase for the chip to act on
+    audit.expectNoChange()
+    DEBUG("  protected erase: first status register 1 read ", uhex_byte_(firstValue), ", last ", uhex_byte_(statusValue), ", BUSY set in ", udec_(busyReads), " reads, for ", udec_(busyTicks / (clkfreq / US_PER_SECOND)), " us")
+    utils.evaluateSubStatus(status, @"raw_write_block() of the protected block: the chip is never busy, so its waits end", flash.SUCCESS)
+    utils.evaluateSubStatus(enableStatus, @"TEST_sendFlashCommand() of the write enable", flash.SUCCESS)
+    utils.evaluateSubStatus(eraseStatus, @"TEST_sendFlashCommand() of the sector erase", flash.SUCCESS)
+    utils.evaluateSubStatus(pollStatus, @"TEST_sendFlashCommand() of the status register reads after the erase", flash.SUCCESS)
+    utils.evaluateSubValue(busyReads, @"reads that found BUSY set after the protected erase", NEVER_BUSY)
+    ' the audit must fail: the finding it shows above this verdict, the block the journal names that no expectation accounts for, is expected
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() fails: the journal names the protected block", FALSE)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_UNEXPECTED), @"journalFindings(): the one block an erase or a program named", ONE_FINDING)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_J1), @"journalFindings(J1): no record past the record memory", NO_FINDINGS)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_J2), @"journalFindings(J2): no transaction cut short or too long", NO_FINDINGS)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_J6), @"journalFindings(J6): every erase and program had a write enable before it", NO_FINDINGS)
+    utils.evaluateSubValue(audit.journalFindings(audit.AUDIT_CODE_J7), @"journalFindings(J7): none outside the file system", NO_FINDINGS)
+    utils.evaluateSubValue(blockHolds(pPlant), @"the top block still holds the first pattern", TRUE)
+    utils.evaluateSubValue(blockHolds(@chunkBuf), @"the top block does not hold the pattern the protected program asked for", FALSE)
+
+    utils.startTest(@"restore status register 1 with $50 then $01, read it back, and program the top block and read it back equal")
+    status := writeStatus(savedValue)
+    utils.evaluateSubStatus(status, @"the volatile status register write that restores the register", flash.SUCCESS)
+    statusValue, settleReads, status := settledStatus()
+    DEBUG("  status register write that restores: BUSY set in ", udec_(settleReads), " reads")
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status register read after the restore", flash.SUCCESS)
+    utils.evaluateSubValue(statusValue & SR1_WRITABLE, @"the bits of status register 1 a write sets, after the restore", savedValue & SR1_WRITABLE)
+    status := flash.raw_write_block(TOP_ADDR, @chunkBuf)
+    utils.evaluateSubStatus(status, @"raw_write_block() of the top block", flash.SUCCESS)
+    utils.evaluateSubValue(blockHolds(@chunkBuf), @"the top block reads back as programmed", TRUE)
+
+    utils.startTest(@"clear the protection at the end with $50 then $01 $00: status register 1 reads $00")
+    status := writeStatus(SR1_UNPROTECTED)
+    utils.evaluateSubStatus(status, @"the volatile status register write that clears the protection", flash.SUCCESS)
+    statusValue, settleReads, status := settledStatus()
+    DEBUG("  status register write at the end: BUSY set in ", udec_(settleReads), " reads")
+    utils.evaluateSubStatus(status, @"TEST_sendFlashCommand() of the status register read at the end", flash.SUCCESS)
+    utils.evaluateSubValue(statusValue, @"status register 1 at the end", SR1_UNPROTECTED)
+    audit.auditForget()                                                         ' the raw writes changed the flash outside any audit
+
+PRI readStatus() : statusValue, status
+' Read status register 1 with the read status command.
+
+' @returns statusValue - the register, 0 when the read was not made
+' @returns status - what TEST_sendFlashCommand() returned
+
+    statusReply := 0
+    status := flash.TEST_sendFlashCommand(OP_READ_STATUS, OPCODE_ONLY, @statusReply, STATUS_REPLY_BYTES)
+    statusValue := statusReply & BYTE_MASK
+
+PRI writeStatus(value) : status
+' Write status register 1's volatile bits: the write enable latch is cleared first, so that nothing but the volatile write enable stands before the write, then $50, then $01 and the byte. $06 is never sent before $01, so the non-volatile bits are never written. The write is left open: the next command raises chip select, and the chip acts then.
+
+' @param value - the byte written
+' @returns status - SUCCESS, or what the first of the three commands that failed returned
+
+    status := flash.TEST_sendFlashCommand(OP_WRITE_DISABLE, OPCODE_ONLY, NO_REPLY, LEAVE_OPEN)
+    if status == flash.SUCCESS
+        status := flash.TEST_sendFlashCommand(OP_VOLATILE_ENABLE, OPCODE_ONLY, NO_REPLY, LEAVE_OPEN)
+    if status == flash.SUCCESS
+        status := flash.TEST_sendFlashCommand(OP_WRITE_STATUS | (value & BYTE_MASK) << DATA_SHIFT, STATUS_WRITE_SEND, NO_REPLY, LEAVE_OPEN)
+
+PRI settledStatus() : statusValue, busyReads, status | busyTicks, firstValue
+' Read status register 1 once BUSY is clear, as pollBusy() reads it: a status register write may run a timed cycle with BUSY set.
+
+' @returns statusValue - the register as the last read gave it
+' @returns busyReads - reads that found BUSY set first
+' @returns status - SUCCESS, or what the read that failed returned
+
+' Local Variables:
+' @local busyTicks - what pollBusy() gave for the time BUSY was set: not used here
+' @local firstValue - what pollBusy() gave for the first read: not used here
+
+    busyReads, busyTicks, firstValue, status, statusValue := pollBusy()
+
+PRI pollBusy() : busyReads, busyTicks, firstValue, status, lastValue | startTicks, readCnt, statusValue
+' Read status register 1 until BUSY is clear, for at most BUSY_BOUND_MS, and count the reads that found it set.
+
+' @returns busyReads - reads that found BUSY set
+' @returns busyTicks - the ticks from the first read to the read that found BUSY clear, 0 when no read found it set
+' @returns firstValue - the first read's value
+' @returns status - SUCCESS, or what the read that failed returned
+' @returns lastValue - the last read's value
+
+' Local Variables:
+' @local startTicks - the system counter when the first read began
+' @local readCnt - reads made
+' @local statusValue - the register as the read gave it
+
+    busyReads := 0
+    busyTicks := 0
+    firstValue := 0
+    readCnt := 0
+    startTicks := getct()
+    repeat
+        statusValue, status := readStatus()
+        lastValue := statusValue
+        if readCnt++ == 0
+            firstValue := statusValue
+        if status <> flash.SUCCESS
+            quit
+        if (statusValue & SR1_BUSY) == NO_BITS
+            quit
+        busyReads++
+        if getct() - startTicks > clkfreq / 1000 * BUSY_BOUND_MS
+            quit
+    if busyReads > 0
+        busyTicks := getct() - startTicks
+
+PRI fillImage(pImage, seed)
+' Fill a block's image with the suite's pattern bytes, then clear the lifecycle bits of its first byte: check() takes the block as a cancelled, free block, whose bytes it does not check.
+
+' @param pImage - address of the image, FORMAT_BLOCK_BYTES bytes
+' @param seed - the pattern's seed
+
+    audit.patternFill(pImage, FIRST_BYTE_OFFSET, audit.FORMAT_BLOCK_BYTES, seed)
+    BYTE[pImage][FIRST_BYTE_OFFSET] &= !audit.FORMAT_LIFE_BYTE_MASK
+
+PRI blockHolds(pImage) : bHolds | pBlock
+' Tell whether the top block, read raw, holds the image byte for byte.
+
+' @param pImage - address of the image, FORMAT_BLOCK_BYTES bytes
+' @returns bHolds - TRUE when every byte is the image's
+
+' Local Variables:
+' @local pBlock - the driver's raw buffer holding the block, or its code
+
+    bHolds := FALSE
+    pBlock := flash.raw_read_block(TOP_ADDR)
+    if pBlock >= 0                                      ' a hub address is never negative: a negative value is the driver's code
+        bHolds := audit.firstMismatch(pBlock, pImage, audit.FORMAT_BLOCK_BYTES) == audit.AUDIT_NO_MISMATCH
 
 PRI expectChainDamage(place)
 ' Set what a damaged block of a three-block chain leaves: V2 at it, V5 at the head and each block before it, V7 at each block after it; can_mount() FALSE and mount() E_BAD_BLOCKS_REMOVED.
