@@ -154,7 +154,7 @@ The write helpers, `writeFile()`, `appendFile()`, `writeAndClose()`, `writePatte
 
 ### Steering
 
-The driver chooses a free block at random, and may move a block it finds in the way, as [Locating a next block to allocate to a file](../THEOPSv2.md#locating-a-next-block-to-allocate-to-a-file-l) says. An audit that depended on that choice would differ from run to run. With `bSteer` set, a helper names a free block with `TEST_setTargetBlock()` before each call that can allocate, so the allocation takes the block named and moves nothing. Where a call really does move blocks, the test declares it with `expectMoved()`, `expectMovedUpTo()` or `expectMovedAny()`, and the audit proves each moved copy by its payload.
+The driver chooses a free block at random, and may move a block it finds in the way, as [Locating a next block to allocate to a file](../THEOPSv2.md#locating-a-next-block-to-allocate-to-a-file-l) says. An audit that depended on that choice would differ from run to run. With `bSteer` set, a helper names a free block with `TEST_setTargetBlock()` before each call that can allocate, so the allocation takes the block named and moves nothing. Where a call really does move blocks, the test declares it with `expectMoved()`, `expectMovedUpTo()` or `expectMovedAny()`, and the audit proves each moved copy by its payload. A move of a new file's head after its commit is declared apart, with `expectHeadMoved()`, because nothing on the flash tells it from a head the driver activated a step on (R3).
 
 A block an open handle will replace is pinned: the block a `"w"` or `"a"` commit replaces, until that commit has cancelled it, and the block in the buffer of an `"r+"` or `"w+"` handle. No allocation moves it. A test that names a pinned block finds the allocation takes the highest free block at or below it, the block `steer()` would name from there and `pickTableFreeFrom()` gives, and the name stays set. With no free block there the name is cleared and the driver picks as it does with no name.
 
@@ -166,7 +166,7 @@ The header of **RT_audit_utilities.spin2** states eight rules for how blocks wri
 | --- | --- |
 | R1 | a copy written and cancelled inside the audit is accounted for by the proof of its ID |
 | R2 | a block's first copy is programmed for lifecycle 011, and each rewrite moves the copy one step on round the ring 011, 101, 110 and cancels the copy before it |
-| R3 | a move inside the audit is counted, and the count must equal the moves the test declares |
+| R3 | a move inside the audit is counted, and the count must equal the moves the test declares; a new head's steps from 011 are counted apart, and only `expectHeadMoved()` declares them |
 | R4 | an old copy that a move took again, in a trimming close, is proved byte by byte |
 | R5 | a head that a `rename()` took is proved from the exact copy the move left |
 | R6 | a block of the begin that is moved twice stays under the bound a test declares |
@@ -315,6 +315,17 @@ Four more steps audit the `mount()` that repairs a head planted twice under one 
 | a cancel declared erased | cancels it | `expectRepairErased()` | fails: the block does not read as erased |
 | an erase declared as erased | the cancel program and its resend are held, so the erase takes | `expectRepairErased()` | passes |
 | an erase declared as a cancel | the same | `expectRepair()` | fails: the block is not cancelled as it was |
+
+Six more steps audit a new file whose head stands one lifecycle on from 011. A move of the head after its commit leaves that head, and so does a driver that activates a new head a step on, so no declaration of moves may excuse it:
+
+| Step | The head | What it declares | Result |
+| --- | --- | --- | --- |
+| a head the next commit moves | moved by a second file's commit, which takes the block still named | `expectHeadMoved(1)` | passes |
+| the head step undeclared | the same | nothing beside the two files | fails |
+| the head step declared as a move | the same | `expectMoved(1)` | fails: one head step, and no move found |
+| the head step under any moves | the same | `expectMovedAny()` | fails: one head step against none allowed |
+| a two-block file's head planted a step on | its own block, programmed raw again one lifecycle on | `expectMovedUpTo(1)`, the bound of its moves | fails: one head step against none allowed |
+| the planted head within a head bound | the same | `expectMovedUpTo(1)` and `expectHeadMoved(1)` | passes |
 
 The two steps that hold writes use `TEST_holdWrites()`, which the v2.2.0 driver lacks, and are left out of that build.
 
