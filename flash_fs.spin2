@@ -299,6 +299,7 @@ CON { PRIVATE driver constants }
 
     NO_CACHED_BLOCK             = BLOCKS                            ' the seek cache of a handle that holds no block: block IDs run 0..BLOCKS-1
     NO_STOP_BLOCK               = BLOCKS                            ' the stop block of a chain walk that stops at no block: block IDs run 0..BLOCKS-1
+    NO_CHAIN_BLOCK              = BLOCKS                            ' the commit-chain ID of a handle whose commit has spent the lifecycle it cached: block IDs run 0..BLOCKS-1
 
     ' the upper-case spellings of the extended open modes, packed as %"R+" and %"W+" pack
     FILEMODE_READ_EXTENDED_UC   = $2B52                             ' "R+", the same mode as FILEMODE_READ_EXTENDED
@@ -387,7 +388,7 @@ BlockState          LONG    0                                       ' (field poi
 
 hStatus             BYTE    0[MAX_FILES_OPEN]                       ' handle: open mode bits, a combination of H_READ, H_WRITE, H_FORK and H_MODIFY
 hHeadBlockID        WORD    NOT_VALID[MAX_FILES_OPEN]               ' handle: first blockID of file chain
-hChainBlockID       WORD    0[MAX_FILES_OPEN]                       ' handle: first blockID of commit chain
+hChainBlockID       WORD    0[MAX_FILES_OPEN]                       ' handle: first blockID of commit chain (NO_CHAIN_BLOCK once a commit has activated it)
 hChainBlockAddr     WORD    0[MAX_FILES_OPEN]                       ' handle: first block_address of commit chain
 hChainLifeCycle     BYTE    0[MAX_FILES_OPEN]                       ' handle: first block lifecycle (cycle value for replacement first block of chain)
 hModified           BYTE    0[MAX_FILES_OPEN]                       ' handle: current block is modified
@@ -419,7 +420,9 @@ fsSkipCreateChecks  LONG    FALSE
 
 ' NOT_ENABLED in normal operation. Otherwise a block address that next_block_address() takes, in place of a
 ' random pick, whenever that block is not B_TEMP; the name is cleared when the block is moved to a free block, or
-' is found to fail its CRC check and is left where it is. Only a regression-test method sets it.
+' is found to fail its CRC check and is left where it is. A named block that a handle has pinned is not taken: the
+' highest free block at or below it is, and the name stays; with no free block there the name is cleared. Only a
+' regression-test method sets it.
 fsTargetBlock       LONG    NOT_ENABLED
 
 VAR ' ---- per-instance state ----
@@ -3379,6 +3382,11 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
 ' A flush() of a "w"/"a" file whose last block cannot be written leaves the handle as it was: its mode, IDs,
 ' buffer, pointers and commit-chain fields are kept and it stays modified, so a later flush() or close() commits it.
 '
+' The block a "w"/"a" commit replaces stays pinned (block_pickable()) until its new copy is activated, the old copy
+' and the chain after it are cancelled and the tables are updated; only then is the pin released, before the trim.
+' A flush() pins the new block again when it reopens the file. A commit that a flash failure stops leaves the pin,
+' and the fault exit frees the handle.
+'
 ' @param handle - a handle to an open file
 ' @param bFreeHandle - TRUE when the handle is freed after this close (close(), unmount()), FALSE for flush()
 ' A flash write that fails stops the close at that step: nothing written is undone, and the status is
@@ -3434,6 +3442,7 @@ PRI close_no_lock(handle, bFreeHandle) : status | open_mode, chain_block_address
                         else
                             field[BlockState][chain_block_address] := chainState            ' change new fork block status from sTEMP to sHEAD/sBODY
                             field[IDToBlock][chain_block_id] := chain_block_address         ' update IDToBlock to point to new fork block
+                            hChainBlockID[handle] := NO_CHAIN_BLOCK                         ' the cached lifecycle is spent, the old copy cancelled: the block is no longer pinned, so the trim may move it
 
                     elseifnot bFreeHandle                                                   ' flush(): nothing was committed, so the handle keeps its state..
                         bKeepHandle := TRUE                                                 ' ..and its unwritten bytes, for a later commit
@@ -3634,6 +3643,9 @@ PRI rewrite_block(handle) : status | pBuff, block_id, block_address, oldBlockAdd
 ' no copy on the flash yet, which IDToBlock shows with an address outside 0..BLOCKS-1, has nothing to cancel.
 ' With no free block for the new copy nothing is changed: the old copy stays on the flash and the buffer keeps
 ' the modified block.
+'
+' The new copy's lifecycle comes from the buffer, so the old copy is pinned (block_pickable()) while the block is in
+' the buffer: this rewrite's own allocation, or another handle's, never moves it, and no copy shares that lifecycle.
 '
 ' @param handle - a reference to a file open for read/modify/write
 ' A flash write that fails leaves both copies as a power loss would, and the status is E_FLASH_TIMEOUT.
@@ -4397,13 +4409,44 @@ PRI available_blocks() : bool | blk8Idx
             quit
     ' debug("available_blocks() EXIT")
 
+PRI block_pickable(block_address) : bPickable | pickState, handle
+' Tell whether next_block_address() may pick a block: it is not B_TEMP, and no handle has pinned it
+' -- a B_HEAD or B_BODY block is pinned while a handle holds the lifecycle its own commit will give the block's next
+'    copy, the next lifecycle of this copy: the block a "w" or "a" commit of an existing file replaces (H_FORK),
+'    until close_no_lock() has activated the new copy and cancelled this one, and the block in the buffer of an
+'    "r+" or "w+" handle (H_READWRITE), which rewrite_block() replaces. A move would give its copy that lifecycle,
+'    and two active copies of one ID with one lifecycle cannot be ordered
+' -- the handles are looked at only for a B_HEAD or B_BODY block: a B_FREE block is always pickable
+'
+' @param block_address - the block offset within the file system
+' @returns bPickable - TRUE when the block is B_FREE, or B_HEAD or B_BODY and pinned by no handle
+
+' Local Variables:
+' @local pickState - the state of the block
+' @local handle - index of the handle being checked
+
+    pickState := field[BlockState][block_address]
+    bPickable := pickState <> B_TEMP
+    if pickState & B_HEAD                               ' B_HEAD or B_BODY: an active block a handle may have pinned
+        repeat MAX_FILES_OPEN with handle
+            if hStatus[handle] & H_FORK                 ' "w" or "a" of an existing file: the block its commit replaces
+                if hChainBlockID[handle] < BLOCKS       ' (NO_CHAIN_BLOCK once the commit has released it, and indexes no table)
+                    if field[IDToBlock][hChainBlockID[handle]] == block_address
+                        bPickable := FALSE
+            elseif hStatus[handle] == H_READWRITE       ' "r+" or "w+": the block in its buffer
+                if field[IDToBlock][LONG[buffer_pointer(handle)].[19..8]] == block_address
+                    bPickable := FALSE
+
 PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockAddress, freeIndex, next_cycle_bits, pickAddress, bFull, bFault
 ' Return the address of the next block to which we should write
 '
-' The block is picked at random from the blocks that are not B_TEMP. A B_HEAD/B_BODY block that is picked is first
-' moved to a free block: the copy is given the next lifecycle and activated at once. A block written but not yet
-' activated is kept B_TEMP until it is activated, so a move only ever copies an active block. While fsTargetBlock
-' names a block that is not B_TEMP, that block is taken in place of the random pick. On E_DRIVE_FULL no table and
+' The block is picked at random from the blocks that are not B_TEMP and not pinned. A B_HEAD/B_BODY block that is
+' picked is first moved to a free block: the copy is given the next lifecycle and activated at once. A block written
+' but not yet activated is kept B_TEMP until it is activated, so a move only ever copies an active block. A block
+' whose next lifecycle a handle has cached for its own commit is pinned (block_pickable()): a move would give the
+' copy that same lifecycle. While fsTargetBlock names a block that is not B_TEMP, that block is taken in place of
+' the random pick; when that block is pinned the highest free block at or below it is taken and the name stays, and
+' with no free block there the name is cleared and the pick is made as with no name. On E_DRIVE_FULL no table and
 ' no block is changed.
 '
 ' The pick is made first, and the free blocks are counted after it, only as far as the pick needs: a free block
@@ -4411,9 +4454,11 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
 ' are found; a block that is picked to be moved needs a free block for the copy beyond the spare ones, and the full
 ' count, from which the free block is chosen at random.
 '
-' The random pick tries at most RANDOM_PICK_TRIES blocks. When every try lands on a B_TEMP block, each block is
-' checked once, on from the last try, and the first one that is not B_TEMP is picked; when every block is B_TEMP
-' there is nothing to pick and the result is E_DRIVE_FULL. Every E_DRIVE_FULL leaves at the one exit at the end.
+' The random pick tries at most RANDOM_PICK_TRIES blocks. When every try lands on a B_TEMP or pinned block, each
+' block is checked once, on from the last try, and the first one that is neither is picked; when there is none
+' there is nothing to pick and the result is E_DRIVE_FULL. A free block is never pinned, and a move needs a free
+' block, so a pin refuses no allocation that could be made without it. Every E_DRIVE_FULL leaves at the one exit at
+' the end.
 '
 ' A flash write of a move that fails leaves the two copies as a power loss would, changes no table, and leaves at
 ' the same exit with E_FLASH_TIMEOUT, so every caller stops on the negative result as it does on E_DRIVE_FULL.
@@ -4434,7 +4479,7 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
 ' @local freeBlockAddress - the offset within the file system of the free block
 ' @local freeIndex - a counter of free blocks
 ' @local next_cycle_bits - the next lifecycle bits to use for the new block
-' @local pickAddress - the block offset within the file system of the block a try or the scan checks
+' @local pickAddress - the block offset within the file system of the block a try or a scan checks
 ' @local bFull - TRUE when no block can be taken: the result is E_DRIVE_FULL and nothing is changed
 ' @local bFault - TRUE when a flash write of the move failed: the result is E_FLASH_TIMEOUT and no table is changed
 
@@ -4444,20 +4489,28 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
     if block_address <> NOT_ENABLED
         if field[BlockState][block_address] == B_TEMP
             block_address := NOT_ENABLED
+        elseifnot block_pickable(block_address)                                                     ' a pinned named block: the highest free block at or below it is taken, the name kept
+            block_address := NOT_ENABLED
+            repeat pickAddress from fsTargetBlock to 0
+                if field[BlockState][pickAddress] == B_FREE
+                    block_address := pickAddress
+                    quit
+            if block_address == NOT_ENABLED                                                         ' ..no free block there: the name is cleared, and the pick is made as with none
+                fsTargetBlock := NOT_ENABLED
     if block_address == NOT_ENABLED
-        repeat RANDOM_PICK_TRIES                                                                    ' randomly pick an B_FREE/B_HEAD/B_BODY (not an B_TEMP) block
+        repeat RANDOM_PICK_TRIES                                                                    ' randomly pick a B_FREE block, or a B_HEAD/B_BODY block no handle has pinned
             pickAddress := GETRND() +// BLOCKS                                                      ' (random block selection results in +-5% wear leveling; the unsigned remainder is never negative)
-            if field[BlockState][pickAddress] <> B_TEMP
+            if block_pickable(pickAddress)
                 block_address := pickAddress
                 quit
-        if block_address == NOT_ENABLED                                                             ' every try was B_TEMP: check each block once, on from the last try
+        if block_address == NOT_ENABLED                                                             ' every try was B_TEMP or pinned: check each block once, on from the last try
             repeat BLOCKS
                 pickAddress := (pickAddress + 1) // BLOCKS
-                if field[BlockState][pickAddress] <> B_TEMP
+                if block_pickable(pickAddress)
                     block_address := pickAddress
                     quit
 
-    if block_address == NOT_ENABLED                                                                 ' every block is B_TEMP: there is no block to pick
+    if block_address == NOT_ENABLED                                                                 ' every block is B_TEMP or pinned: there is no block to pick
         bFull := TRUE
     elseif field[BlockState][block_address] == B_FREE                                               ' a free block is picked: it is one of the free blocks
         if spareBlocks > 0

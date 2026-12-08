@@ -12,7 +12,7 @@
 ''               -- see below for terms of use
 ''   E-mail.....stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 05 DEC 2026
+''   Updated.... 07 DEC 2026
 ''
 '' =================================================================================================
 
@@ -31,6 +31,13 @@
   full audit, whose unmount and mount change nothing; a group of refused or read-only calls ends with its
   one audit.  The calls of the worker cog are audited at the join, after the worker returned.
   The handle state lives only in RAM, so the handle status dump checks stay.
+
+  A block an open handle will replace is pinned, and an allocation named at it takes the highest free
+  block at or below it and moves nothing: the old head of a "w" commit, the old last block of an "a"
+  commit, the block an "r+" close rewrites and, for a second handle's allocation, the block an open
+  "a" handle will replace.  Each commit is audited one lifecycle on from the copy it replaces, with no
+  move declared, and the new copy is the free block below the one named.  A circular close whose
+  commit takes a named block and whose trim then names it again moves it once: the commit released it.
 
   The cases that can damage the driver's state run last: file_size_for_handle() with a handle outside
   the range, and opening every handle after a handle was closed twice.  The last case reads the
@@ -102,8 +109,21 @@ CON ' ---- Test Geometry ----
     SYNC_FIRST_BYTES    = 16                                                    ' bytes each file written for sync() gets before the sync
     SYNC_MORE_BYTES     = 8                                                     ' bytes each file written for sync() gets after the sync
     SYNC_BUF_BYTES      = DATA_BYTES + SYNC_FIRST_BYTES + SYNC_MORE_BYTES       ' bytes the longest file of the sync cases holds
-    ONE_MOVE            = 1                                                     ' blocks moved by the one name that serves the two commits of sync()
     TAIL_BYTES          = 16                                                    ' bytes the tail of the written file holds: a BYTE, a WORD, a LONG and a string
+
+    ' The cases of a block named that an open handle will replace
+    PIN_ONE_BYTES       = 100                                                   ' bytes of a one-block file
+    PIN_TWO_BYTES       = audit.FORMAT_HEAD_BYTES + PIN_ONE_BYTES               ' bytes of a two-block file: a full head and part of a body block
+    PIN_ADD_BYTES       = 50                                                    ' bytes appended, which fit the last block
+    PIN_OLD_SEED        = $41                                                   ' the files as written
+    PIN_NEW_SEED        = $42                                                   ' the bytes "w" and "r+" write over them
+    PIN_SECOND_SEED     = $43                                                   ' the file the second handle writes
+    PIN_CIRC_LIMIT      = PIN_TWO_BYTES + audit.FORMAT_BODY_BYTES               ' a three-block circular file at its limit
+    PIN_CIRC_ADD_BYTES  = 200                                                   ' an append that fits its last block, trimmed inside the head
+    PIN_CIRC_SEED       = $44
+    PIN_REWRITTEN       = 1                                                     ' blocks the "r+" close rewrites
+    FILE_START          = 0                                                     ' the offset of a file's first byte
+    ONE_MOVE            = 1                                                     ' blocks the trim of the circular close moves: the block its commit wrote
 
 CON ' ---- Test Data ----
 
@@ -182,6 +202,12 @@ fillFile        BYTE    "fill00.bin", 0                             ' template o
 writeText       BYTE    "text", 0                                   ' the string the write cases store
 syncNewFile     BYTE    "err_sync_new.bin", 0                       ' the new file the sync cases write with "w"
 syncAppendFile  BYTE    "err_sync_app.bin", 0                       ' the file of DATA_BYTES bytes the sync cases append to
+pinWriteFile    BYTE    "err_pin_w.bin", 0                          ' the one-block file "w" replaces with its old head named
+pinAppendFile   BYTE    "err_pin_a.bin", 0                          ' the two-block file "a" appends to with its old last block named
+pinRewriteFile  BYTE    "err_pin_r.bin", 0                          ' the one-block file "r+" rewrites with its block named
+pinHeldFile     BYTE    "err_pin_held.bin", 0                       ' the one-block file an "a" handle holds open
+pinSecondFile   BYTE    "err_pin_second.bin", 0                     ' the file a second handle writes with that block named
+pinCircFile     BYTE    "err_pin_circ.bin", 0                       ' the circular file whose trim moves the block its commit wrote
 
 tinyContent     BYTE    TINY_FIRST, TINY_SECOND, TINY_THIRD
 
@@ -267,6 +293,8 @@ PUB go() | status, pFailedCall
         endGroup()
         audit.auditBegin()
         testCreateFileLength()
+        groupEnd()
+        testPinnedBlocks()
         groupEnd()
         audit.auditBegin()
         testBadHandles()
@@ -631,13 +659,12 @@ PRI testSyncCommits() | newHandle, appendHandle
     utils.startTest(@"sync() commits a file open with w and a file open with a, and leaves both open")
     setPendingError()
     audit.auditBegin()
-    audit.steer()                                                                ' one free block is named for the two commits: the second allocation moves the block the first wrote, once
+    audit.steer()                                                                ' one free block is named for the two commits: the first file's handle, open again after its commit, pins the block it wrote, so the second takes the free block below it and moves none
     checkStatus(flash.sync(), flash.SUCCESS, flash.SUCCESS)
     audit.unsteer()
     audit.expectNewFile(@syncNewFile, DATA_BASE, SYNC_FIRST_BYTES)
     audit.expectAppended(@syncAppendFile, DATA_BASE, DATA_BYTES, SYNC_FIRST_BYTES)
-    audit.expectMoved(ONE_MOVE)
-    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the w file new, the a file appended, nothing else changed", TRUE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the w file new, the a file appended, no block moved, nothing else changed", TRUE)
     utils.evaluateSubValue(flash.exists(@syncNewFile), @"exists() of the w file after sync()", TRUE)
     utils.evaluateSubValue(flash.file_size(@syncNewFile), @"file_size() of the w file after sync()", SYNC_FIRST_BYTES)
     utils.evaluateSubValue(flash.file_size(@syncAppendFile), @"file_size() of the a file after sync()", DATA_BYTES + SYNC_FIRST_BYTES)
@@ -650,8 +677,8 @@ PRI testSyncCommits() | newHandle, appendHandle
     utils.evaluateSubValue(flash.write(appendHandle, @appendBuf, SYNC_MORE_BYTES), @"write() to the a file after sync()", SYNC_MORE_BYTES)
     closeSteered(newHandle)
     closeSteered(appendHandle)
+    ' the w file's block was never moved: its close writes the block one lifecycle on from the copy it replaces
     audit.expectAppended(@syncNewFile, DATA_BASE, SYNC_FIRST_BYTES, SYNC_MORE_BYTES)
-    audit.expectCommitAfterMove(@syncNewFile)                                    ' the sync's second commit moved the w file's block while the handle stayed open: its close writes the block with the lifecycle of the moved copy it replaces
     audit.expectAppended(@syncAppendFile, DATA_BASE, DATA_BYTES + SYNC_FIRST_BYTES, SYNC_MORE_BYTES)
     utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): both files extended by the bytes written after sync(), nothing else changed", TRUE)
 
@@ -1332,6 +1359,122 @@ PRI createLengthCase(pTitle, pFilename, byteCount) | status, errCode, bFound, us
     utils.evaluateSubValue(bFound, @"exists() of the name", FALSE)
     utils.evaluateSubValue(usedBlocks + freeBlocks, @"used plus free blocks", flash.BLOCKS)
     utils.evaluateSubValue(fileCount, @"files in the directory", FILES_AT_CREATE)
+
+PRI testPinnedBlocks()
+' An allocation named at a block an open handle will replace takes the highest free block at or below it and moves no block: the old head a "w" commit replaces, the old last block an "a" commit replaces, the block an "r+" handle rewrites, named for that rewrite's own allocation, and the block an open "a" handle will replace, named for a second handle's allocation. Each commit then stands one lifecycle on from the copy it replaces. A circular close whose trim's allocation names the block its commit just wrote moves that block: the commit released it.
+
+    utils.startTestGroup(@"an allocation named at a block an open handle will replace moves no block")
+    pinnedCommit(@"w over a file, its old head named for the close: the new head takes the free block below it", @pinWriteFile, flash.FILEMODE_WRITE)
+    pinnedCommit(@"a on a two-block file, its old last block named for the close: the new copy takes the free block below it", @pinAppendFile, flash.FILEMODE_APPEND)
+    pinnedCommit(@"r+ on a file, its block named for the close's rewrite: the new copy takes the free block below it", @pinRewriteFile, flash.FILEMODE_READ_EXTENDED)
+    pinnedSecondHandle()
+    releasedTrim()
+
+PRI pinnedCommit(pTitle, pFilename, mode) | bWritten, place, oldBytes, handle, namedAddr, takenAddr, nameStatus
+' Write a file, audited; then, inside one audit, open it with "w", "a" or "r+", write bytes that stay in the handle's buffer, name the block the close's commit or rewrite replaces, and close: the new copy takes the highest free block at or below the block named, the block named is not moved, and the file is replaced, appended to or rewritten one lifecycle on, as one test.
+
+' @param pTitle - address of zstring naming the test
+' @param pFilename - address of zstring with the file name
+' @param mode - FILEMODE_WRITE, FILEMODE_APPEND or FILEMODE_READ_EXTENDED
+
+' Local Variables:
+' @local bWritten - TRUE when a file or the bytes were written
+' @local place - the place on the file's chain of the block the close replaces
+' @local oldBytes - the bytes of the file as written
+' @local handle - handle of the file
+' @local namedAddr - the block the close replaces, named for its allocation
+' @local takenAddr - the highest free block at or below it, which the allocation takes
+' @local nameStatus - what naming the block returned
+
+    utils.startTest(pTitle)
+    place := audit.AUDIT_HEAD_PLACE
+    oldBytes := PIN_ONE_BYTES
+    if mode == flash.FILEMODE_APPEND
+        place := audit.AUDIT_FIRST_BODY_PLACE                                                 ' the old last block, a body block
+        oldBytes := PIN_TWO_BYTES
+    bWritten := audit.auditedWrite(pFilename, oldBytes, PIN_OLD_SEED)
+    utils.evaluateSubValue(bWritten, @"the file is written as declared", TRUE)
+    audit.auditBegin()
+    namedAddr := audit.fileBlock(pFilename, place)                                            ' the audited write's check found it
+    takenAddr := audit.pickTableFreeFrom(namedAddr)
+    utils.evaluateSubValue(namedAddr >= 0 and takenAddr >= 0, @"the block the close replaces is found, and a free block below it", TRUE)
+    handle := openSub(pFilename, mode)
+    if mode == flash.FILEMODE_APPEND
+        bWritten := audit.writePattern(handle, oldBytes, PIN_ADD_BYTES, PIN_OLD_SEED, FALSE)  ' the bytes stay in the handle's buffer
+    else
+        bWritten := audit.writePattern(handle, FILE_START, PIN_ONE_BYTES, PIN_NEW_SEED, FALSE)
+    utils.evaluateSubValue(bWritten, @"the bytes are written to the open handle", TRUE)
+    nameStatus := audit.steerTo(namedAddr)
+    closeSub(handle)
+    audit.unsteer()
+    utils.evaluateSubStatus(nameStatus, @"name the block the close replaces", flash.SUCCESS)
+    if mode == flash.FILEMODE_APPEND
+        audit.expectAppended(pFilename, PIN_OLD_SEED, oldBytes, PIN_ADD_BYTES)
+    elseif mode == flash.FILEMODE_WRITE
+        audit.expectFileReplaced(pFilename, PIN_NEW_SEED, PIN_ONE_BYTES)
+    else
+        audit.expectRun(FILE_START, PIN_ONE_BYTES, PIN_NEW_SEED)
+        audit.expectBlocksRewritten(pFilename, PIN_REWRITTEN)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the commit one lifecycle on from the copy it replaces, no block moved, nothing else changed", TRUE)
+    utils.evaluateSubValue(audit.fileBlock(pFilename, place), @"the new copy is the highest free block at or below the block named", takenAddr)
+
+PRI pinnedSecondHandle() | bWritten, handle, namedAddr, takenAddr, nameStatus
+' Write a one-block file, audited, and open it with "a" with bytes that stay in its buffer, so that its block is the one its commit replaces; inside one audit, write a second file with that block named for the second handle's one allocation: the second file takes the highest free block at or below it and no block moves, as one test. Then close the first handle, audited: its commit stands one lifecycle on from its block, as a second test.
+
+' Local Variables:
+' @local bWritten - TRUE when a file or the bytes were written
+' @local handle - handle of the file held open with "a"
+' @local namedAddr - its block, named for the second handle's allocation
+' @local takenAddr - the highest free block at or below it, which the allocation takes
+' @local nameStatus - what naming the block returned
+
+    utils.startTest(@"a second handle's allocation named at the block an open a handle will replace takes the free block below it")
+    bWritten := audit.auditedWrite(@pinHeldFile, PIN_ONE_BYTES, PIN_OLD_SEED)
+    utils.evaluateSubValue(bWritten, @"the file is written as declared", TRUE)
+    audit.auditBegin()
+    namedAddr := audit.fileBlock(@pinHeldFile, audit.AUDIT_HEAD_PLACE)                         ' the audited write's check found it
+    takenAddr := audit.pickTableFreeFrom(namedAddr)
+    utils.evaluateSubValue(namedAddr >= 0 and takenAddr >= 0, @"the open file's block is found, and a free block below it", TRUE)
+    handle := openSub(@pinHeldFile, flash.FILEMODE_APPEND)
+    bWritten := audit.writePattern(handle, PIN_ONE_BYTES, PIN_ADD_BYTES, PIN_OLD_SEED, FALSE)  ' the bytes stay in the handle's buffer
+    utils.evaluateSubValue(bWritten, @"the bytes are written to the open handle", TRUE)
+    nameStatus := audit.steerTo(namedAddr)
+    bWritten := audit.writeFile(@pinSecondFile, PIN_ONE_BYTES, PIN_SECOND_SEED, FALSE)         ' its one allocation, at its close, is named at the open file's block
+    audit.unsteer()
+    utils.evaluateSubStatus(nameStatus, @"name the open file's block", flash.SUCCESS)
+    utils.evaluateSubValue(bWritten, @"the second file is written", TRUE)
+    audit.expectNewFile(@pinSecondFile, PIN_SECOND_SEED, PIN_ONE_BYTES)
+    audit.expectFileUnchanged(@pinHeldFile)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the second file new, the open file's block where it was, no block moved", TRUE)
+    utils.evaluateSubValue(audit.fileBlock(@pinSecondFile, audit.AUDIT_HEAD_PLACE), @"the second file's block is the highest free block at or below the block named", takenAddr)
+
+    utils.startTest(@"close() of the a handle commits its append one lifecycle on from the block it replaces")
+    audit.auditBegin()
+    closeSteered(handle)
+    audit.expectAppended(@pinHeldFile, PIN_OLD_SEED, PIN_ONE_BYTES, PIN_ADD_BYTES)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the append, its block one lifecycle on, nothing else changed", TRUE)
+
+PRI releasedTrim() | bWritten, handle
+' Write a circular file at its limit, audited; then, inside one audit, open it with "a", append bytes that fit its last block and close it with one free block named and left set: the commit writes the last block's new copy there and releases it, and the trim's allocation finds the block named holding that copy and moves it, as one test.
+
+' Local Variables:
+' @local bWritten - TRUE when the file or the bytes were written
+' @local handle - handle of the circular file
+
+    utils.startTest(@"a circular close whose trim's allocation names the block its commit wrote moves it: the commit released it")
+    bWritten := audit.auditedCircular(@pinCircFile, PIN_CIRC_LIMIT, PIN_CIRC_SEED)
+    utils.evaluateSubValue(bWritten, @"the circular file is written at its limit as declared", TRUE)
+    audit.auditBegin()
+    handle := flash.open_circular(@pinCircFile, flash.FILEMODE_APPEND, PIN_CIRC_LIMIT)
+    utils.evaluateSubValue(audit.isUsableHandle(handle), @"open_circular() returned a usable handle", TRUE)
+    bWritten := audit.writePattern(handle, PIN_CIRC_LIMIT, PIN_CIRC_ADD_BYTES, PIN_CIRC_SEED, FALSE)  ' the bytes stay in the handle's buffer
+    utils.evaluateSubValue(bWritten, @"the bytes are written to the open handle", TRUE)
+    audit.steer()                                                                                     ' left set across the close's two allocations
+    closeSub(handle)
+    audit.unsteer()
+    audit.expectTrimmed(@pinCircFile, PIN_CIRC_SEED, PIN_CIRC_LIMIT, PIN_CIRC_ADD_BYTES, PIN_CIRC_LIMIT, FILE_START)
+    audit.expectMoved(ONE_MOVE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the append and the trim, the block the commit wrote moved once, exactly and only", TRUE)
 
 PRI testBadHandles() | methodIdx
 ' Every handle call, but file_size_for_handle(), with every kind of handle outside the range of handles.
