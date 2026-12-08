@@ -117,7 +117,8 @@
 '' Known limits
 '' ------------
 ' -- A power loss part-way through moving a block leaves two blocks with one ID. mount() resolves that
-'    pair by keeping the newer. It assumes no ID is held by more than two blocks.
+'    pair by keeping the newer. Copies the lifecycle ring cannot order (two with one lifecycle, or three
+'    or more) are kept by address order, and mount() reports them with E_BAD_BLOCKS_REMOVED.
 '' -- A bit error in stored data is found when a call loads its block, or at the next mount(). No
 ''    block is copied or rewritten without its CRC checked: the call returns E_BAD_BLOCK and changes
 ''    nothing, a block move to wear-level the flash leaves the block where it is and takes another,
@@ -287,6 +288,8 @@ CON { PRIVATE driver constants }
     NEXT_BLOCK_SPARE            = 1                                 ' free blocks a written block that has a next block leaves for it
     ONE_FREE_BLOCK              = 1                                 ' free blocks an allocation takes, and an open for writing or a rename needs at least
     RANDOM_PICK_TRIES           = 64                                ' random tries an allocation makes for a block that is not B_TEMP before it scans every block
+    FOUND_REMOVED               = %01                               ' check_block_fix_dupe_id(): a block cancelled as bad, or copies of an ID no lifecycle orders
+    FOUND_DUPE                  = %10                               ' check_block_fix_dupe_id(): another good block already held the ID
     MIN_FILES_OPEN              = 1                                 ' fewest handles a driver that can open a file has
     MIN_HANDLE_BASE             = 0                                 ' lowest value HANDLE_BASE may take
     MAX_HANDLE_BASE             = 1                                 ' highest value HANDLE_BASE may take
@@ -573,9 +576,15 @@ PUB mount() : status
 '' -- damage a power loss or a flash error left is repaired: damaged data is removed, a file that
 ''    used it is removed, and E_BAD_BLOCKS_REMOVED is returned. The filesystem is mounted all the
 ''    same: the code reports a repair, not a failed mount
+'' -- two copies of a block, left by a move that a power loss interrupted, are tidied up: the
+''    older is removed and SUCCESS is returned. Copies whose order cannot be told (two of one
+''    generation, or three or more) are tidied up too, one copy kept, and E_BAD_BLOCKS_REMOVED is
+''    returned, since the copy removed may hold newer data
 ' -- a bad block is cancelled: a block whose CRC does not match, one whose block IDs, end pointer or data
 '    offset are out of range, or one that no file reaches. A file whose chain runs through a block that was
 '    cancelled, or names a block that cannot exist, is removed
+' -- of the copies of one block ID, the first in address order is kept, and a later copy replaces it only when the
+'    lifecycle ring names the later one newer; every copy not kept is cancelled
 '' -- a mount reads every block in use whole, so its time grows with the blocks in use: about
 ''    5.4 s for a full flash on a P2 Edge at 320 MHz
 ''
@@ -612,13 +621,15 @@ PUB can_mount() : bool | status, block_address, signature, BYTE blockTypeBits, d
 ''
 '' -- a filesystem that is already mounted would not be changed, so the answer is True
 '' -- the answer is False and error() holds E_BAD_BLOCKS_REMOVED when mount() would remove damaged
-''    data
+''    data, or copies of a block whose order cannot be told (two of one generation, or three or
+''    more)
 '' -- the answer is False and error() holds SUCCESS when mount() would only tidy up a move that a
 ''    power loss interrupted; that mount reports SUCCESS
 ' -- a bad block is a block a mount would cancel: one whose CRC does not match, one whose block IDs, end pointer
 '    or data offset are out of range, or one that no file reaches (a dead block)
-' -- a duplicate block ID alone gives False with error() SUCCESS: a mount would resolve it, keeping the newer
-'    block and cancelling the older
+' -- two copies of a block ID a generation apart give False with error() SUCCESS: a mount would keep the newer and
+'    cancel the older. Two copies with one lifecycle, or three or more, give False with error()
+'    E_BAD_BLOCKS_REMOVED: a mount would keep one copy, as it keeps two, and report the others removed
 '' -- the answer is True and error() holds SUCCESS when a mount would change nothing
 '' -- the answer is False, and no check is made, when the check could not be made: error() holds
 ''    E_NO_LOCK_AVAIL when no lock could be created, E_FLASH_TIMEOUT when the flash chip stayed
@@ -678,6 +689,11 @@ PUB can_mount() : bool | status, block_address, signature, BYTE blockTypeBits, d
                     badBlockCount += bad_count
                     dupeIdCount += dupe_count
 
+                if dupeIdCount > 0                                                        ' the kept copy of each duplicate is marked B_BODY: it is B_TEMP again
+                    repeat BLOCKS with block_address
+                        if field[BlockState][block_address] == B_BODY
+                            field[BlockState][block_address] := B_TEMP
+
                 ' debug("mntCk: - locating files...")
                 repeat BLOCKS with block_address                                          ' trace head blocks and cancel any broken files
                     if field[BlockState][block_address] == B_TEMP                         ' is this a valid block?
@@ -701,7 +717,7 @@ PUB can_mount() : bool | status, block_address, signature, BYTE blockTypeBits, d
                 ' debug("mntCk: - mount test done")
                 bool := badBlockCount == 0 AND dupeIdCount == 0                           ' a duplicate ID is resolved by cancelling a block, so a mount would change one
                 if badBlockCount > 0
-                    status := E_BAD_BLOCKS_REMOVED                                        ' mount() reports a cancelled bad block, and not a cancelled duplicate
+                    status := E_BAD_BLOCKS_REMOVED                                        ' mount() reports a cancelled bad block and copies no lifecycle orders, and not a pair a generation apart
             ' debug("mntCk: - ", udec(badBlockCount, dupeIdCount, fileCount))
 
             else
@@ -4143,11 +4159,16 @@ PRI check_block_read_only(thisBlockAddress): bad_count, dupe_count | otherBlockA
 ' -- a block that is not active stays B_FREE and is not counted
 ' -- an active block whose CRC does not match, or whose IDs, end pointer or data offset are out of range
 '    (block_fields_in_range()), is a bad block: it is counted and stays B_FREE, and its ID indexes no table
-' -- a good block takes its ID: B_TEMP, and when another good block already holds the ID the newer of the two is
-'    kept B_TEMP, the older left B_FREE, and the duplicate counted
+' -- a good block takes its ID: B_TEMP, and when another good block already holds the ID the copy mount() keeps
+'    is marked B_BODY, the other left B_FREE, and the duplicate counted; the caller makes each marked block B_TEMP
+'    again before it traces the files. The first pass sets B_BODY for no other block, so a copy whose kept copy is
+'    marked is a third or later copy
+' -- a third or later copy, and two copies with one lifecycle, which no lifecycle orders, are counted as a bad block
+'    as well, since mount() reports them as it reports a cancelled bad block
 '
 ' @param thisBlockAddress - the block offset within the file system for "this" block
-' @returns bad_count - 1 when mount() would cancel "this" block as a bad block, 0 otherwise
+' @returns bad_count - 1 when mount() would cancel "this" block as a bad block, or report its copies as copies no
+' .. lifecycle orders, 0 otherwise
 ' @returns dupe_count - 1 when another good block already holds the ID of "this" block, 0 otherwise
 
 ' Local Variables:
@@ -4179,22 +4200,34 @@ PRI check_block_read_only(thisBlockAddress): bad_count, dupe_count | otherBlockA
 
                 flash_read_block_addr(otherBlockAddress, @otherCycleBits, $000, $000)                         ' read first byte of other block
 
+                if field[BlockState][otherBlockAddress] == B_BODY OR thisCycleBits.[7..5] == otherCycleBits.[7..5]
+                    bad_count := 1                                                                            ' a third or later copy, or two copies with one lifecycle: mount() reports it
+
                 if lookdown(thisCycleBits.[7..5] << 3 | otherCycleBits.[7..5]: %011_110, %101_011, %110_101)  ' if this block is newer..
                     field[IDToBlock][thisBlockID] := thisBlockAddress                                         ' ..set IDToBlock to this block
-                    field[BlockState][thisBlockAddress] := B_TEMP                                             ' ..set B_TEMP status for this block
+                    field[BlockState][thisBlockAddress] := B_BODY                                             ' ..the kept copy is marked B_BODY until the first pass ends
                     field[BlockState][otherBlockAddress] := B_FREE                                            ' ..set B_FREE status for other block
+                else
+                    field[BlockState][otherBlockAddress] := B_BODY                                            ' the other block is kept: marked B_BODY until the first pass ends
 
-PRI check_block_fix_dupe_id(thisBlockAddress) : bBadCancelled | otherBlockAddress, thisCycleBits, otherCycleBits, thisBlockID, thisBlockState
+PRI check_block_fix_dupe_id(thisBlockAddress) : found | otherBlockAddress, thisCycleBits, otherCycleBits, thisBlockID, thisBlockState
 ' If there is more than one block with this blocks ID, cancel the older block
 ' -- an active block whose CRC does not match, or whose IDs, end pointer or data offset are out of range
 '    (block_fields_in_range()), is a bad block: it is cancelled and stays B_FREE, and its ID indexes no table. A newer copy that is bad leaves
 '    the older copy of its ID, if any, to be kept as the only good one
 ' -- a good block that is kept is marked B_HEAD when it is a head block and B_TEMP when it is a body block, so
 '    that mount can find the head blocks without reading any block again; mount traces each B_HEAD block's chain
+' -- the copy kept of an ID held by more than one block is marked B_BODY instead, which the first pass sets for no
+'    other block, so a later copy whose kept copy is marked is a third or later copy; the caller gives each marked
+'    block its B_HEAD or B_TEMP state back before the second pass
+' -- the copies are kept in address order, a later copy replacing the kept one only when the lifecycle ring names
+'    it newer. A third or later copy, and two copies with one lifecycle, cannot be ordered by the ring: each is
+'    reported with FOUND_REMOVED, as a removal of data that may have been lost
 ' -- each cancel is the last flash write of a call; one that fails raises fsDeviceFault, which the caller tests
 '
 ' @param thisBlockAddress - the block offset within the file system for "this" block
-' @returns bBadCancelled - TRUE when "this" block was cancelled as a bad block, FALSE otherwise
+' @returns found - FOUND_REMOVED when "this" block was cancelled as a bad block, FOUND_DUPE when another good block
+' .. already held its ID, FOUND_DUPE | FOUND_REMOVED when no lifecycle orders the copies, 0 otherwise
 
 ' Local Variables:
 ' @local otherBlockAddress -the block offset within the file system for the "other" block
@@ -4203,7 +4236,7 @@ PRI check_block_fix_dupe_id(thisBlockAddress) : bBadCancelled | otherBlockAddres
 ' @local thisBlockID - the blockID of "this" block
 ' @local thisBlockState - the state "this" block takes when it is kept: B_HEAD for a head block, B_TEMP for a body block
 
-    bBadCancelled := FALSE
+    found := 0
     flash_read_block_addr(thisBlockAddress, @thisCycleBits, $000, $000)                                       ' read first byte of block
 
     if lookdown(thisCycleBits.[7..5]: %011, %101, %110)                                                       ' is block active? (a canceled or inactive block stays B_FREE)
@@ -4211,10 +4244,10 @@ PRI check_block_fix_dupe_id(thisBlockAddress) : bBadCancelled | otherBlockAddres
 
         if LONG[@tmpBlockBuffer + $FFC] <> block_crc(@tmpBlockBuffer)                                         ' is CRC bad?
             flash_cancel_block(thisBlockAddress)                                                              ' ..if so, cancel block to inhibit future CRC checks
-            bBadCancelled := TRUE                                                                             ' ..block status remains B_FREE, done
+            found := FOUND_REMOVED                                                                            ' ..block status remains B_FREE, done
         elseifnot block_fields_in_range(@tmpBlockBuffer)                                                      ' an ID, end pointer or data offset that would index past a table or a data area?
             flash_cancel_block(thisBlockAddress)                                                              ' ..if so, cancel it as a bad block
-            bBadCancelled := TRUE                                                                             ' ..block status remains B_FREE, done
+            found := FOUND_REMOVED                                                                            ' ..block status remains B_FREE, done
         else
             thisBlockID := LONG[@tmpBlockBuffer].[19..8]                                                      ' this block is good, get its ID
             thisBlockState := LONG[@tmpBlockBuffer].[1] ? B_TEMP : B_HEAD                                     ' its state once kept: a head block is B_HEAD, a body block B_TEMP
@@ -4226,18 +4259,23 @@ PRI check_block_fix_dupe_id(thisBlockAddress) : bBadCancelled | otherBlockAddres
             else
                 ' we have a dupe ID, which do we keep?
                 otherBlockAddress := field[IDToBlock][thisBlockID]                                            ' ID flag was already set, get other block with same ID
+                found := FOUND_DUPE
 
                 flash_read_block_addr(otherBlockAddress, @otherCycleBits, $000, $000)                         ' read first byte of other block
+
+                if field[BlockState][otherBlockAddress] == B_BODY OR thisCycleBits.[7..5] == otherCycleBits.[7..5]
+                    found |= FOUND_REMOVED                                                                    ' a third or later copy, or two copies with one lifecycle: no lifecycle orders them
 
                 if lookdown(thisCycleBits.[7..5] << 3 | otherCycleBits.[7..5]: %011_110, %101_011, %110_101)  ' if this block is newer..
                     ' keep this one, cancel other
                     field[IDToBlock][thisBlockID] := thisBlockAddress                                         ' ..set IDToBlock to this block
-                    field[BlockState][thisBlockAddress] := thisBlockState                                     ' ..set B_HEAD or B_TEMP status for this block
+                    field[BlockState][thisBlockAddress] := B_BODY                                             ' ..the kept copy is marked B_BODY until the first pass ends
                     field[BlockState][otherBlockAddress] := B_FREE                                            ' ..set B_FREE status for other block
                     flash_cancel_block(otherBlockAddress)                                                     ' ..cancel other block
                 else
                     ' keep other, cancel this one
-                    flash_cancel_block(thisBlockAddress)                                                      ' else, cancel this block, block status remains B_FREE
+                    field[BlockState][otherBlockAddress] := B_BODY                                            ' the kept copy is marked B_BODY until the first pass ends
+                    flash_cancel_block(thisBlockAddress)                                                      ' cancel this block, block status remains B_FREE
 
 PRI trace_file_set_flags(block_address, set) : valid | signature, block_id, bBroken
 ' Trace file chain marking (or clearing) block states until end of file is reached (or an error in block sequence is found)
@@ -4464,24 +4502,30 @@ PRI next_block_address(spareBlocks) : block_address | blockFreeCount, freeBlockA
     elseif bFault                                                                                   ' a flash write of the move failed
         block_address := E_FLASH_TIMEOUT
 
-PRI mount_no_lock() : status | block_address, signature
+PRI mount_no_lock() : status | block_address, signature, passOneFound
 ' Build the tables from the flash and mark the filesystem mounted
 ' -- (internal version - for use when caller has already grabbed lock)
 ' -- every handle is freed, any open handle is abandoned; fsMounted becomes TRUE only once the tables are built
 ' -- the first pass reads every active block whole and leaves each good one B_HEAD (a head block) or B_TEMP (a body
 '    block); the second traces the chain of each B_HEAD block, and the third cancels the blocks no chain reached
+' -- the first pass marks the copy it keeps of an ID held by more than one block B_BODY; when it saw such an ID, each
+'    marked block is given its B_HEAD or B_TEMP state back, from its first byte, before the second pass
 ' -- a bad block is cancelled in the first pass: one whose CRC does not match, or whose ThisID, NextID, EndPtr or
 '    head data offset is out of range, so no ID read from the flash indexes past a table. A file that loses a block that way loses its
 '    whole chain in the third pass, as a file whose chain names a missing block does
-' -- a cancel that fails raises fsDeviceFault and stops the passes there: fsMounted stays FALSE, and the next
-'    mount() starts over
+' -- two copies of an ID a generation apart are a move a power loss interrupted: the older is cancelled and nothing
+'    is reported. Two copies with one lifecycle, or three or more copies, are kept in address order as two are, and
+'    reported with E_BAD_BLOCKS_REMOVED
+' -- a cancel that fails raises fsDeviceFault and stops the passes there: fsMounted stays FALSE, the status is
+'    E_FLASH_TIMEOUT, and the next mount() starts over from cleared tables
 '
-' @returns status - E_BAD_BLOCKS_REMOVED if BAD blocks were found and fixed, E_FLASH_TIMEOUT if the flash chip did
-' .. not finish a cancel in time, otherwise 0 for success
+' @returns status - E_BAD_BLOCKS_REMOVED if BAD blocks were found and fixed, or copies of an ID no lifecycle orders,
+' .. E_FLASH_TIMEOUT if the flash chip did not finish a cancel in time, otherwise 0 for success
 
 ' Local Variables:
 ' @local block_address - the block offset within the file system
 ' @local signature - block state bits of block being checked
+' @local passOneFound - the FOUND_ bits of every block the first pass checked
 
     status := (LONG[@errorCode][COGID()] := SUCCESS)                            ' preset to success
 
@@ -4497,14 +4541,23 @@ PRI mount_no_lock() : status | block_address, signature
     BlockState := ^@BlockStates.[1..0]
 
     ' debug("mnt: - fixing power-out leftovers...")
+    passOneFound := 0
     repeat BLOCKS with block_address                                            ' check each block and fix any duplicate IDs
-        if check_block_fix_dupe_id(block_address)                               ' (recovers from incomplete block switchover due to power loss)
-            status := (LONG[@errorCode][COGID()] := E_BAD_BLOCKS_REMOVED)       ' a bad block was cancelled: a CRC that does not match, or a field out of range
+        passOneFound |= check_block_fix_dupe_id(block_address)                  ' (recovers from incomplete block switchover due to power loss)
         if fsDeviceFault                                                        ' a cancel failed: no further block is checked
             quit
-    ' leaves B_HEAD for each good head block and B_TEMP for each good body block
+    ' leaves B_HEAD for each good head block and B_TEMP for each good body block, but B_BODY for the copy kept of an
+    ' ID held by more than one block
 
     if fsDeviceFault == FALSE
+        if passOneFound & FOUND_REMOVED                                         ' a bad block was cancelled, or copies of an ID no lifecycle orders were found
+            status := (LONG[@errorCode][COGID()] := E_BAD_BLOCKS_REMOVED)
+        if passOneFound & FOUND_DUPE                                            ' give each kept copy of a duplicate its state back: no B_BODY is left for the second pass
+            repeat BLOCKS with block_address                                    ' (the first byte holds the type bit)
+                if field[BlockState][block_address] == B_BODY
+                    flash_read_block_addr(block_address, @signature, $000, $000)
+                    field[BlockState][block_address] := signature.[1] ? B_TEMP : B_HEAD
+
         ' debug("mnt: - locating files...")
         ' the head blocks the first pass marked B_HEAD are the files to trace; no block is read again to find them
         repeat BLOCKS with block_address                                        ' trace head blocks and cancel any broken files
