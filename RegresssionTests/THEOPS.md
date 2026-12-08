@@ -190,6 +190,8 @@ The states the API cannot make are audited with two more begins:
 - `auditBeginFaulted()`, with the filesystem not mounted, records the violations a planted flash shows. The test declares one `expectRepair()` for each, then calls `mount()`, and `auditEnd()` proves that `mount()` cancelled exactly those blocks and changed nothing else.
 - A call made over a damaged block is audited as any other, with one `expectDamaged()` for each violation the damage shows. The call must leave them in place, and a block that did not change is proved so in every byte, by a CRC of all 4,096 bytes kept at the begin, since the checker's comparison cannot see a byte written in a block whose CRC fails before and after.
 
+A fault inside a call can also leave a block inactive: programmed whole and never activated, or part written, its CRC matching no lifecycle. Such a block is free and breaks no rule, but it changed, so the test declares it by its address. `expectLeftover()` declares a whole block and names the active block it copies: the block that holds its ID now, whose next lifecycle its CRC was computed with. `AUDIT_LEFTOVER_NONE` says no block holds its ID. `expectPartWritten()` declares a part-written block by its class alone. Each declaration accounts for its one block only when the call left it there, the block was free at the begin, and it is now of the class declared.
+
 ### Read back, last
 
 After a passing audit the program reads the result through the API: the sizes, the seeks, the typed reads, the error codes. These checks run against a flash the audit has already proved, so a wrong answer is the API's.
@@ -289,6 +291,18 @@ The audit proves only that the flash agrees with the outcome the call reported. 
 ### The self-tests
 
 **RT_fsck_utility_tests** runs the harness on fresh flash. Each expectation passes the operation it describes, and a wrong expectation of that kind must fail: a length one byte short, one block too many rewritten, a replacement declared as a new file, a rename to another name, a move not declared, one data byte different, a file changed that no expectation names. A step that declares its operation wrongly passes only when `auditEnd()` returns FALSE. The findings that print above such a verdict are the expected ones, and the step's comment names them.
+
+Five more steps plant a block raw inside an audit, as a fault leaves it, and declare it wrongly. Each must fail, and the planted block must be the one block the journal names that no expectation accounts for, so the wrong declaration excused nothing:
+
+| Step | What it plants | What it declares |
+| --- | --- | --- |
+| the leftover left undeclared | a whole copy of a file's head, never activated | `expectNoChange()` |
+| the wrong active block | the same copy | `expectLeftover()` with the file's body block, which holds another ID |
+| no active block for a copy | the same copy | `expectLeftover()` with `AUDIT_LEFTOVER_NONE` |
+| a part-written block declared whole | the copy with its last page left erased | `expectLeftover()` with the file's head |
+| a whole block declared part written | the whole copy | `expectPartWritten()` |
+
+The same plants declared as they are pass: the copy with the file's head, a whole block of an ID no block holds with `AUDIT_LEFTOVER_NONE`, and the part-written block with `expectPartWritten()`.
 
 Nine more steps test the journal. Each declares `expectNoChange()` or the exact operation and must fail:
 

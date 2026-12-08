@@ -10,7 +10,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... DEC 2026
-''   Updated.... 06 DEC 2026
+''   Updated.... 07 DEC 2026
 ''
 '' =================================================================================================
 ''
@@ -42,6 +42,9 @@
 '' -- a call made while a damaged block is on the flash is audited as any other: auditBegin(), the
 ''    call, its expectations, and one expectDamaged() for each violation the damage shows, which the
 ''    call must leave in place; auditEnd() then passes on those violations and on nothing else
+'' -- a block a fault leaves inactive inside the audit is declared by its address: expectLeftover()
+''    for a block programmed whole and never activated, with the active block it copies or
+''    AUDIT_LEFTOVER_NONE, and expectPartWritten() for a block whose program stopped short
 '' -- one flash scan for each audited operation: a passing auditEnd() takes the snapshot of the tables
 ''    of the check it has just made, and so does a passing auditGroupEnd() from its last check_full(),
 ''    and the next auditBegin() keeps that snapshot instead of scanning (the chain). The chain holds
@@ -433,6 +436,26 @@
   The end then finds the violation at the copy.  An audit that declares damage makes no chain, so
   the next begin scans and finds the damage again.
 
+  Leftovers, expectLeftover(blockAddr, activeAddr) and expectPartWritten(blockAddr): a fault between
+  a block's program and its activation leaves the block inactive and whole, programmed for the
+  lifecycle it was to take, and a program that stops before its last page leaves it inactive and
+  part written, its CRC matching with no lifecycle (THEOPSv2.md "The classes of a block" and "What
+  a correct flash holds").  Either is free and breaks no rule, and undeclared it is a block that
+  changed and that no expectation accounts for.  Each declaration names one block and accounts for
+  that block alone, and only when every part of its proof holds: the call left the block, its entry
+  differing from the snapshot or, in an audit checked from its journal, a command erasing or
+  programming it (a block a failed write left as it was); the block was free before, or a move took
+  its block away (see Moves); and it is now of the class declared.  expectPartWritten() declares
+  CLASS_INACTIVE_PART and nothing more: its bytes match no block.  expectLeftover() declares
+  CLASS_INACTIVE_WHOLE, no fork (no FLAG_REACHED_FORK: no chain of active body blocks that no file
+  reaches hangs from it), and the block it copies: activeAddr holds the leftover's ThisID now, in the
+  map now, and the leftover's CRC matched with the lifecycle after activeAddr's, the one a copy
+  written to replace it takes; or, with AUDIT_LEFTOVER_NONE, no block holds that ThisID now, as for
+  the head of a new file, or a stale image of such an ID.  A copy programmed with the active
+  block's own lifecycle (R9) is not declared this way.  A declaration that fails any part accounts
+  for nothing, so its block is a finding again as a change no expectation accounts for, and as a
+  block the journal names.  A leftover is a change: beside expectNoChange() it is a finding.
+
   auditGroupEnd() is the full tier: check_full() with no violation; the driver's tables against it
   (below) while the tables are still the ones the group's calls left, since a mount() rebuilds
   them from the flash and would hide a table that drifted; unmount(); can_mount() TRUE; mount();
@@ -623,10 +646,13 @@ CON ' ---- Expectations ----
     '  KIND_MOVED_ANY        - expectMovedAny()
     '  KIND_MOVED_UP_TO      - expectMovedUpTo()
     '  KIND_COMMIT_AFTER_MOVE - expectCommitAfterMove()
+    '  KIND_LEFTOVER         - expectLeftover()
+    '  KIND_PART_WRITTEN     - expectPartWritten()
     #0, KIND_NONE, KIND_NEW_FILE, KIND_FILE_UNCHANGED, KIND_FILE_REPLACED, KIND_APPENDED, KIND_FILE_REMOVED
     KIND_RENAMED, KIND_BLOCKS_REWRITTEN, KIND_MOVED, KIND_NO_CHANGE, KIND_OPEN_WRITER, KIND_REPAIR, KIND_DAMAGED
-    KIND_TRIMMED, KIND_FORK_CANCELLED, KIND_MOVED_ANY, KIND_MOVED_UP_TO, KIND_COMMIT_AFTER_MOVE
-    KIND_LAST               = KIND_COMMIT_AFTER_MOVE                ' the highest kind
+    KIND_TRIMMED, KIND_FORK_CANCELLED, KIND_MOVED_ANY, KIND_MOVED_UP_TO, KIND_COMMIT_AFTER_MOVE, KIND_LEFTOVER
+    KIND_PART_WRITTEN
+    KIND_LAST               = KIND_PART_WRITTEN                     ' the highest kind
 
     AUDIT_MAX_EXPECTATIONS  = 20                                    ' expectations one audit holds; more fail the audit
     AUDIT_MAX_RUNS          = 128                                   ' data runs one audit holds; more fail the audit
@@ -635,6 +661,9 @@ CON ' ---- Expectations ----
 
     ' expectRepair() of the body blocks of an uncommitted fork with no writer open, which is no rule
     AUDIT_REPAIR_FORK       = fsck.NO_RULE
+
+    ' expectLeftover() of a whole leftover that copies no active block: no block holds its ThisID
+    AUDIT_LEFTOVER_NONE     = -1
 
 CON ' ---- Format Specification ----
   {Spin2_Doc_CON}
@@ -743,7 +772,7 @@ DAT  ' ---- Expectation Names ----
 ' The name of each kind of expectation, indexed by kind; the last entry names a value that is no kind
 kindTexts               LONG                    @textNone, @textNewFile, @textUnchanged, @textReplaced, @textAppended, @textRemoved
                         LONG                    @textRenamed, @textRewritten, @textMoved, @textNoChange, @textOpenWriter, @textRepair, @textDamaged, @textTrimmed, @textForkCancelled, @textMovedAny
-                        LONG                    @textMovedUpTo, @textCommitAfterMove, @textNotKind
+                        LONG                    @textMovedUpTo, @textCommitAfterMove, @textLeftover, @textPartWritten, @textNotKind
 
 textNone                BYTE                    "no expectation", 0
 textNewFile             BYTE                    "expectNewFile()", 0
@@ -763,6 +792,8 @@ textForkCancelled       BYTE                    "expectForkCancelled()", 0
 textMovedAny            BYTE                    "expectMovedAny()", 0
 textMovedUpTo           BYTE                    "expectMovedUpTo()", 0
 textCommitAfterMove     BYTE                    "expectCommitAfterMove()", 0
+textLeftover            BYTE                    "expectLeftover()", 0
+textPartWritten         BYTE                    "expectPartWritten()", 0
 textNotKind             BYTE                    "not an expectation", 0
 
 DAT  ' ---- The Ring ----
@@ -821,7 +852,7 @@ forgetAddr          LONG    AUDIT_NO_BLOCK                                      
 expectKinds         LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' each expectation's KIND_ value
 expectModes         LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' its open() mode, for expectOpenWriter()
 expectSeeds         LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' its seed
-expectFirstCounts   LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' its first count: a length, an old length, a committed length, a block count or a rule
+expectFirstCounts   LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' its first count: a length, an old length, a committed length, a block count, a rule, or the block a leftover copies
 expectSecondCounts  LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' its second count: an added or a pending length, or a block address
 expectLimits        LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' expectTrimmed(): the limit the file is trimmed to
 expectStarts        LONG    0[AUDIT_MAX_EXPECTATIONS]                           ' expectTrimmed(): the pattern offset of the file's first byte at the begin
@@ -1166,6 +1197,34 @@ PUB expectDamaged(rule, blockAddr)
 '' @param blockAddr - the block it names at the begin
 
     recordExpectation(KIND_DAMAGED, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, rule, blockAddr)
+
+PUB expectLeftover(blockAddr, activeAddr)
+'' Expect a block the call left as an inactive, whole leftover: programmed whole and never activated,
+'' as a fault between a block's program and its activation leaves it. The leftover is free and breaks
+'' no rule; the expectation accounts for that one block, and only when the call left it, it was free
+'' at the begin, it is inactive, whole and no fork, and it copies the block declared (see the header:
+'' Leftovers)
+''
+'' @param blockAddr - the block the leftover is in
+'' @param activeAddr - the active block it copies: the block that holds its ThisID now, its CRC matched
+'' .. with the lifecycle after that block's; or AUDIT_LEFTOVER_NONE when no block holds its ThisID now
+
+    recordExpectation(KIND_LEFTOVER, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, activeAddr, blockAddr)
+    if activeAddr == AUDIT_LEFTOVER_NONE
+        DEBUG("  audit expects block ", uhex_word_(blockAddr), " left an inactive, whole leftover of an ID no block holds")
+    else
+        DEBUG("  audit expects block ", uhex_word_(blockAddr), " left an inactive, whole leftover of the active block ", uhex_word_(activeAddr))
+
+PUB expectPartWritten(blockAddr)
+'' Expect a block the call left inactive and part written: not erased, and its CRC matching with no
+'' lifecycle, as a program that stops before its last page leaves it. The block is free and breaks no
+'' rule, and its bytes match no block; the expectation accounts for that one block, and only when the
+'' call left it, it was free at the begin, and it is of that class (see the header: Leftovers)
+''
+'' @param blockAddr - the block
+
+    recordExpectation(KIND_PART_WRITTEN, AUDIT_NO_NAME, AUDIT_NO_NAME, AUDIT_NO_MODE, AUDIT_NO_COUNT, AUDIT_NO_COUNT, blockAddr)
+    DEBUG("  audit expects block ", uhex_word_(blockAddr), " left inactive and part written")
 
 PUB auditEnd() : bPassed | status
 '' End an audit: check the flash with check() again, and fail on any violation, any expectation not
@@ -2652,6 +2711,10 @@ PRI checkExpectations() | entryIdx, pName, pOtherName, declaredMoves, boundMoves
                     boundMoves += expectFirstCounts[entryIdx]
                 KIND_COMMIT_AFTER_MOVE:
                     auditCommitAfterMove(pName)
+                KIND_LEFTOVER:
+                    auditLeftover(expectSecondCounts[entryIdx], expectFirstCounts[entryIdx])
+                KIND_PART_WRITTEN:
+                    auditPartWritten(expectSecondCounts[entryIdx])
     contextText := kindText(KIND_MOVED)
     checkMoves(declaredMoves, boundMoves)
     accountCopies()
@@ -3663,6 +3726,93 @@ PRI auditDamagedCopy(entryIdx, oldAddr, newAddr) | firstLong, beforeLong, fieldM
                     wrongCnt++
             if wrongCnt <> AUDIT_NO_COUNT
                 noteValue(@"the copy's bytes that differ from the old copy's with the runs laid over them", newAddr, AUDIT_NO_NAME, wrongCnt, AUDIT_NO_COUNT)
+
+PRI auditLeftover(blockAddr, activeAddr) | countBefore, holderAddr, matchedLife, wantLife
+' Prove one whole leftover (see the header: Leftovers): the call left the block and it was free before, it is inactive, whole and no fork, and the active block declared holds its ThisID now and has the lifecycle before the one its CRC matched with; or, declared with AUDIT_LEFTOVER_NONE, no block holds its ThisID now. The block is accounted for only when every part holds.
+
+' @param blockAddr - the block declared
+' @param activeAddr - the active block it copies, or AUDIT_LEFTOVER_NONE
+
+' Local Variables:
+' @local countBefore - the findings before this proof
+' @local holderAddr - the block that holds the leftover's ThisID now, or AUDIT_NO_ADDR
+' @local matchedLife - the lifecycle the leftover's CRC matched with
+' @local wantLife - the lifecycle after the active block's
+
+    countBefore := findingCount
+    if blockAddr < 0 or blockAddr >= flash.BLOCKS
+        noteValue(@"the block declared is outside the file system", AUDIT_NO_BLOCK, AUDIT_NO_NAME, blockAddr, AUDIT_NO_COUNT)
+    elseif activeAddr <> AUDIT_LEFTOVER_NONE and (activeAddr < 0 or activeAddr >= flash.BLOCKS)
+        noteValue(@"the active block declared is outside the file system", blockAddr, AUDIT_NO_NAME, activeAddr, AUDIT_NO_COUNT)
+    else
+        checkLeftBlock(blockAddr)
+        if fsck.block_class(blockAddr) <> fsck.CLASS_INACTIVE_WHOLE
+            noteValue(@"the block is not inactive and whole: its class", blockAddr, AUDIT_NO_NAME, fsck.block_class(blockAddr), fsck.CLASS_INACTIVE_WHOLE)
+        else
+            if fsck.block_flags(blockAddr) & fsck.FLAG_REACHED_FORK
+                noteFinding(@"the block is an uncommitted fork, not a leftover: active body blocks no file reaches hang from it", blockAddr, AUDIT_NO_NAME)
+            holderAddr := idMapNow[formatId(fsck.block_first_long(blockAddr))]
+            if activeAddr == AUDIT_LEFTOVER_NONE
+                if holderAddr <> AUDIT_NO_ADDR
+                    noteValue(@"a block holds the leftover's ID now, and none was declared: that block", blockAddr, AUDIT_NO_NAME, holderAddr, AUDIT_LEFTOVER_NONE)
+            elseif holderAddr == AUDIT_NO_ADDR
+                noteValue(@"no block holds the leftover's ID now: the active block declared", blockAddr, AUDIT_NO_NAME, activeAddr, AUDIT_LEFTOVER_NONE)
+            elseif holderAddr <> activeAddr
+                noteValue(@"the active block declared does not hold the leftover's ID now: the block that holds it", blockAddr, AUDIT_NO_NAME, holderAddr, activeAddr)
+            else
+                matchedLife := (fsck.block_flags(blockAddr) & fsck.FLAG_MATCHED_MASK) >> fsck.FLAG_MATCHED_SHIFT
+                wantLife := formatNextLife(formatLife(fsck.block_first_long(activeAddr)))
+                if matchedLife <> wantLife
+                    noteValue(@"the lifecycle the leftover's CRC matched with, against the one after the active block's", blockAddr, AUDIT_NO_NAME, matchedLife, wantLife)
+    if findingCount == countBefore
+        accountedMarks[blockAddr] := AUDIT_MARK_ACCOUNTED
+
+PRI auditPartWritten(blockAddr) | countBefore
+' Prove one part-written block (see the header: Leftovers): the call left the block and it was free before, and it is inactive and part written. The block is accounted for only when every part holds.
+
+' @param blockAddr - the block declared
+
+' Local Variables:
+' @local countBefore - the findings before this proof
+
+    countBefore := findingCount
+    if blockAddr < 0 or blockAddr >= flash.BLOCKS
+        noteValue(@"the block declared is outside the file system", AUDIT_NO_BLOCK, AUDIT_NO_NAME, blockAddr, AUDIT_NO_COUNT)
+    else
+        checkLeftBlock(blockAddr)
+        if fsck.block_class(blockAddr) <> fsck.CLASS_INACTIVE_PART
+            noteValue(@"the block is not inactive and part written: its class", blockAddr, AUDIT_NO_NAME, fsck.block_class(blockAddr), fsck.CLASS_INACTIVE_PART)
+    if findingCount == countBefore
+        accountedMarks[blockAddr] := AUDIT_MARK_ACCOUNTED
+
+PRI checkLeftBlock(blockAddr) | movedAddr
+' Fail on a block a leftover expectation declares that the call did not leave: its entry is the snapshot's and no command of the audit's journal erased or programmed it; and on one that was active at the begin, unless a move took its block away (see Moves).
+
+' @param blockAddr - the block declared
+
+' Local Variables:
+' @local movedAddr - the block that holds its ID of the begin now, or AUDIT_NO_ADDR
+
+    if fsck.block_differs(@snapshotImage, blockAddr) == FALSE and namedByJournal(blockAddr) == FALSE
+        noteFinding(@"the block is as it was at the begin, and no command erased or programmed it: the call left nothing there", blockAddr, AUDIT_NO_NAME)
+    if beforeClass(blockAddr) == fsck.CLASS_ACTIVE
+        movedAddr := idMapNow[formatId(beforeFirst(blockAddr))]
+        if movedAddr == AUDIT_NO_ADDR or movedAddr == blockAddr
+            noteFinding(@"the block was active at the begin, and no move took it away", blockAddr, AUDIT_NO_NAME)
+        elseifnot isMovedCopy(movedAddr)
+            noteFinding(@"the block was active at the begin, and its ID's block now is no moved copy of it", blockAddr, AUDIT_NO_NAME)
+
+PRI namedByJournal(blockAddr) : bNamed
+' Tell whether the audit ending was checked from its journal and an erase or a page program of it names a block.
+
+' @param blockAddr - the block
+' @returns bNamed - TRUE when it was and one does; FALSE otherwise, and always when built with AUDIT_NO_JOURNAL
+
+    bNamed := FALSE
+#ifndef AUDIT_NO_JOURNAL
+    if bJournaled
+        bNamed := isJournaled(blockAddr)
+#endif
 
 PRI walkFile(entryIdx, kind, pName, headAddr, auxValue, refLimit) : blockCnt, byteCnt, lastAddr, rewrittenCnt | blockAddr, firstLong, story, bCompare, refAddr, dataStart, dataEnd, dataBytes, fileOffset, nextAddr
 ' Walk a file's chain now from its head through the map now, checking each block read raw against the format and against what the expectation's kind says of it, and its bytes against the runs where the kind describes them.
