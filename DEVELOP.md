@@ -105,13 +105,13 @@ PUB main() | status
 
 | Code | What it means |
 | --- | --- |
-| E_BAD_BLOCKS_REMOVED | It cancelled blocks that were damaged or that no file reached, and removed any file that used one. The filesystem is mounted and usable. |
-| E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT | It is not mounted: no hub lock was free, or the flash chip did not finish in time. |
+| E_BAD_BLOCKS_REMOVED | It cancelled blocks that were damaged or that no file reached, or copies of one block it could not order, and removed any file that used a damaged block. The filesystem is mounted and usable. |
+| E_NO_LOCK_AVAIL, E_FLASH_TIMEOUT | It is not mounted: no hub lock was free, or a flash write did not finish or did not take. |
 | E_NO_HANDLE, E_BAD_HANDLE | It is not mounted: `MAX_FILES_OPEN` is below 1, or `HANDLE_BASE` is not 0 or 1. |
 
 That is why the snippet tests `mounted()` and not `status`: a status that is not SUCCESS can still be a mounted filesystem.
 
-A flash chip that has never been formatted needs no `format()`. Every byte of it is erased, so `mount()` finds no block in use, mounts an empty filesystem and returns SUCCESS. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, and an active block that no file reaches, which writes that block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted. Theory of Operations has the scan: [the initial scan](THEOPSv2.md#m1-initial-scan).
+A flash chip that has never been formatted needs no `format()`. Every byte of it is erased, so `mount()` finds no block in use, mounts an empty filesystem and returns SUCCESS. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, an active block that no file reaches, and all but one of the copies of a block ID that no lifecycle orders, which writes each such block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted. Theory of Operations has the scan: [the initial scan](THEOPSv2.md#m1-initial-scan).
 
 The audit shows what a flash holds and whether it breaks any format rule, and it writes nothing to the flash. The FSCK repairs what `mount()` does not, and keeps every file it can save. Both are described in [Utilities](UTILITIES.md).
 
@@ -222,7 +222,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

@@ -232,7 +232,7 @@ The 34,460-byte image breaks down into three regions:
 | `fsFreeHndlCt` | LONG | 4 B | Count of available handles |
 | `showRTdebug` | LONG | 4 B | Debug output flag |
 | `fsMounted` | LONG | 4 B | Filesystem mounted flag |
-| `fsDeviceFault` | LONG | 4 B | Set after a flash timeout, cleared by `mount()` |
+| `fsDeviceFault` | LONG | 4 B | Set after a flash write that did not finish or did not take, cleared by `mount()` |
 | `fsFlashWaitMs` | LONG | 4 B | Longest flash wait, in milliseconds |
 | `fsFaultCountdown` | LONG | 4 B | Flash fault countdown (off in normal operation) |
 | `fsNameClash` | LONG | 4 B | The file-or-folder outcome of a name search, read under the lock |
@@ -741,7 +741,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

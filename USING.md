@@ -158,7 +158,7 @@ Every cog that has the object can call it. The first `mount()` of the run (or `f
 - **If you need bounded latency, write in chunks.** Each call to `write()` holds the lock separately. A cog that writes 4 KB at a time lets the other cogs in between the chunks, where one 100 KB call would hold them out for the whole of it.
 - **One hub lock, for the life of the run.** The lock is kept from the first `mount()` until reset or power-off. `unmount()` does not return it, and a call another cog makes after it returns E_NOT_MOUNTED. The driver uses exactly one of the P2's 16 hub locks, and `mount()` returns E_NO_LOCK_AVAIL when none is free. A program that lists folders with the folder object takes one more, for its listing table; see [Folders](FOLDERS.md#using-several-cogs).
 - **Stop a cog that uses the file system only between its calls.** Do not `COGSTOP` or `COGINIT` such a cog while it is inside a call: stopping a cog frees the lock it holds, and a call cut off part-way leaves the driver's tables half changed for the next cog that takes the lock.
-- **A device fault is handled as a power loss.** When the flash chip does not finish an erase or program in time, the call that hit it returns E_FLASH_TIMEOUT and the filesystem is left unmounted. The data every open file held and had not yet committed is lost, as at a power cut, in every file and for every cog. Every later call returns E_NOT_MOUNTED until a cog calls `mount()`, which rebuilds the state from the flash. To see what a flash holds after a fault like this, or to repair what `mount()` leaves, run the audit and the FSCK: see [Utilities](UTILITIES.md).
+- **A device fault is handled as a power loss.** When the flash chip does not finish an erase or program in time, or finishes one that did not take, the call that hit it returns E_FLASH_TIMEOUT and the filesystem is left unmounted. The driver reads back every block and every lifecycle write it makes and tries a write that did not take once more, so a call returns E_FLASH_TIMEOUT only after the second try fails: [Device faults](THEOPSv2.md#device-faults-d) has the detail. The data every open file held and had not yet committed is lost, as at a power cut, in every file and for every cog. Every later call returns E_NOT_MOUNTED until a cog calls `mount()`, which rebuilds the state from the flash. To see what a flash holds after a fault like this, or to repair what `mount()` leaves, run the audit and the FSCK: see [Utilities](UTILITIES.md).
 
 These figures were measured on a Parallax P2 Edge Module (#P2-EC) at a 320 MHz system clock. The v2.2.0 driver was built with **pnut-ts** v1.55.13, and the v2.1.0 driver with v1.55.12:
 
@@ -192,7 +192,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

@@ -171,7 +171,7 @@ PUB main() | status
     status := flash.mount()                 ' start up the FLASH filesystem
 ```
 
-On a flash chip that has never been formatted, every byte is erased, so `mount()` finds no block in use and mounts an empty filesystem, and returns SUCCESS. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, and an active block that no file reaches, which writes that block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted. You call `flash.format()` only when you want every file gone: it cancels every block in use and mounts for you.
+On a flash chip that has never been formatted, every byte is erased, so `mount()` finds no block in use and mounts an empty filesystem, and returns SUCCESS. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, an active block that no file reaches, and all but one of the copies of a block ID that no lifecycle orders, which writes each such block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted. You call `flash.format()` only when you want every file gone: it cancels every block in use and mounts for you.
 
 [Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). To see the driver at work first, run Jon McPhalen's interactive demo, **cgsm_flash_file_demo.spin2**, which the zip also holds.
 
@@ -203,7 +203,7 @@ Please Enjoy!
 The driver does not check or handle these. The driver's header lists the last two of them too. The folder object has limits too: see [Known limits](FOLDERS.md#known-limits).
 
 - **Another user of the flash pins.** The driver owns P58 to P61 (the flash's chip select, clock, data in and data out) and does not check whether another cog or object drives them. Keep them to the driver.
-- **Two copies of an ID, at most.** A power loss part-way through moving a block leaves two blocks with one ID, and `mount()` resolves the pair by keeping the newer. It assumes no ID is held by more than two blocks.
+- **Copies of an ID that no lifecycle orders.** A power loss part-way through moving a block leaves two blocks with one ID, and `mount()` resolves the pair by keeping the newer. Two copies with one lifecycle, or three or more, are what damage leaves. `mount()` keeps one by address order, cancels the others and returns E_BAD_BLOCKS_REMOVED, and the copy it cancelled may hold the newer data. [What mount() repairs](THEOPSv2.md#what-mount-repairs) has the rule.
 - **A partial read does not check the CRC.** Every call that loads a whole block checks its CRC, and returns E_BAD_BLOCK on a damaged block without changing the flash. A call that reads only part of a block (a name lookup, a file size, a listing) does not, and the next `mount()` removes a damaged file.
 
 ## How to Contribute
@@ -213,7 +213,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

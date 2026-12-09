@@ -74,12 +74,12 @@ One more rule applies when you touch the test region, the `#ifdef FLASH_FS_INCLU
 
 ### Running the regression tests
 
-The programs compile the shipped **flash_fs.spin2**, with its test region built in: the raw block methods and the controls that sit between `#ifdef FLASH_FS_INCLUDE_TEST` and the end of the file. **tools/run_tests.sh** compiles each program with **pnut-ts** and `-D FLASH_FS_INCLUDE_TEST` (**FlexSpin** takes `-DFLASH_FS_INCLUDE_TEST`), and on the macOS host downloads and runs each one with **pnut-term-ts**, then judges its log. A plain run makes no copy of the driver, and the repository's **flash_fs.spin2** is only ever read; a driver built without the symbol has none of the test region and is the image that ships.
+The programs compile the shipped **flash_fs.spin2**, with its test region built in: the raw block methods and the controls that sit between `#ifdef FLASH_FS_INCLUDE_TEST` and the end of the file. **tools/run_tests.sh** compiles each program with **pnut-ts** and `-D FLASH_FS_INCLUDE_TEST`, and on the macOS host downloads and runs each one with **pnut-term-ts**, then judges its log. A plain run makes no copy of the driver, and the repository's **flash_fs.spin2** is only ever read; a driver built without the symbol has none of the test region and is the image that ships.
 
 **WARNING:** *Before you run a program on a board, know what it does to the flash.*
 
 - **It formats.** Every program starts with `format()`, which cancels every file in the filesystem (blocks `$080` to `$FFF`). The boot image in the first 512 KB sits below the filesystem and is not touched: **RT_full_flash_tests** and **RT_fsck_utility_tests** read the block just below it and check that it did not change. Anything you keep on the board's flash above that is lost, and every run spends erase cycles of the chip. **RT_full_flash_tests** fills the whole filesystem, and the suite as a whole erases a great deal, so use a board you can spare the wear on.
-- **The tools.** **pnut-ts** compiles (the release is certified with v1.55.13). **pnut-term-ts** downloads and runs, in `--headless` mode. Both go on your `PATH`: the runner stops with a message when either is missing, and `--compile-only` needs only **pnut-ts**. **RT_read_circular_compat_tests** also needs the `v1.4.0` tag in your clone.
+- **The tools.** **pnut-ts** compiles (the release is certified with v1.55.13). The suite builds with **pnut-ts** only: the bus instrument in `RegresssionTests/instrument/` uses `LOCKCHK`, which **FlexSpin** does not define. The shipped sources compile with FlexSpin; the test programs do not. **pnut-term-ts** downloads and runs, in `--headless` mode. Both go on your `PATH`: the runner stops with a message when either is missing, and `--compile-only` needs only **pnut-ts**. **RT_read_circular_compat_tests** also needs the `v1.4.0` tag in your clone.
 - **The port.** The runner names none and leaves the choice to **pnut-term-ts**; an exit 1 from it the runner reports as a port problem. With more than one P2 attached, give `--plug DEVICE` on every run (`pnut-term-ts -n` lists the devices). A run through a plug works in `RegresssionTests/build/plug-DEVICE/`, so two runners on two boards never share a session log.
 - **The timeout.** Each program gets 600 seconds by default (`--timeout SECONDS` changes it). **RT_full_flash_tests** took 8 min 55 s (535 s) on a #P2-EC at 320 MHz, so the default leaves it a little over a minute. Raise it if your setup is slower.
 - **The host.** The runner's default is `--run` on macOS and `--compile-only` anywhere else. On another host, add `--run` yourself.
@@ -266,7 +266,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

@@ -41,9 +41,11 @@ The table lists the test programs that call each public method and, for the open
 | PUB serial\_number() : sn\_hi, sn\_lo | mounted, and not mounted | `RT_read_write_tests`, `RT_write_append_tests`, `RT_mount_handle_basics_tests`, `RT_error_paths_tests` | |
 | PUB mount() : status | clean flash | every program | |
 | PUB mount() : status | a bad block, a duplicate ID, a head never activated, out-of-range fields | `RT_power_loss_tests` | status and survivors checked after the repair |
+| PUB mount() : status | two copies of an ID one lifecycle apart (SUCCESS); two copies with one lifecycle and three copies of an ID, each at several address orders (the copy kept by address order, the others cancelled, E\_BAD\_BLOCKS\_REMOVED); the cancel of the older copy refused (resent, then the block erased, then E\_FLASH\_TIMEOUT) | `RT_bad_block_tests` | |
 | PUB mount() : status | no free hub lock, from two cogs, after an unmount from another cog | `RT_mount_state_tests` | |
 | PUB mount() : status | `MAX_FILES_OPEN` below 1, `HANDLE_BASE` of 2 | `RT_single_handle_smoke_tests`, `RT_error_paths_tests` | |
 | PUB can\_mount() : bool | clean flash, bad block, mounted | `RT_mount_state_tests`, `RT_power_loss_tests`, `RT_error_paths_tests` | also called by `RT_full_flash_tests`, `RT_single_handle_smoke_tests`, `RT_performance_baseline`, `RT_read_circular_compat_tests`, `RT_read_write_circular_tests` |
+| PUB can\_mount() : bool | two copies of an ID one lifecycle apart (FALSE, `error()` SUCCESS); two copies with one lifecycle, and three copies (FALSE, `error()` E\_BAD\_BLOCKS\_REMOVED); no block changed | `RT_bad_block_tests` | |
 | PUB mounted() : bool, PUB null() | | `RT_mount_state_tests`, `RT_error_paths_tests` | neither changes `error()` |
 | PUB unmount() : status | no writer, and a writer of each kind open | `RT_read_write_tests`, `RT_mount_handle_basics_tests`, `RT_mount_state_tests`, `RT_error_paths_tests`, `RT_rmw_extended_tests`, `RT_full_flash_tests`, `RT_power_loss_tests` | `RT_mount_state_tests` holds the writer cases |
 | PUB format() : status | | every program that starts from a clean flash | `RT_mount_state_tests` formats while another cog loops on `open()` |
@@ -126,8 +128,10 @@ A program appears where its source calls the method, or calls the audited helper
 | Names of 1 and 127 characters work; empty, NULL and 128-character names are refused by every call that takes a name | `RT_filename_tests` |
 | A name is a file or a folder, never both: every call that creates a name is refused with E\_NOT\_A\_DIR or E\_NOT\_A\_FILE, counting the names of open uncommitted files, and two cogs opening a name and a name under it at once see exactly one succeed | `RT_filename_tests`, `RT_read_write_8cog_tests` |
 | Block states a power cut can leave, planted raw, and the flash timeout injected at each step of a commit; `can_mount()` reports each state and changes no block, and `mount()` repairs exactly what the format page says | `RT_power_loss_tests` |
+| A lifecycle write or a block program that does not take: an activation held back and sent again, a cancel refused and the block erased, a block program held back and the block written to another, and a second refusal that returns E\_FLASH\_TIMEOUT with the old file whole and the failed blocks left inactive | `RT_power_loss_tests`, `RT_bad_block_tests` (the chip's write protection of the top block, and the hook that holds writes back) |
+| A block an open file will replace is not moved: the old head of a "w" file, the last block of an "a" file and the block of an "r+" handle, each named for the next allocation, are left in place and a free block is taken, and a fault at the cancel leaves the new data kept by the next `mount()` | `RT_power_loss_tests`, `RT_error_paths_tests` |
 | `mount()` changes no byte of a good flash: every group of every program ends with the flash checked whole, then unmounted and mounted again, with the full-flash digest as before | every program, through `auditGroupEnd()` |
-| A block damaged while mounted: each call that loads, copies or rewrites it returns E\_BAD\_BLOCK and changes nothing; planted copies of one ID, with their outcome recorded | `RT_bad_block_tests` |
+| A block damaged while mounted: each call that loads, copies or rewrites it returns E\_BAD\_BLOCK and changes nothing; planted copies of one ID, two a generation apart, two with one lifecycle and three, each with the status of `mount()` and `can_mount()` and the copy kept checked | `RT_bad_block_tests` |
 | `abandon()` gives every block the handle wrote back, read from the flash as cancelled, and changes nothing else | `RT_abandon_tests` |
 | A refused call changes no block (`expectNoChange()`) | `RT_error_paths_tests`, `RT_mount_handle_basics_tests`, `RT_filename_tests`, `RT_rename_delete_tests`, `RT_full_flash_tests`, `RT_single_handle_smoke_tests`, `RT_folders_cwd_tests`, `RT_folders_dirhandle_tests`, `RT_folders_api_tests`, `RT_folders_fixes_tests` and `RT_folders_8cog_tests` |
 | The raw methods refuse an address outside the filesystem and send nothing to the flash | `RT_mount_handle_basics_tests` |
@@ -162,7 +166,7 @@ Each program below audits every call it makes that changes the flash, as [Regres
 | `RT_error_paths_tests` | every refused call changes no block |
 | `RT_mount_state_tests` | the flash after each race of cogs holds the winner's file and nothing else |
 | `RT_full_flash_tests` | the full flash is whole, and each route to E\_DRIVE\_FULL changes nothing, or exactly its documented change |
-| `RT_power_loss_tests`, `RT_bad_block_tests` | planted states and damage are reported by `can_mount()` without a change, and repaired by `mount()` exactly as the format page says, no other block changing |
+| `RT_power_loss_tests`, `RT_bad_block_tests` | planted states and damage are reported by `can_mount()` without a change, and repaired by `mount()` exactly as the format page says, no other block changing; a write that does not take leaves exactly the inactive or part-written blocks a failed write leaves, and the old copy active |
 | `RT_abandon_tests` | every block an abandoned write gave back reads cancelled, and the file is as at its last commit |
 | `RT_read_write_8cog_tests` | each cog's files, and the winner of each race, audited at the join of the cogs |
 | `RT_single_handle_smoke_tests` | a driver with no handle changes no byte; with one or more, a written file is whole on the flash |
@@ -178,7 +182,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

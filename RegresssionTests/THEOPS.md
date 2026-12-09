@@ -164,18 +164,20 @@ A block an open handle will replace is pinned: the block a `"w"` or `"a"` commit
 
 ### The rules inside the audit
 
-The header of **RT_audit_utilities.spin2** states eight rules for how blocks written inside an audit are accounted for, and R1 to R8 are its numbering. They are the harness's rules, not the format rules V1 to V12 that the checker applies. Each gives the audit a check that a read-back test has no way to make:
+The header of **RT_audit_utilities.spin2** states ten rules for how blocks written inside an audit are accounted for, and R1 to R10 are its numbering. They are the harness's rules, not the format rules V1 to V12 that the checker applies. Each gives the audit a check that a read-back test has no way to make:
 
 | Rule | What it proves |
 | --- | --- |
 | R1 | a copy written and cancelled inside the audit is accounted for by the proof of its ID |
 | R2 | a block's first copy is programmed for lifecycle 011, and each rewrite moves the copy one step on round the ring 011, 101, 110 and cancels the copy before it |
-| R3 | a move inside the audit is counted, and the count must equal the moves the test declares; a new head's steps from 011 are counted apart, and only `expectHeadMoved()` declares them |
+| R3 | a move inside the audit is counted: at least the moves `expectMoved()` declares, and at most the bound of `expectMovedUpTo()` plus the allocations recorded; a new head's steps from 011 are counted apart, and `expectHeadMoved()` or an allocation recorded excuses them |
 | R4 | an old copy that a move took again, in a trimming close, is proved byte by byte |
-| R5 | a head that a `rename()` took is proved from the exact copy the move left |
-| R6 | a block of the begin that is moved twice stays under the bound a test declares |
+| R5 | a head that a `rename()`, a replacement or a trim wrote at the block of the old head is proved from the exact copy the move left |
+| R6 | a block of the begin that is moved two or three times stays within the bound a test declares, each moved copy proved by its payload |
 | R7 | with a writer open, `expectNoChange()` means no block differs, a head copy or a body block included |
 | R8 | a fork of the begin that `abandon()` cancels is proved cancelled, every block of it, every byte |
+| R9 | a move whose copy the same call then cancels by its ID, in a replacement, a remove or a trim, is proved a moved copy by its block CRC |
+| R10 | a head or block written from the moved copy of the block it replaces, the move having taken the block before the call read it, is proved from that exact copy |
 
 A commit or a rewrite always stands one lifecycle on from the copy it replaces, because that copy is pinned while its handle holds the lifecycle (see [Allocations and moves](#allocations-and-moves)). A copy that stands no step on is one step short of its one copy, and R3 counts it as two moves.
 
@@ -198,6 +200,8 @@ The states the API cannot make are audited with two more begins:
 - A call made over a damaged block is audited as any other, with one `expectDamaged()` for each violation the damage shows. The call must leave them in place, and a block that did not change is proved so in every byte, by a CRC of all 4,096 bytes kept at the begin, since the checker's comparison cannot see a byte written in a block whose CRC fails before and after.
 
 A fault inside a call can also leave a block inactive: programmed whole and never activated, or part written, its CRC matching no lifecycle. Such a block is free and breaks no rule, but it changed, so the test declares it by its address. `expectLeftover()` declares a whole block and names the active block it copies: the block that holds its ID now, whose next lifecycle its CRC was computed with. `AUDIT_LEFTOVER_NONE` says no block holds its ID. `expectPartWritten()` declares a part-written block by its class alone. Each declaration accounts for its one block only when the call left it there, the block was free at the begin, and it is now of the class declared.
+
+`format()` keeps an inactive block, so a flash can hold an earlier writer's first block as a leftover, and block IDs are handed out again from the lowest after a format. A leftover's NextID can then name a block that the state under test leaves unreached, and the checker marks that block a body of the leftover's fork where a V7 was expected. `settleStaleForks()` takes such a V7 as that fork's body only when the snapshot already held the leftover and every block on the way to the body as it is now. A block the state changed after the snapshot settles nothing.
 
 ### Read back, last
 
@@ -333,6 +337,15 @@ Six more steps audit a new file whose head stands one lifecycle on from 011. A m
 
 The two steps that hold writes use `TEST_holdWrites()`, which the v2.2.0 driver lacks, and are left out of that build.
 
+Further steps prove the rules for a move that the driver's own pick makes. Each passes the state the driver leaves and must fail a copy that differs from it:
+
+| Step | The state | Fails when |
+| --- | --- | --- |
+| a block moved twice, then three times (R6) | a base block moved by two or three allocations the test names; three moves bring it back to the lifecycle of the begin | the bound is one short, the three moves are declared by `expectMoved(3)` with no bound, or the copy is planted with one data byte flipped and a valid CRC |
+| a replacement whose commit cancels a moved copy (R9) | a "w+" replacement whose head allocation moves a body block of the file it replaces | no move is declared, or the cancelled copy has one bit of its stored CRC or of a data byte cleared, or a second cancelled copy is beside it |
+| a head written from a moved copy (R10) | a "w+" replacement whose growth moves the old head before the commit reads it | the cancelled moved copy has one bit of its stored CRC cleared |
+| a head written at the old head's block (R5) | a trim replayed raw whose pick took the old head | the head's copy differs in one byte |
+
 Nine more steps test the journal. Each declares `expectNoChange()` or the exact operation and must fail:
 
 | Step | What it does to the flash | Fails on |
@@ -446,13 +459,13 @@ The suite certifies the flash against the rules of [Checking a flash](../THEOPSv
 
 - **One cog audits at a time, and one cog owns the journal.** A program with several cogs audits at the join of the cogs, so the outcome of a race is proved but the interleavings between joins are not. Only the owner cog uses the journal, and the journal holds cog 7 and a hub lock, which is why the two programs above do not use it.
 
-- **Moves are counted round a ring of three.** A block moved more than once in one audit leaves a lifecycle that tells its moves only modulo three, so for more than three unnamed allocations one block's count can fall short of its moves, though its bytes are proved. Three moves of one block return it to the lifecycle of the begin, and no expectation accepts that, so the audit fails rather than passing in error. A first block with no body block on the flash is not marked a fork by the checker, and once cancelled its bytes are not compared.
+- **Moves are counted round a ring of three.** A block moved more than once in one audit leaves a lifecycle that tells its moves only modulo three, so for more than three unnamed allocations one block's count can fall short of its moves, though its bytes are proved. Three moves of one block return it to the lifecycle of the begin. Under a bound of three or more the audit counts that as three moves, and it cannot tell them from one move that did not advance the lifecycle, so the fault tests and the driver mutants of the lifecycle lines are the check on that. Under a smaller bound, or none, the audit fails the copy. A first block with no body block on the flash is not marked a fork by the checker, and once cancelled its bytes are not compared.
 
 - **The pattern repeats every 65,536 bytes.** `patternByte()` mixes in the offset divided by 256 and takes the low byte, so bytes displaced by a multiple of 65,536 read the same. A shift of that size in the driver would pass the data check, though the blocks, links and lengths of the file would fail it.
 
 - **A power cut is simulated.** The leftovers of a power cut are planted raw, and a flash timeout is injected at each step of a commit, but no test cuts the power.
 
-- **One board, one flash.** The suite has been run on one board and one flash, a #P2-EC at 320 MHz with a W25Q128JV, with images built by **pnut-ts**. A **FlexSpin** build of the driver, the utilities and the folder object compiles, but the suite has not been run from FlexSpin images.
+- **One board, one flash.** The suite has been run on one board and one flash, a #P2-EC at 320 MHz with a W25Q128JV, with images built by **pnut-ts**. A **FlexSpin** build of the driver, the utilities and the folder object compiles, but the suite does not: the bus instrument uses `LOCKCHK`, a pnut built-in that FlexSpin does not define, so the test programs build with **pnut-ts** only.
 
 - **Capacity.** An audit holds 20 expectations, 128 data runs and 32 recorded violations, and shows the first 24 findings. More expectations, runs or violations than that fail the audit, so none is dropped silently, and the findings past 24 are counted but not shown.
 
@@ -463,7 +476,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

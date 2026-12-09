@@ -160,7 +160,7 @@ The datasheet also gives maximum times, and a block write that meets them is muc
 | Typical (tSE 45 ms, tPP 0.4 ms) | 45 ms | 6.4 ms | 51.4 ms | 79.7 KB/s |
 | Maximum (tSE 400 ms, tPP 3 ms) | 400 ms | 48 ms | 448 ms | 9.1 KB/s |
 
-The driver bounds each wait at 1 second and reports `E_FLASH_TIMEOUT` past it ([Theory of Operations](../THEOPSv2.md)), so a chip within the datasheet never trips it.
+The driver bounds each wait at 1 second and reports `E_FLASH_TIMEOUT` past it ([Theory of Operations](../THEOPSv2.md#device-faults-d)), so a chip within the datasheet never trips it on a wait. The same code reports a write that the driver reads back and finds did not take.
 
 On top of that, each block pays for the SPI transfers (command bytes, 16 pages of 256 bytes, status polls) and for the Spin2 that moves the caller's bytes into the block buffer:
 
@@ -534,7 +534,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

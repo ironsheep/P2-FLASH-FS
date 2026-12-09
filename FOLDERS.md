@@ -161,7 +161,7 @@ PRI showError(pCaller, errorCode)
     debug("Error in ", zstr_(pCaller), ": ", zstr_(flash.string_for_error(errorCode)))
 ```
 
-With `FORMAT_FIRST` at FALSE the program keeps your files from one run to the next. On an erased flash, `mount()` finds no block in use and returns SUCCESS with no files, so a new flash needs no `format()`. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, and an active block that no file reaches, which writes that block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted, which is why the program tests `flash.mounted()` and not the status. Call `format()` when you want every file gone: it cancels every block in use, leaves the flash outside the filesystem's blocks (the boot image) alone, and mounts for you.
+With `FORMAT_FIRST` at FALSE the program keeps your files from one run to the next. On an erased flash, `mount()` finds no block in use and returns SUCCESS with no files, so a new flash needs no `format()`. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, an active block that no file reaches, and all but one of the copies of a block ID that no lifecycle orders, which writes each such block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted, which is why the program tests `flash.mounted()` and not the status. Call `format()` when you want every file gone: it cancels every block in use, leaves the flash outside the filesystem's blocks (the boot image) alone, and mounts for you.
 
 To list a folder, open it, read entries until `readDirectoryHandle()` returns 0, and close it. A subfolder is a single entry, listed once however many files lie in it. A return of 0 means either the end of the folder or a failure, and `error()` tells which:
 
@@ -453,7 +453,7 @@ Every code is the driver's: the object defines the names its calls return, as th
 | E_NOT_MOUNTED | A call that needs the flash was made while the driver is not mounted |
 | E_BAD_FILE_LENGTH | A length of zero or less: `create_file()`'s `byte_count`, or `open_circular()`'s `max_file_length` |
 | E_BAD_FILENAME | A null pointer, a path that resolves to over 127 characters, or, in a file call, a path that names a folder |
-| E_FLASH_TIMEOUT | The flash chip did not finish an erase or program in time, and the driver is left unmounted |
+| E_FLASH_TIMEOUT | A flash erase or program did not finish in time, or did not take, and the driver is left unmounted |
 | E_NOT_A_DIR | A folder of the name is a file. `changeDirectory()` returns it for a name that is a file, and a read of a name below a file returns it |
 | E_NOT_A_FILE | The name is a folder. A read of a name that is a folder returns it |
 | E_BAD_BLOCK | A block of the file fails its CRC check and nothing was changed, as `rename()` and `copyFile()` can return it |
@@ -488,7 +488,7 @@ The old names, the error names, the methods that are not provided and what now r
 - **A handle race is the program's.** See [Using several cogs](#using-several-cogs); it holds for listing handles too.
 - **A cog stopped part-way through a call.** The rule is under [Using several cogs](#using-several-cogs).
 - **A listing across a format or a mount.** A format or a mount through the driver while a listing is open leaves that listing reading the new flash, as it reads files another cog writes while it is open.
-- **`seek()` on "r+" and "w+".** It can rewrite a modified block first. If the flash has no free block or the chip times out, it returns E_DRIVE_FULL or E_FLASH_TIMEOUT, and the position stays where it was.
+- **`seek()` on "r+" and "w+".** It can rewrite a modified block first. If the flash has no free block, or a write does not finish or does not take, it returns E_DRIVE_FULL or E_FLASH_TIMEOUT, and the position stays where it was.
 - **A stored name is at most 127 characters.** A deep folder tree leaves less room for the file name, and a path that resolves longer is refused with E_BAD_FILENAME.
 
 ## How to Contribute
@@ -498,7 +498,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

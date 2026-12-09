@@ -34,7 +34,7 @@ On this Page:
 - [Names and folders [N]](#names-and-folders-n) - a name is a file or a folder, never both, and how a new name is checked
   - [How the folder object maps onto this](#how-the-folder-object-maps-onto-this) - a path becomes one stored name
 - [Locking: how cogs share the filesystem [K]](#locking-how-cogs-share-the-filesystem-k) - one hub lock, held for each call
-- [Device faults [D]](#device-faults-d) - a flash chip that does not finish in time
+- [Device faults [D]](#device-faults-d) - a flash write that does not finish, or does not take
 - [Damaged blocks [C]](#damaged-blocks-c) - the CRC checked each time a block is loaded
 - [Checking a flash [V]](#checking-a-flash-v) - the on-flash format as rules V1 to V12 that a program can check
   - [Raw access](#raw-access) - the four methods that read and write a block straight on the flash
@@ -91,14 +91,14 @@ A file is a chain of 4 KB blocks. Each block has an ID, a number that says which
 
 A flash write can only turn 1 bits into 0 bits, and only an erase of a whole block turns them back. So the driver never changes a block in place. To change a block it:
 
-1. writes the new copy into a free block with its life-cycle bits still erased (inactive), so the copy is not yet part of the filesystem. Its CRC is already computed for the life cycle it will have once active;
-2. activates the copy with one more write of its first byte, which clears one life-cycle bit. That one write is the commit;
-3. cancels the old copy by clearing its life-cycle bits.
+1. writes the new copy into a free block with its life-cycle bits still erased (inactive), so the copy is not yet part of the filesystem. Its CRC is already computed for the life cycle it will have once active. The driver then reads the copy back and checks it. A copy that did not take stays inactive and free, and the driver writes it again to another block;
+2. activates the copy with one more write of its first byte, which clears one life-cycle bit. That one write is the commit. The driver reads the byte back, and sends the write once more if it did not take;
+3. cancels the old copy by clearing its life-cycle bits, and reads that byte back too.
 
 A power cut can fall between any two of these, and every case is one that mount() resolves:
 
 - **Before the activation**, the new copy is an inactive block, which is free, and the old copy is the block. The file is as it was.
-- **Between the activation and the cancel**, two active blocks hold one ID. mount() keeps the one that is later in the life-cycle ring and cancels the other, and returns `SUCCESS`.
+- **Between the activation and the cancel**, two active blocks hold one ID, one life-cycle step apart. mount() keeps the one that is later in the life-cycle ring and cancels the other, and returns `SUCCESS`. No call of this version leaves two copies with one life cycle: damage does, and [What mount() repairs](#what-mount-repairs) says what mount() does with them.
 - **In a write of several blocks**, a new file or an append, only the first block of the chain is activated last. Until then its body blocks are active but hang from a head that no file reaches. mount() cancels them as unreached and returns `E_BAD_BLOCKS_REMOVED`; the file the write was to replace is whole. A program that sees that code after a power cut has lost only the uncommitted write.
 
 A block is never half visible: it is either not part of the filesystem (inactive, or cancelled) or whole and active. After any cut the chain of each file is whole, as it was or as it will be. The one place a cut shows in the data is "r+", where each block rewrite is a commit by itself: a record that runs across two blocks can be cut between them, with the new bytes in the first block and the old in the second.
@@ -150,7 +150,7 @@ The LifeCycle 3-bit field describes the state of the block as inactive, canceled
 - Active block values follow the single-zero ring counter state sequence: 011..101..110..repeat
 - Of two blocks with identical IDs, the valid block is the one whose state comes later in that ring. The order is a ring, not a numeric one: 011 is later than 110.
  (Which allows for make-before-break block replacement that can be recovered after unexpected power loss)
-- To cancel a block the driver clears all three life-cycle bits (it writes 000). Any value with two or more zeroes reads as canceled, and the block is then free again.
+- To cancel a block the driver clears all three life-cycle bits (it writes 000). Any value with two or more zeroes reads as canceled, and the block is then free again. The driver reads the byte back after every activation and every cancel. A write that did not take is sent once more. A cancel that still has not taken erases the block, which frees it as a cancel does. An activation that still has not taken is a device fault (see [Device faults [D]](#device-faults-d)).
 
 This is an overview of the possible values of the three bits:
 
@@ -162,9 +162,9 @@ This is an overview of the possible values of the three bits:
 
 **NOTE1:** *A life cycle field transitions from Inactive/formatted (no zero bits) to Active (1 zero bit) to canceled (2 or more 0 bits).*
 
-**NOTE2:** *When blocks are duplicated with the intent of the newer replacing the older then the active life cycle value transitions from 3 (011) -> 5 (101) -> 6 (110) -> 3 (011) -> ... forever. A rewritten or moved block takes the next value of the block it replaces; a new file's blocks start at 3 (011). There is one exception: the first block that "w" or "a" commits over a file that exists takes the next value of the old block as it was when the file was opened or last flushed. If that old block was moved in between, the two copies carry one value until the commit cancels the old one (rule V4 below says which copy a mount() keeps after a power loss there).*
+**NOTE2:** *When blocks are duplicated with the intent of the newer replacing the older then the active life cycle value transitions from 3 (011) -> 5 (101) -> 6 (110) -> 3 (011) -> ... forever. A rewritten or moved block takes the next value of the block it replaces; a new file's blocks start at 3 (011). There is one exception: the first block that "w" or "a" commits over a file that exists takes the next value of the old block as it was when the file was opened or last flushed. The old block is not moved while the handle holds that value (see [Locating a next block to allocate to a file [L]](#locating-a-next-block-to-allocate-to-a-file-l)), so the new copy is always one step after the block it replaces. A rewrite in "r+" or "w+" takes its value from the block loaded into the handle's buffer, and that block is held in place the same way.*
 
-This is how we determine age of two blocks with identical Block IDs but the life-cycle bits are different. When we find these we want to finish the transaction by cancelling the older of the two blocks having these matching IDs. The driver assumes no ID is held by more than two blocks.
+This is how we determine age of two blocks with identical Block IDs but the life-cycle bits are different. When we find these we want to finish the transaction by cancelling the older of the two blocks having these matching IDs. The ring cannot order two blocks that hold one value, or three or more blocks of one ID. [The Mount Process [M]](#the-mount-process-m) says what mount() does with them.
 
 | newer block | older block | note
 | --- | --- | --- |
@@ -466,7 +466,9 @@ The first step in the mount process reads the first byte of every block. A block
 
 A block that fails either check is "canceled" and stays free, which also keeps later mounts from checking its CRC again. A CRC can match a block whose fields no block this driver writes would hold, so the range check is what keeps a damaged block's IDs from indexing past the tables.
 
-For a good block, the block is marked `B_HEAD` when it is a head block and `B_TEMP` when it is a body block, and its ID is marked in use. If the ID is already in use by another good block, there is a duplicate: the block with the higher priority (the newer lifecycle value) is kept while the block with the lower priority is "canceled". In actuality, there should only ever be one occurrence of this. A 2nd case should never be found. This one occurrence would be due to a power failure occurring after the block with the higher priority was written but before the block with the lower priority could be canceled. The driver assumes no ID is held by more than two blocks.
+For a good block, the block is marked `B_HEAD` when it is a head block and `B_TEMP` when it is a body block, and its ID is marked in use. If the ID is already in use by another good block, there is a duplicate. mount() takes the copies in address order: the first is kept, and a later copy replaces it only when the lifecycle ring names the later copy newer. Every copy not kept is "canceled".
+
+The case a power failure leaves is two copies one life-cycle step apart: the failure came after the block with the higher priority was activated but before the block with the lower priority could be canceled. mount() keeps the newer and cancels the older, and that is the whole of the repair. No call of this version leaves any other state of duplicates. Two copies with one lifecycle value, or three or more copies of one ID, are what damage leaves (or a flash an earlier version wrote), and the ring cannot order them: which copy is kept is decided by the addresses, so the copy that is cancelled may be the one that held the newer data. mount() reports them for that reason (see [M3](#m3-cancelling-bad-blocks-and-blocks-no-file-reaches)).
 
 This step in the mount process effectively finishes the work that didn't complete due to a power failure.
 
@@ -482,15 +484,16 @@ The end product of this search is that all file locations are now known in addit
 
 The final pass clears the blocks still marked `B_TEMP`, the active blocks no file reaches, by canceling each of them, which marks each as free. The body blocks written for a file whose head was never activated are such blocks.
 
-mount() returns `E_BAD_BLOCKS_REMOVED` when it cancelled any block of these three kinds:
+mount() returns `E_BAD_BLOCKS_REMOVED` when it cancelled any block of these four kinds:
 
 - a block whose CRC did not match, which is a block that aged or was damaged,
-- a block with an out-of-range field, and
+- a block with an out-of-range field,
+- a copy of a block ID that the lifecycle ring cannot order against another copy: two copies with one lifecycle value, or a third or later copy of an ID. One copy is kept as [M1](#m1-initial-scan) says, and the others are cancelled, and
 - a block no file reaches. Aging can leave one, and so can a power cut in the middle of a write: the write's body blocks are on the flash, and its head was never activated. A power cut that leaves such blocks is a normal case, and the file the write was to replace is whole.
 
-The code says that mount() cancelled blocks. The first two kinds can remove a file, and an unreached block removes none, so an application reads the code to tell when files may have been lost. A duplicate ID alone, which a power loss during a block move leaves, is resolved with no status: mount() returns `SUCCESS`. The [Utilities](UTILITIES.md) page shows how to see what a flash holds after the code.
+The code says that mount() cancelled blocks. The first three kinds can remove data or a file, and an unreached block removes none, so an application reads the code to tell when files may have been lost. Two copies one life-cycle step apart, which a power loss during a block move leaves, are resolved with no status: mount() returns `SUCCESS`. The [Utilities](UTILITIES.md) page shows how to see what a flash holds after the code.
 
-can_mount() makes the same reads and the same checks without changing any block. It answers `TRUE` when mount() would change no block, and `FALSE` with `E_BAD_BLOCKS_REMOVED` for a bad block or an unreached one. A duplicate ID alone gives `FALSE` with error() `SUCCESS`: a mount would resolve it. A filesystem that is already mounted would not change, so can_mount() answers `TRUE`. When the check cannot be made, can_mount() answers `FALSE` and error() holds the reason: `E_NO_HANDLE` or `E_BAD_HANDLE` for a driver built with a `MAX_FILES_OPEN` below 1 or a `HANDLE_BASE` other than 0 or 1 (even when mounted), `E_NO_LOCK_AVAIL` when no hub lock was free, and `E_FLASH_TIMEOUT` when the chip was still busy.
+can_mount() makes the same reads and the same checks without changing any block. It answers `TRUE` when mount() would change no block, and `FALSE` with `E_BAD_BLOCKS_REMOVED` for a bad block, copies the ring cannot order, or an unreached block. Two copies one life-cycle step apart give `FALSE` with error() `SUCCESS`: a mount would resolve them. A filesystem that is already mounted would not change, so can_mount() answers `TRUE`. When the check cannot be made, can_mount() answers `FALSE` and error() holds the reason: `E_NO_HANDLE` or `E_BAD_HANDLE` for a driver built with a `MAX_FILES_OPEN` below 1 or a `HANDLE_BASE` other than 0 or 1 (even when mounted), `E_NO_LOCK_AVAIL` when no hub lock was free, and `E_FLASH_TIMEOUT` when the chip was still busy.
 
 A mount builds the tables from the flash and frees every handle. A filesystem that is already mounted is left as it is: mount() returns `SUCCESS` and the open files stay open.
 
@@ -498,8 +501,10 @@ A mount builds the tables from the flash and frees every handle. A filesystem th
 
 Our wear leveling is accomplished by two mechanisms:
 
-1. The first is by how we choose a block to be allocated. We randomly pick a block from within the entire flash filesystem space, skipping blocks that are `B_TEMP` (taken by a writer and not yet activated, so never moved). The pick is made first; the free blocks are counted only as far as the pick needs.
-2. The 2nd mechanism then ensures the leveling. A block whose content never changes, a file written once, would otherwise never see an erase while the free blocks around it wore out. Because the random pick can land on such a block, its content moves and the new content takes its place. Once the new location is randomly determined then if the block is already in use (`B_HEAD` or `B_BODY`) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value and is activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves. The block to be moved is read whole and its CRC checked first. A block that fails is never copied: it stays where it is, the free block chosen for its copy takes the new content instead, and the next mount() removes the file that holds it (see [Damaged blocks [C]](#damaged-blocks-c)).
+1. The first is by how we choose a block to be allocated. We randomly pick a block from within the entire flash filesystem space, skipping blocks that are `B_TEMP` (taken by a writer and not yet activated, so never moved) and blocks an open file has pinned (see below). The pick is made first; the free blocks are counted only as far as the pick needs.
+2. The 2nd mechanism then ensures the leveling. A block whose content never changes, a file written once, would otherwise never see an erase while the free blocks around it wore out. Because the random pick can land on such a block, its content moves and the new content takes its place. Once the new location is randomly determined then if the block is already in use (`B_HEAD` or `B_BODY`) we relocate the contents of this block to another randomly picked open location and continue to place our new content in this first random location. The copy takes the next life-cycle value. It is read back and checked before it is activated, and a copy that did not take is left free and written to another free block instead. The copy is then activated at once, so it supersedes the original, and then the original is cancelled: a power loss between the two leaves a duplicate ID that mount() resolves. The block to be moved is read whole and its CRC checked first. A block that fails is never copied: it stays where it is, the free block chosen for its copy takes the new content instead, and the next mount() removes the file that holds it (see [Damaged blocks [C]](#damaged-blocks-c)).
+
+**Pinned blocks.** A handle opened with "w" or "a" on a file that exists holds the life-cycle value its commit will give the first block of its chain: the next value of the block the commit replaces. A handle opened with "r+" or "w+" holds the same for the block in its buffer, which its next rewrite replaces. A move of such a block would give its copy that value too, and two active copies with one value cannot be ordered. So the pick passes over a block a handle holds in this way, as it passes over a `B_TEMP` block. The pin of a "w" or "a" handle ends once its commit has activated the new copy and cancelled the old one, and that of an "r+" or "w+" handle ends when its buffer holds another block. A free block is never pinned, and a move needs a free block, so a pin refuses no allocation that could be made without it.
 
 A block that is picked and is free is taken at once when no spare block is asked for. A block written when a next block must follow it asks for one spare free block, so the block after it can be written. The spare is not held for the handle: another call can take it first, and the close() of a file whose last block then finds none is described under sequential writing. When too few blocks are free the result is `E_DRIVE_FULL` and no table and no block is changed.
 
@@ -551,7 +556,12 @@ The tables, the handle arrays and the block buffers are in DAT, shared by every 
 
 ## Device faults [D]
 
-A flash erase or program that the chip does not finish within the bound (1 second, set against the datasheet's 400 ms maximum for a 4 KB erase and 3 ms for a page program) is a device fault, as is a request to program a block outside the filesystem. The call that finds it returns `E_FLASH_TIMEOUT`, and the filesystem is left unmounted: every handle is freed with no commit, and every later call returns `E_NOT_MOUNTED` until mount() or format() is called. Nothing already written is undone, so the flash is as a power loss at that step would leave it, and the next mount() recovers it: it keeps the older or the newer of two copies, and cancels blocks no file reaches. Data a handle held that had not been written to the flash is lost, in every open file. mount() waits for the chip to finish any erase or program a failed wait left running before it reads a block.
+A flash erase or program that the chip does not finish within the bound (1 second, set against the datasheet's 400 ms maximum for a 4 KB erase and 3 ms for a page program) is a device fault, and so is one that it finishes without taking, as is a request to program a block outside the filesystem. The chip reports no failure of a program, so the driver reads back what it wrote and checks it:
+
+- **A lifecycle write**, an activation or a cancel, is read back, and one that did not take is sent once more. An activation that still has not taken is a device fault, with the old copy still active, so the file is whole. A cancel that still has not taken erases the block, and is a device fault only if the block does not then read as erased.
+- **A block**, the 4,096 bytes of a new copy, is read back whole and checked against its CRC before it is activated. A block that did not take is left inactive and free, never activated, and the driver writes the block again to another free block. A second block that does not take, or no other free block, is a device fault, and the call returns `E_FLASH_TIMEOUT`, not `E_DRIVE_FULL`: the call had a block and the chip failed it.
+
+The call that finds a device fault returns `E_FLASH_TIMEOUT`, and the filesystem is left unmounted: every handle is freed with no commit, and every later call returns `E_NOT_MOUNTED` until mount() or format() is called. Nothing already written is undone, so the flash is as a power loss at that step would leave it, and the next mount() recovers it: it keeps the older or the newer of two copies, and cancels blocks no file reaches. Data a handle held that had not been written to the flash is lost, in every open file. mount() waits for the chip to finish any erase or program a failed wait left running before it reads a block.
 
 ## Damaged blocks [C]
 
@@ -624,6 +634,8 @@ The body blocks of v1.4 and v2 are the same. Their head blocks differ in the lon
 
 A head block is v1.4 when its long at `$004` equals the 32-bit filename CRC of its name; otherwise it is v2. This is the test the driver makes in `find_name()`, `head_data_start()` and `block_fields_in_range()`. The name is the bytes from `$008` up to the first zero byte. A head with no zero byte in `$008..$087` has no name: it is not v1.4, its data offset is read as in a v2 head, and it breaks V10. The filler after the name is not part of the name, and a checker does not read it. The v1.4 driver also made a head block out of a body block when it trimmed a circular file, and it wrote that head in the same v1.4 format.
 
+rename() writes the new head in the v2 format. A head that was v1.4 comes out with the filename CRC of the new name and a data offset of 0, since the long at `$004` of a v1.4 head holds no data offset. A v2 head keeps the data offset it had, so a trimmed circular file is still trimmed after a rename.
+
 ### The length of a file
 
 A file's bytes are the data of its chain, in chain order, less its data offset:
@@ -644,7 +656,7 @@ So the length is the sum of what each block gives, less `d`. Every file the driv
 | Active | 011, 101 or 110 | checked by V1 to V7 | no |
 | Cancelled | 000, 001, 010 or 100 | anything | yes |
 
-The driver programs a block's 16 pages in order, and the CRC is in the last page, so a program cut short by a power loss or a flash fault leaves an inactive block whose CRC matches nothing. A block whose first long reads `$FFFF_FFFF` but which holds any other byte is inactive too. mount() reads only the first byte of an inactive or cancelled block and treats it as free, format() leaves it as it is, and the next program of the block erases it first. A free block is never a violation.
+The driver programs a block's 16 pages in order, and the CRC is in the last page, so a program cut short by a power loss or a flash fault leaves an inactive block whose CRC matches nothing. So does a block the driver reads back and finds not taken, which it frees and writes again to another block. A block whose first long reads `$FFFF_FFFF` but which holds any other byte is inactive too. mount() reads only the first byte of an inactive or cancelled block and treats it as free, format() leaves it as it is, and the next program of the block erases it first. A free block is never a violation.
 
 An active block that breaks V1 or V2 is a bad block. A checker reports it, and from then on treats it as mount() does, as if it were cancelled: it holds no ID, and no chain reaches it.
 
@@ -664,7 +676,7 @@ Besides free blocks, a flash the driver wrote holds files. It can also hold the 
 
 A fork is legal while its writer is open. With no writer open it is what a power loss or a flash fault left in the middle of a write, or of create_file(), which also writes its head inactive and activates it last. mount() cancels its body blocks as blocks no file reaches. That loses no committed data: nothing in the fork was ever committed, and a file it was to replace is still whole. A checker can tell the two cases apart only when it is told which files are open for writing.
 
-**An inactive leftover** is an inactive, whole block that is not a fork: every block its NextID leads to is on a file's chain, or there is none. A power loss or a flash fault between a block's program and its activation leaves one, programmed for the lifecycle it was to take, in a block move, a rewrite, a rename, a trim, or the commit of a file. The commit of a "w+" file also leaves its earlier inactive head copy when it is cut after the new head is activated. A leftover is free.
+**An inactive leftover** is an inactive, whole block that is not a fork: every block its NextID leads to is on a file's chain, or there is none. A power loss or a flash fault between a block's program and its activation leaves one, and so does an activation that did not take. It is programmed for the lifecycle it was to take, in a block move, a rewrite, a rename, a trim, or the commit of a file. The commit of a "w+" file also leaves its earlier inactive head copy when it is cut after the new head is activated. A leftover is free.
 
 **Two active copies one generation apart** are what a power loss or a flash fault leaves between the activation of a new copy and the cancel of the old one, in a rewrite, a block move, a rename, a trim or the commit of a "w", "a" or "w+" file. This is V3: mount() keeps the copy the lifecycle ring names newer (the table under [File System Block Types](#file-system-block-types-and-formats-of-these-blocks)) and cancels the other.
 
@@ -677,7 +689,7 @@ A checker applies the rules in this order: V1 and V2 to each active block, then 
 | V1 | Every active block's fields are in range: its ThisID is 0 to `BLOCKS - 1`; a block with a next block has a NextID of 0 to `BLOCKS - 1` and, when it is a v2 head, a data offset of at most 4,088; a last block's EndPtr is at least its data start (`$088` in a head, `$004` in a body) plus its data offset, and at most `$FFC`. | The first long of a block is built only by `create_file()`, `write_block()`, `wr_bytes_no_locks()`, `froncate_file()` and the open calls, with IDs that `next_available_block_id()` hands out. mount() makes the same test in `block_fields_in_range()`. |
 | V2 | Every active block's long at `$FFC` equals its block CRC, computed with its lifecycle as read. | `flash_program_block()` computes the CRC with the lifecycle that `flash_activate_block()` then sets. |
 | V3 | No block ID is held by two active blocks with different lifecycles. Where one is, the copy the lifecycle ring names newer is the block of that ID for every rule after this one. | Every call that makes a new copy of a block activates it and cancels the old copy before it returns: `rewrite_block()`, the move in `next_block_address()`, `rename()`, `froncate_file()`, `close_no_lock()` and `commit_new_chain()`. |
-| V4 | No block ID is held by two active blocks with one lifecycle, or by three or more. Where one is, the block of that ID is the copy mount() keeps: taking the copies in address order, the first is kept, and a later copy replaces it only when the ring names it newer. | The same calls: none leaves more than one active copy of an ID. A power loss can leave two with one lifecycle when the block a rewrite or commit replaces was moved while its file was open. |
+| V4 | No block ID is held by two active blocks with one lifecycle, or by three or more. Where one is, the block of that ID is the copy mount() keeps: taking the copies in address order, the first is kept, and a later copy replaces it only when the ring names it newer. | The same calls: none leaves more than one active copy of an ID, and none gives a copy the lifecycle of the block beside it, because a block an open file will replace is not moved (see [Locating a next block to allocate to a file [L]](#locating-a-next-block-to-allocate-to-a-file-l)). No call, and no power loss during one, leaves a flash that breaks V4: damage does, and so can a flash an earlier version wrote. |
 | V5 | Every chain from a head reaches a last block with at most `BLOCKS` blocks in it, and each NextID on the way names an ID whose active block is a body block. So a chain never names a missing ID, never reaches a head, and never comes back to a block it has passed. | Each NextID is a new ID, taken from `next_available_block_id()` for the block written after it (`write_block()`, `create_file()`, `wr_bytes_no_locks()`). mount() traces each chain in `trace_file_set_flags()`. |
 | V6 | No body block is on the chains of two heads. | Each body block takes a new ID, and only the block written before it names that ID; a copy keeps the ID of the block it replaces. |
 | V7 | Every active block is a head, a block on a head's chain, or a body block of an uncommitted fork whose writer is open. | close() and flush() activate a fork only after its last block is written, and `cancel_uncommitted()` cancels what a writer gives up. |
@@ -697,7 +709,7 @@ Each row is for a flash that breaks that one rule.
 | --- | --- | --- |
 | V1, V2 | cancels the block, and a file that used it is then removed under V5 or V7; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
 | V3 | cancels the older copy; `SUCCESS` | `FALSE`, error() `SUCCESS` |
-| V4 | keeps the copy named under V4 and cancels the others; `SUCCESS`. The copy kept is decided by the addresses, not by which was written last | `FALSE`, error() `SUCCESS` |
+| V4 | keeps the copy named under V4 and cancels the others; `E_BAD_BLOCKS_REMOVED`, since the copy cancelled may hold the newer data. The copy kept is decided by the addresses, not by which was written last | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
 | V5 | removes the file: cancels its head and every block its chain reached; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
 | V6 | nothing: both heads and the shared block stay active, and each file is still found by name; `SUCCESS`. Only a checker reports it | `TRUE`, error() `SUCCESS` |
 | V7 | cancels the block; `E_BAD_BLOCKS_REMOVED` | `FALSE`, error() `E_BAD_BLOCKS_REMOVED` |
@@ -717,7 +729,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

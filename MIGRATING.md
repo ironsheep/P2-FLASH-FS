@@ -13,6 +13,7 @@ Coming from the dual SD/flash driver? Its flash half is served by **flash_fs_fol
 
 On this Page:
 
+- [Migration from v2.2.0 to v2.2.1](#migration-from-v220-to-v221) - what a v2.2.0 program may notice
 - [Migration from v2.1 to v2.2](#migration-from-v21-to-v22) - what a v2.1 program may notice
 - [Migration from v2.0 to v2.1](#migration-from-v20-to-v21) - what a v2.0 program may notice
 - [Migration from v1.4 to v2.0](#migration-from-v14-to-v20) - circular files
@@ -29,6 +30,17 @@ Additional pages:
 - [Utilities](UTILITIES.md) - the audit and the FSCK, for a flash that may be damaged
 - [SPI Performance](DOCs/SPI-PERFORMANCE-ANALYSIS.md) - where the time goes in a read, a write and a mount
 - [Change Log](CHANGELOG.md) - what each release changed
+
+## Migration from v2.2.0 to v2.2.1
+
+No call changed its name or its parameters, and the flash format is the same. A program that tests `mounted()` after `mount()`, as the examples do, and treats E_FLASH_TIMEOUT as "unmounted, mount again", needs no change. The items below are each answer a v2.2.0 program can get that it could not get before.
+
+1. **`mount()` returns E_BAD_BLOCKS_REMOVED for copies of a block ID that it cannot order.** Two copies with one lifecycle value, or a third or later copy of an ID, are what damage leaves. v2.2.0 kept one copy and returned SUCCESS. v2.2.1 keeps the same copy and returns E_BAD_BLOCKS_REMOVED, since the copy it cancelled may hold newer data. The filesystem is mounted either way. Two copies one lifecycle step apart, which a power loss during a block move leaves, still return SUCCESS. [What mount() repairs](THEOPSv2.md#what-mount-repairs) has the rule.
+2. **`can_mount()` answers FALSE with `error()` E_BAD_BLOCKS_REMOVED for such copies.** v2.2.0 answered FALSE with `error()` SUCCESS. The answer for two copies one lifecycle step apart is still FALSE with SUCCESS.
+3. **E_FLASH_TIMEOUT also comes from a write that did not take.** The driver now reads back every block it writes, and the first byte of every block it activates or cancels, since the chip reports no failure of a program. A lifecycle write that did not take is sent again, and a block that did not take is written to another block. The call returns E_FLASH_TIMEOUT when the second try fails too, and then, as before, leaves the filesystem unmounted. A retry that finds no other free block returns E_FLASH_TIMEOUT, not E_DRIVE_FULL. [Device faults](THEOPSv2.md#device-faults-d) has the detail.
+4. **A block an open file will replace is not moved to level wear.** The block a "w" or "a" commit replaces, and the block in the buffer of an "r+" or "w+" handle, stay where they are while the handle holds them. No call changes. The pick of a block for a write is otherwise as it was: [Locating a next block to allocate to a file](THEOPSv2.md#locating-a-next-block-to-allocate-to-a-file-l) has the rule.
+5. **Writes cost a little more.** Each block written is read back and checked before it is used. [SPI Performance](DOCs/SPI-PERFORMANCE-ANALYSIS.md) has the write timings.
+6. **`version()` returns 221.** It returned 220 in v2.2.0.
 
 ## Migration from v2.1 to v2.2
 
@@ -56,7 +68,7 @@ A program that relies on what v2.0 documented keeps working. The changes below a
 5. `wr_word()`, `wr_long()` and `wr_str()` report a short write, where v2.0 returned SUCCESS.
 6. `"r+"` grows the file when it is written at or past its end, as C does, which the v2.0 notes had promised.
 7. An empty name, a NULL pointer and a name of 128 or more characters return E_BAD_FILENAME from every call that takes a name, where v2.0 mishandled them.
-8. A device failure (E_FLASH_TIMEOUT) leaves the filesystem unmounted until `mount()` is called, where v2.0 hung forever.
+8. A device failure (E_FLASH_TIMEOUT) leaves the filesystem unmounted until `mount()` is called, where v2.0 hung forever. From v2.2.1 a write that did not take is a device failure too: see [Migration from v2.2.0 to v2.2.1](#migration-from-v220-to-v221).
 9. `rd_long()` returns 0 when it fails, where v2.0 returned the bytes it had read. The change is on the error path only: the v2.0 doc comment already said to check `error()` for SUCCESS before using the value.
 10. `mount()` reports E_BAD_BLOCKS_REMOVED for a cancelled bad-CRC block too, where v2.0 cancelled such a block without reporting it.
 11. `seek()`: the end of an empty file is position 0, and `SK_CURRENT_POSN` counts from the handle's true file offset.
@@ -66,7 +78,7 @@ A program that relies on what v2.0 documented keeps working. The changes below a
 15. `unmount()` commits the data of files open for writing before it frees their handles, where v2.0 freed the handle first and the data was lost. It returns the first close failure and still closes every handle.
 16. `mount()`, `format()` and `can_mount()` check `MAX_FILES_OPEN` (1 or more) and `HANDLE_BASE` (0 or 1) when they run, and return E_NO_HANDLE or E_BAD_HANDLE for a build outside them before they touch the flash.
 17. A `flush()` that cannot commit for lack of a free block keeps the unwritten data and the handle, so a later `flush()` or `close()` commits it once a block is free. A `close()` retries the trim of a circular file that a `flush()` could not make.
-18. `can_mount()` is FALSE with `error()` SUCCESS for a duplicate block ID alone (a `mount()` resolves it and returns SUCCESS), and FALSE with E_BAD_BLOCKS_REMOVED for a dead block, a bad-CRC block, or one with an out-of-range field.
+18. `can_mount()` is FALSE with `error()` SUCCESS for two copies of a block ID one lifecycle step apart (a `mount()` resolves them and returns SUCCESS), and FALSE with E_BAD_BLOCKS_REMOVED for a dead block, a bad-CRC block, or one with an out-of-range field. From v2.2.1 it also answers FALSE with E_BAD_BLOCKS_REMOVED for copies it cannot order: see [Migration from v2.2.0 to v2.2.1](#migration-from-v220-to-v221).
 19. `mount()` cancels a block whose ID, NextID, EndPtr or data offset is out of range, and removes a file whose chain names a block that cannot exist, where v2.0 trusted those fields.
 20. `file_size()` and every size call give a trimmed circular file's readable length, where v2.0 counted the bytes the trim had dropped from the first kept block.
 21. `file_size_for_handle()` on a handle open with `"w"` or `"a"` gives the file as the handle will commit it, and `seek()` and the size calls count bytes written and not yet flushed.
@@ -77,7 +89,7 @@ A program that relies on what v2.0 documented keeps working. The changes below a
 
 New in v2.1, or a limit you may meet:
 
-- Two new error codes: `E_BAD_FILENAME` (-20) and `E_FLASH_TIMEOUT` (-21). Existing codes keep their values.
+- Two new error codes: `E_BAD_FILENAME` (-20) and `E_FLASH_TIMEOUT` (-21). Existing codes keep their values. From v2.2.1, E_FLASH_TIMEOUT also means a write that did not take: see [Migration from v2.2.0 to v2.2.1](#migration-from-v220-to-v221).
 - A negative count to `read()`, `write()` or `rd_str()` returns E_BAD_FILE_LENGTH and transfers nothing.
 - `HANDLE_BASE` (default 0): the value of the first handle. See [Configuring the driver](DEVELOP.md#step-3-configuring-the-driver).
 - The hub lock is held from the first `mount()` until power-down, and `unmount()` no longer returns it, so the driver keeps one of the P2's 16 hub locks for the life of the run. See [Multi-cog use](USING.md#multi-cog-use).
@@ -304,7 +316,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

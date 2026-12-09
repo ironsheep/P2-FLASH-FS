@@ -55,8 +55,8 @@ Each rule has a number, which the report prints. [Theory of Operations](THEOPSv2
 | --- | --- |
 | V1 | an active block's fields are out of range |
 | V2 | an active block's CRC does not match |
-| V3 | an ID is held by two active blocks with different lifecycles (the state a power cut leaves between a new copy and the cancel of the old one) |
-| V4 | an ID is held by copies the lifecycle ring cannot order |
+| V3 | an ID is held by two active blocks with different lifecycles (the state a power cut leaves between a new copy and the cancel of the old one). `mount()` finishes the cancel and returns `SUCCESS` |
+| V4 | an ID is held by copies the lifecycle ring cannot order: two with one lifecycle, or three or more. Damage leaves them, not a power cut. `mount()` keeps one and returns `E_BAD_BLOCKS_REMOVED` (see [What mount() repairs](THEOPSv2.md#what-mount-repairs)) |
 | V5 | a file's chain is broken |
 | V6 | a body block is on the chains of two files |
 | V7 | an active block is reached by no file |
@@ -97,7 +97,7 @@ The FSCK saves every file it can, and it removes only what `mount()` removes. It
 - **A file whose chain is broken** (V5): its head and every block of its chain are cancelled.
 - **A block no file reaches** (V7), such as the body blocks of a write that never committed. The file that write was to replace is still whole.
 
-There is one more thing the FSCK saves that `mount()` alone would drop. Of copies of one ID that the lifecycle ring cannot order (V4), `mount()` keeps one and cancels the rest, and the FSCK first makes each copy it would cancel a file of its own.
+There is one more thing the FSCK saves that `mount()` alone would drop. Of copies of one ID that the lifecycle ring cannot order (V4), `mount()` keeps one, cancels the rest and returns `E_BAD_BLOCKS_REMOVED`, and the FSCK first makes each copy it would cancel a file of its own.
 
 A file the FSCK removes cannot be read first. `mount()` removes it before any call can open it, and a program that mounts the flash gets `E_BAD_BLOCKS_REMOVED` after the removal. So run the audit first, which writes nothing:
 
@@ -112,7 +112,7 @@ The FSCK does not write to a flash on which the audit finds nothing to repair, a
 | --- | --- |
 | V1, V2, V3, V5, V7, a write never committed | `mount()` does it: the bad block is cancelled and the file that used it is removed, the older of two copies is cancelled, a broken file is removed, a block no file reaches is cancelled. Each cancelled block is one repair |
 | V6, a block on two chains | the file whose head is at the higher address gets a separate copy of its chain from the first shared block on. The other file keeps the blocks it had |
-| V4, copies the ring cannot order | `mount()` would keep one copy and cancel the others. Before it does, the FSCK makes each copy it would cancel a separate file, named by adding `~1`, `~2` and so on to the kept file's name |
+| V4, copies the ring cannot order | `mount()` would keep one copy, cancel the others and return `E_BAD_BLOCKS_REMOVED`. Before it does, the FSCK makes each copy it would cancel a separate file, named by adding `~1`, `~2` and so on to the kept file's name |
 | V10, a head with a wrong filename CRC | the head is rewritten with the CRC computed from its name, its data kept |
 | V10, a head with no name | the head is named `fsck_recovered~1`, then `~2`, and so on |
 | V8, two files of one name | the second file is renamed by adding `~1`, `~2` and so on to the last part of its name |
@@ -246,7 +246,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 
