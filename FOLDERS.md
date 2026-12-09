@@ -437,7 +437,7 @@ The calls below are the folder object's. Every call except `error()` and `string
 
 Use the names: the values are not part of the interface, and a program that compares a result with a number in place of a name is not supported.
 
-Every code is the driver's: the object defines the names its calls return, as the driver's names with the driver's values, and passes each code through unchanged. It adds no code, and each error has one name. The [API Reference](flash_fs.txt) gives the text `string_for_error()` returns for each code. The table says what each code means in the object's calls:
+Every code is the driver's: the object defines the names its calls return, as the driver's names with the driver's values, and passes each code through unchanged. It adds no code, and each error has one name. `string_for_error()` returns the driver's text for each code, which begins with the code's name. The table says what each code means in the object's calls:
 
 | Name | Meaning in the object |
 | --- | --- |

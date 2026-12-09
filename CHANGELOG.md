@@ -15,6 +15,11 @@ Every block the driver writes is checked before it is used, and `mount()` report
 - `can_mount()` answers `FALSE` with `error()` `E_BAD_BLOCKS_REMOVED` for such copies
 - The block an open "w", "a", "r+" or "w+" file will replace is no longer moved. A power loss in the commit could leave `mount()` keeping the older copy
 
+### Known Issues
+
+- `string_for_error()` still describes `E_FLASH_TIMEOUT` as "Flash chip did not finish an erase or program in time, filesystem unmounted". The code also reports a write that did not take
+- `string_for_error()` still describes `E_BAD_BLOCKS_REMOVED` as "Block bit failure detected, bad blocks removed". The code also reports copies of a block that `mount()` could not order, and a copy it cancelled may hold good data
+
 ## v2.2.0 (2026-12-07)
 
 Folders over the flash, and an audit and an FSCK for a damaged flash.
