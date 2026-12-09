@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.2.1 (unreleased)
+## v2.2.1 (2026-12-09)
 
 Every block the driver writes is checked before it is used, and `mount()` reports copies of a block it cannot order.
 

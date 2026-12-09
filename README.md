@@ -8,7 +8,7 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 **Latest Changes**
 
 ```text
-v2.2.1 (unreleased)
+v2.2.1 (2026-12-09)
 - Improved: every block written is read back and checked before the file uses it
 - Improved: a lifecycle write that does not take is sent again, then reported as E_FLASH_TIMEOUT
 - Fixed: mount() returns E_BAD_BLOCKS_REMOVED for copies of a block it cannot order
