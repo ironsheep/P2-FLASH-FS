@@ -373,6 +373,8 @@ CON ' ---- Planted Blocks ----
     PLANT_ID_THIRD         = flash.BLOCKS - 3
     PLANT_ID_FOURTH        = flash.BLOCKS - 4
     PLANT_ID_MISSING       = flash.BLOCKS - 8                                                                  ' an ID no block holds
+    NO_NEXT_ID             = -1                                                                                ' plantIdCopy(): keep the copy's NextID field
+    #0, STALE_KEPT, STALE_AFTER, STALE_PATH                         ' staleForkStep(): the leftover before the snapshot; after it; before it, reaching through a block planted after
     PLANT_ID_OUT_OF_RANGE  = flash.BLOCKS                                                                      ' one past the largest ID, still inside a 12-bit field
 
     CRC_FLIP_BIT           = %1                                                                                ' flipped in a stored block CRC
@@ -502,8 +504,10 @@ CON ' ---- The Audit Harness ----
 CON ' ---- A Block Moved Twice, and Forks of the Begin ----
 
     ' The cases of the block moved twice: declared within its two moves, declared one move short, and its copy planted with one byte changed
-    #0, DOUBLE_EXACT, DOUBLE_SHORT, DOUBLE_BYTE
+    #0, DOUBLE_EXACT, DOUBLE_SHORT, DOUBLE_BYTE, TRIPLE_EXACT, TRIPLE_SHORT, TRIPLE_UNBOUND, TRIPLE_BYTE
     DOUBLE_MOVES         = 2                                        ' the moves of a block two writes move, one after the other
+    TRIPLE_MOVES         = 3                                        ' the moves of a block three writes move, which brings its lifecycle back to the one it had
+    DOUBLE_THIRD_SEED    = $C3                                      ' the file whose write moves the copy a third time
     DOUBLE_DIGIT_OFFSET  = 6                                        ' the offset of the case digit in each of the three names
     DOUBLE_BASE_SEED     = $C0                                      ' the file whose block is moved
     DOUBLE_FIRST_SEED    = $C1                                      ' the file whose write moves it
@@ -712,7 +716,8 @@ harnessTrimTwinName     BYTE                    "fh_trim_twin.bin", 0           
 repickBaseName          BYTE                    "fx_base.bin", 0                ' the two-block file whose body block a write moves
 doubleBaseName          BYTE                    "fx_dbl0_base.bin", 0           ' the one-block file whose block two writes move, one after the other; the digit is the case
 doubleFirstName         BYTE                    "fx_dbl0_one.bin", 0            ' the file whose write moves it..
-doubleSecondName        BYTE                    "fx_dbl0_two.bin", 0            ' ..and the file whose write moves the copy again
+doubleSecondName        BYTE                    "fx_dbl0_two.bin", 0            ' ..and the file whose write moves the copy again..
+doubleThirdName         BYTE                    "fx_dbl0_tri.bin", 0            ' ..and, in a three-move case, the file whose write moves it a third time
 forkPlusName            BYTE                    "fk_plus.bin", 0                ' the "w+" writer left open while an audit declares no change
 forkGoneName            BYTE                    "fk_gone.bin", 0                ' the "w" writer whose fork, on the flash when an audit begins, abandon() cancels
 upToNoneName            BYTE                    "fx_up_none.bin", 0             ' the file whose write moves no block, declared with expectMovedUpTo()
@@ -2157,6 +2162,10 @@ PRI testRepicks()
         doubleMoveStep(@"auditEnd() passes a block moved twice inside the audit, declared with expectMovedUpTo(2) (R6)", DOUBLE_EXACT)
         doubleMoveStep(@"auditEnd() fails a block moved twice inside the audit, declared with expectMovedUpTo(1)", DOUBLE_SHORT)
         doubleMoveStep(@"auditEnd() fails a copy two lifecycles on whose payload differs from the block of the begin in one byte", DOUBLE_BYTE)
+        doubleMoveStep(@"auditEnd() passes a block moved three times inside the audit, back at its own lifecycle, declared with expectMovedUpTo(3) (R6)", TRIPLE_EXACT)
+        doubleMoveStep(@"auditEnd() fails a block moved three times inside the audit, declared with expectMovedUpTo(2)", TRIPLE_SHORT)
+        doubleMoveStep(@"auditEnd() fails a block moved three times inside the audit, declared as three moves with expectMoved(3) and no bound", TRIPLE_UNBOUND)
+        doubleMoveStep(@"auditEnd() fails a copy back at its own lifecycle whose payload differs from the block of the begin in one byte", TRIPLE_BYTE)
         movedHeadStep(@"auditEnd() passes a new head the next commit moves, one lifecycle on from 011, declared with expectHeadMoved(1) (R3)", MOVED_HEAD_DECLARED)
         movedHeadStep(@"auditEnd() fails a new head one lifecycle on from 011 with no head step declared", MOVED_HEAD_UNDECLARED)
         movedHeadStep(@"auditEnd() fails a new head one lifecycle on from 011 declared as a move with expectMoved(1)", MOVED_HEAD_AS_MOVE)
@@ -2805,23 +2814,30 @@ PRI trimSelfReplay(headAddr, pName, bChangeCopy) : bReplayed | status, errorCnt,
     utils.evaluateSubStatus(status, @"mount() after the replay", flash.SUCCESS)
     bReplayed := errorCnt == NO_ERRORS and status == flash.SUCCESS
 
-PRI doubleMoveStep(pTitle, doubleCase) | bWritten, baseAddr, baseId, copyAddr, nameStatus
-' Write a one-block file inside an audit that passes; then, inside one audit, write two more one-block files, the first with the base file's block named and the second with the block that move wrote named, so that the driver moves the base file's block twice. Declared with expectMovedUpTo(2) auditEnd() passes; with expectMovedUpTo(1) it fails on the count; and with the copy planted raw with one data byte flipped and its CRC valid, it fails on the copy, as one test.
+PRI doubleMoveStep(pTitle, doubleCase) | bWritten, baseAddr, baseId, baseLife, copyAddr, nameStatus, moveCnt, pFailText
+' Write a one-block file inside an audit that passes; then, inside one audit, write two more one-block files, the first with the base file's block named and the second with the block that move wrote named, so that the driver moves the base file's block twice; in a TRIPLE_ case a third file with the block the second move wrote named moves it a third time, which brings its lifecycle back to the one it had at the begin. Declared with a bound of as many moves, expectMovedUpTo(2) or expectMovedUpTo(3), auditEnd() passes; with a bound one short it fails on the count; with the three moves declared exactly by expectMoved(3) and no bound, the copy at its own lifecycle is no moved copy and it fails; and with the copy planted raw with one data byte flipped and its CRC valid, it fails on the copy, as one test.
 
 ' @param pTitle - address of zstring naming the test
-' @param doubleCase - one of the DOUBLE_ values
+' @param doubleCase - one of the DOUBLE_ and TRIPLE_ values
 
 ' Local Variables:
 ' @local bWritten - TRUE when a file was written and closed
 ' @local baseAddr - the base file's block at the begin
 ' @local baseId - its ThisID
+' @local baseLife - its lifecycle at the begin
 ' @local copyAddr - the block the driver's table holds for that ID after a move
 ' @local nameStatus - what naming a block returned
+' @local moveCnt - the moves the case makes: DOUBLE_MOVES or TRIPLE_MOVES
+' @local pFailText - address of zstring naming the failing audit
 
     utils.startTest(pTitle)
+    moveCnt := DOUBLE_MOVES
+    if doubleCase >= TRIPLE_EXACT
+        moveCnt := TRIPLE_MOVES
     BYTE[@doubleBaseName][DOUBLE_DIGIT_OFFSET] := "0" + doubleCase
     BYTE[@doubleFirstName][DOUBLE_DIGIT_OFFSET] := "0" + doubleCase
     BYTE[@doubleSecondName][DOUBLE_DIGIT_OFFSET] := "0" + doubleCase
+    BYTE[@doubleThirdName][DOUBLE_DIGIT_OFFSET] := "0" + doubleCase
     bWritten := audit.auditedWrite(@doubleBaseName, HARNESS_EXTRA_BYTES, DOUBLE_BASE_SEED)
     utils.evaluateSubValue(bWritten, @"the one-block base file is written as declared", TRUE)
     audit.auditBegin()
@@ -2829,24 +2845,44 @@ PRI doubleMoveStep(pTitle, doubleCase) | bWritten, baseAddr, baseId, copyAddr, n
     utils.evaluateSubValue(baseAddr >= 0, @"the base file's block is found", TRUE)
     if baseAddr >= 0
         baseId := audit.formatId(fsck.block_first_long(baseAddr))
+        baseLife := audit.formatLife(fsck.block_first_long(baseAddr))
         nameStatus := audit.steerTo(baseAddr)
         utils.evaluateSubStatus(nameStatus, @"name the base file's block", flash.SUCCESS)
-        bWritten := writeUnrecorded(@doubleFirstName, HARNESS_EXTRA_BYTES, DOUBLE_FIRST_SEED)    ' its one allocation, at close(), moves the named block; none is recorded, so no move is excused
+        bWritten := writeUnrecorded(@doubleFirstName, HARNESS_EXTRA_BYTES, DOUBLE_FIRST_SEED)      ' its one allocation, at close(), moves the named block; none is recorded, so no move is excused
         utils.evaluateSubValue(bWritten, @"the first file is written", TRUE)
         copyAddr := flash.TEST_getBlockAddressForId(baseId, NO_HANDLE)
         utils.evaluateSubValue(copyAddr <> baseAddr, @"the driver holds the base file's block at another address: it was moved", TRUE)
         nameStatus := audit.steerTo(copyAddr)
         utils.evaluateSubStatus(nameStatus, @"name the block the move wrote", flash.SUCCESS)
-        bWritten := writeUnrecorded(@doubleSecondName, HARNESS_EXTRA_BYTES, DOUBLE_SECOND_SEED)  ' moves the copy again
-        audit.unsteer()
+        bWritten := writeUnrecorded(@doubleSecondName, HARNESS_EXTRA_BYTES, DOUBLE_SECOND_SEED)    ' moves the copy again
         utils.evaluateSubValue(bWritten, @"the second file is written", TRUE)
-        if doubleCase == DOUBLE_BYTE
+        if moveCnt == TRIPLE_MOVES
+            copyAddr := flash.TEST_getBlockAddressForId(baseId, NO_HANDLE)
+            nameStatus := audit.steerTo(copyAddr)
+            utils.evaluateSubStatus(nameStatus, @"name the block the second move wrote", flash.SUCCESS)
+            bWritten := writeUnrecorded(@doubleThirdName, HARNESS_EXTRA_BYTES, DOUBLE_THIRD_SEED)  ' moves the copy a third time
+            utils.evaluateSubValue(bWritten, @"the third file is written", TRUE)
+            copyAddr := flash.TEST_getBlockAddressForId(baseId, NO_HANDLE)
+            utils.evaluateSubValue(audit.formatLife(audit.rawFirstLong(copyAddr)), @"the copy three moves on reads at the lifecycle the block had at the begin", baseLife)
+        audit.unsteer()
+        if doubleCase == DOUBLE_BYTE or doubleCase == TRIPLE_BYTE
             utils.evaluateSubStatus(flipCopyByte(flash.TEST_getBlockAddressForId(baseId, NO_HANDLE)), @"the copy planted again with one data byte flipped and its CRC valid", flash.SUCCESS)
     audit.expectNewFile(@doubleFirstName, DOUBLE_FIRST_SEED, HARNESS_EXTRA_BYTES)
     audit.expectNewFile(@doubleSecondName, DOUBLE_SECOND_SEED, HARNESS_EXTRA_BYTES)
+    if moveCnt == TRIPLE_MOVES
+        audit.expectNewFile(@doubleThirdName, DOUBLE_THIRD_SEED, HARNESS_EXTRA_BYTES)
     audit.expectFileUnchanged(@doubleBaseName)
-    audit.expectMovedUpTo(doubleCase == DOUBLE_SHORT ? HARNESS_ONE_MOVE : DOUBLE_MOVES)
-    harnessVerdict(doubleCase == DOUBLE_EXACT, @"auditEnd(): the two new files and the block moved twice, counted as two moves", doubleCase == DOUBLE_SHORT ? @"auditEnd() fails two moves against the one the bound allows" : @"auditEnd() fails the copy whose bytes are not the block's of the begin")
+    case doubleCase
+        DOUBLE_SHORT, TRIPLE_SHORT:
+            audit.expectMovedUpTo(moveCnt - 1)
+            pFailText := @"auditEnd() fails the moves against a bound one short of them"
+        TRIPLE_UNBOUND:
+            audit.expectMoved(TRIPLE_MOVES)                                                        ' the count matches: only the rule that takes a copy at its own lifecycle under no bound for no moved copy fails it
+            pFailText := @"auditEnd() fails the copy at its own lifecycle with no bound: no moved copy"
+        other:
+            audit.expectMovedUpTo(moveCnt)
+            pFailText := @"auditEnd() fails the copy whose bytes are not the block's of the begin"
+    harnessVerdict(doubleCase == DOUBLE_EXACT or doubleCase == TRIPLE_EXACT, @"auditEnd(): the new files and the block moved as often as the bound allows, each move counted", pFailText)
 
 PRI flipCopyByte(blockAddr) : status | pBlock, mountStatus
 ' Unmount, program a block again with one data byte flipped, its lifecycle as it is and its CRC computed for it, and mount: the block reads whole and active, and differs from what it held in that byte and its CRC.
@@ -3820,6 +3856,144 @@ PRI testInactiveLeftover()
         leftoverDeclareStep(@"auditEnd() passes a part-written block declared with expectPartWritten()", LEFT_PLANT_PART, LEFT_DECLARE_PART, TRUE)
         leftoverDeclareStep(@"auditEnd() fails a part-written block declared as a whole leftover with expectLeftover()", LEFT_PLANT_PART, LEFT_DECLARE_HEAD, FALSE)
         leftoverDeclareStep(@"auditEnd() fails a whole leftover declared as part written with expectPartWritten()", LEFT_PLANT_COPY, LEFT_DECLARE_PART, FALSE)
+        staleForkStep(@"settleStaleForks() takes an expected V7 as the body of a leftover's fork when the snapshot holds the leftover, and an audit with no writer passes that fork", STALE_KEPT)
+        staleForkStep(@"settleStaleForks() settles nothing for a leftover planted after the snapshot: expectViolations() and an audit with no writer fail", STALE_AFTER)
+        staleForkStep(@"settleStaleForks() settles nothing for a leftover the snapshot holds whose chain reaches the block through a body block planted after it: expectViolations() and an audit with no writer fail", STALE_PATH)
+        leftoverWriterStep()
+
+PRI staleForkStep(pTitle, staleCase) | headAddr, bodyAddr, staleAddr, claimAddr, pathAddr, bChecked, status
+' Plant raw a leftover: a copy of the file's head, inactive and whole, of an ID no block holds, whose NextID names a second ID; for STALE_KEPT and STALE_PATH inside an audit that declares it, so that the snapshot holds it, for STALE_AFTER after that audit. Then plant outside any audit an active last body block, which no file reaches, and expect V7 at it: of the second ID, or for STALE_PATH of a third ID, with a body block of the second ID planted beside it whose NextID names the third. The checker marks the block a body of the leftover's fork instead. settleStaleForks() takes the V7 as that fork's body only when the snapshot holds the leftover and every block on its way, so expectViolations() passes for STALE_KEPT alone. An audit with no writer declared over the blocks then passes them as the leftover's fork when settled, and fails them as an uncommitted fork when not. The planted blocks are erased again, as one test. The filesystem is not mounted.
+
+' @param pTitle - address of zstring naming the test
+' @param staleCase - one of the STALE_ values
+
+' Local Variables:
+' @local headAddr - the head of the file of the cut step, found by the begin's check
+' @local bodyAddr - its body block
+' @local staleAddr - the free block the leftover is planted in
+' @local claimAddr - the free block the body block it claims is planted in
+' @local pathAddr - for STALE_PATH, the free block the body block on the way is planted in, else NO_BLOCK
+' @local bChecked - TRUE when check_full() read every block
+' @local status - what the erases returned
+
+    utils.startTest(pTitle)
+    audit.auditBegin()                                                           ' scans: the erase after the step before changed the flash outside any audit
+    headAddr := audit.fileBlock(@leftName, audit.AUDIT_HEAD_PLACE)
+    bodyAddr := audit.fileBlock(@leftName, audit.AUDIT_FIRST_BODY_PLACE)
+    staleAddr := audit.pickRandomRawFree(FILE_START, TOP_ADDR, @staleAddr, NO_BLOCKS)
+    claimAddr := audit.pickRandomRawFree(FILE_START, TOP_ADDR, @staleAddr, ONE_BLOCK)
+    pathAddr := NO_BLOCK
+    if staleCase == STALE_PATH
+        pathAddr := audit.pickRandomRawFree(FILE_START, TOP_ADDR, @staleAddr, TWO_FREE_BLOCKS)
+    DEBUG("  plants the leftover at ", uhex_word_(staleAddr), ", the block it claims at ", uhex_word_(claimAddr), " and a block on the way at ", uhex_word_(pathAddr))
+    utils.evaluateSubValue(headAddr <> NO_BLOCK AND bodyAddr <> NO_BLOCK AND staleAddr <> NO_BLOCK AND claimAddr <> NO_BLOCK, @"the file's two blocks and two free blocks are found", TRUE)
+    audit.clearPlantErrors()
+    if staleCase == STALE_AFTER
+        audit.expectNoChange()
+    else
+        plantIdCopy(headAddr, staleAddr, PLANT_ID_FIRST, PLANT_ID_SECOND, TRUE)
+        audit.expectLeftover(staleAddr, audit.AUDIT_LEFTOVER_NONE)
+    utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): its snapshot holds the leftover when planted inside it, and nothing else changed", TRUE)
+    if staleCase == STALE_AFTER
+        plantIdCopy(headAddr, staleAddr, PLANT_ID_FIRST, PLANT_ID_SECOND, TRUE)  ' after the snapshot: a leftover the state itself made
+    if staleCase == STALE_PATH
+        plantIdCopy(bodyAddr, pathAddr, PLANT_ID_SECOND, PLANT_ID_THIRD, FALSE)  ' after the snapshot: a body block the state made, on the leftover's way
+        plantIdCopy(bodyAddr, claimAddr, PLANT_ID_THIRD, NO_NEXT_ID, FALSE)
+    else
+        plantIdCopy(bodyAddr, claimAddr, PLANT_ID_SECOND, NO_NEXT_ID, FALSE)
+    utils.evaluateSubValue(audit.plantErrorCount(), @"the blocks read raw and planted with raw_write_block()", NO_ERRORS)
+    audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
+    audit.addExpect(fsck.V7_UNREACHED_BLOCK, claimAddr)
+    bChecked := runCheck(TRUE)
+    if bChecked
+        utils.evaluateSubValue((fsck.block_flags(claimAddr) & fsck.FLAG_REACHED_FORK) <> 0, @"check_full() marks the block a body of the leftover's fork, which it does not report", TRUE)
+        audit.settleStaleForks()
+        utils.evaluateSubValue(audit.expectViolations(), @"expectViolations(): the V7 settled as the fork's body only for a leftover the snapshot holds with every block on its way", staleCase == STALE_KEPT)
+    audit.auditBegin()
+    audit.expectNoChange()
+    ' a fork the state made must fail: the findings it shows above the verdict, each block of the fork with no writer declared, are expected
+    harnessVerdict(staleCase == STALE_KEPT, @"auditEnd(): the settled leftover's fork, no writer declared, nothing changed", @"auditEnd() fails the fork the state made, or reached through a block it made, with no writer declared")
+    status := eraseBlock(staleAddr) | eraseBlock(claimAddr)
+    if pathAddr <> NO_BLOCK
+        status |= eraseBlock(pathAddr)
+    utils.evaluateSubStatus(status, @"the planted blocks erased again", flash.SUCCESS)
+
+PRI leftoverWriterStep() | headAddr, staleAddr, handle, bWritten, status
+' Plant raw a leftover of the file's name: a copy of its head, inactive and whole, of an ID no block holds, whose NextID no block holds. Mount, and inside an audit open the file with "w+" and write two blocks' worth, which leaves its head copy inactive: declared with expectOpenWriter() auditEnd() passes and its fork is the head copy, not the leftover, which is as the begin found it. A second audit, ended with the writer still open and nothing written, passes too: its fork was written before it, and the leftover is free to the driver. Then abandon(), unmount and erase the leftover again, as one test.
+
+' Local Variables:
+' @local headAddr - the file's head, found by the begin's check
+' @local staleAddr - the free block the leftover is planted in
+' @local handle - handle of the "w+" open
+' @local bWritten - TRUE when the bytes were written
+' @local status - what abandon() and unmount() returned
+
+    utils.startTest(@"expectOpenWriter() takes a writer's fork, never an inactive leftover of the same name: in the audit that writes it and in the next")
+    audit.auditBegin()                                  ' scans: the erase after the step before changed the flash outside any audit
+    headAddr := audit.fileBlock(@leftName, audit.AUDIT_HEAD_PLACE)
+    staleAddr := audit.pickRandomRawFree(FILE_START, TOP_ADDR, @staleAddr, NO_BLOCKS)
+    utils.evaluateSubValue(headAddr <> NO_BLOCK AND staleAddr <> NO_BLOCK, @"the file's head and a free block are found", TRUE)
+    audit.clearPlantErrors()
+    plantIdCopy(headAddr, staleAddr, PLANT_ID_FIRST, PLANT_ID_SECOND, TRUE)
+    audit.expectLeftover(staleAddr, audit.AUDIT_LEFTOVER_NONE)
+    utils.evaluateSubValue(audit.auditEnd() and audit.plantErrorCount() == NO_ERRORS, @"auditEnd(): the leftover planted, nothing else changed", TRUE)
+    utils.evaluateSubStatus(flash.mount(), @"mount()", flash.SUCCESS)
+    audit.auditBegin()
+    handle := flash.open(@leftName, flash.FILEMODE_WRITE_EXTENDED)
+    utils.evaluateSubValue(isUsableHandle(handle), @"open() 'w+' returns a handle", TRUE)
+    if isUsableHandle(handle)
+        bWritten := audit.writePattern(handle, FILE_START, HARNESS_FILE_BYTES, LEFT_SEED)
+        utils.evaluateSubValue(bWritten, @"two blocks' worth written: the head copy written inactive", TRUE)
+        audit.expectOpenWriter(@leftName, flash.FILEMODE_WRITE_EXTENDED, LEFT_SEED, LEFT_BYTES, HARNESS_FILE_BYTES)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd(): the writer's fork, the leftover as it was", TRUE)
+        utils.evaluateSubValue(forkIsWriters(), @"the fork found is the writer's head copy, not the leftover", TRUE)
+        audit.auditBegin()
+        audit.expectOpenWriter(@leftName, flash.FILEMODE_WRITE_EXTENDED, LEFT_SEED, LEFT_BYTES, HARNESS_FILE_BYTES)
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() of an audit that writes nothing: the fork written before it, the leftover free to the driver", TRUE)
+        utils.evaluateSubValue(forkIsWriters(), @"the fork found is again the writer's head copy", TRUE)
+        status := flash.abandon(handle)
+        utils.evaluateSubStatus(status, @"abandon()", flash.SUCCESS)
+    else
+        audit.expectNoChange()
+        utils.evaluateSubValue(audit.auditEnd(), @"auditEnd() of the open that failed", TRUE)
+    status := flash.unmount()
+    utils.evaluateSubStatus(status, @"unmount()", flash.SUCCESS)
+    utils.evaluateSubStatus(eraseBlock(staleAddr), @"the leftover erased again", flash.SUCCESS)
+
+PRI forkIsWriters() : bWriters | forkAddr
+' Tell whether the fork the last auditEnd() found is no leftover leftoverWriterStep() planted: a block found, whose ThisID is not the leftover's. Its ID, not its address, tells them apart: the driver may write the writer's block into the leftover's block, which is free to it.
+
+' @returns bWriters - TRUE when a fork was found and it holds another ID
+
+' Local Variables:
+' @local forkAddr - the fork found, or NO_BLOCK
+
+    bWriters := FALSE
+    forkAddr := audit.lastFork()
+    if forkAddr <> NO_BLOCK
+        bWriters := audit.formatId(fsck.block_first_long(forkAddr)) <> PLANT_ID_FIRST
+
+PRI plantIdCopy(fromAddr, toAddr, blockId, nextId, bInactive) | firstLong
+' Plant raw a copy of a block with another ThisID, and another NextID when one is given, which marks it a block with a next block: sealed for 011, and left inactive and whole when asked.
+
+' @param fromAddr - the block copied
+' @param toAddr - the free block planted
+' @param blockId - the copy's ThisID
+' @param nextId - its NextID, or NO_NEXT_ID to keep the field: a last block's EndPtr
+' @param bInactive - TRUE to leave its lifecycle bits as an erase leaves them
+
+' Local Variables:
+' @local firstLong - the copy's first long
+
+    audit.copyBlock(fromAddr)
+    firstLong := (LONG[audit.plantBuffer()][0] & !(audit.FORMAT_FIELD_MASK << audit.FORMAT_ID_SHIFT)) | (blockId << audit.FORMAT_ID_SHIFT)
+    if nextId <> NO_NEXT_ID                             ' a block with a NextID has a next block
+        firstLong := (firstLong & !(audit.FORMAT_FIELD_MASK << audit.FORMAT_NEXT_SHIFT)) | (nextId << audit.FORMAT_NEXT_SHIFT) | audit.FORMAT_TYPE_MORE
+    LONG[audit.plantBuffer()][0] := firstLong
+    audit.sealActive(audit.FORMAT_LIFE_FIRST)
+    if bInactive
+        BYTE[audit.plantBuffer()] |= audit.FORMAT_LIFE_BYTE_MASK
+    audit.plantAt(toAddr)
 
 PRI leftoverCutStep() | bWritten, handle, writeCount, nameStatus, flushStatus, clearStatus, closeStatus
 ' Write a two-block file, rewrite its first byte with "r+" into a named free block, and make the last page program of that copy report a timeout, as one test.
@@ -5177,6 +5351,7 @@ PRI tableFillStep() | fileIdx, freeCnt, status
     repeat while fileIdx < flash.BLOCKS AND status == flash.SUCCESS             ' each pass makes one file, and a failure ends it
         status := flash.create_file(setTableName(fileIdx), tableFill(fileIdx), ONE_BYTE)
         fileIdx++
+    audit.auditForget()                                                         ' the files were made outside any audit
     utils.evaluateSubStatus(status, @"create_file() of each file", flash.SUCCESS)
     utils.evaluateSubValue(fileIdx, @"files made", flash.BLOCKS)
     _, freeCnt, _ := flash.stats()

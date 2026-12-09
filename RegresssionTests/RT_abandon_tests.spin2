@@ -27,20 +27,22 @@
   Every handle that is abandoned has written enough to put blocks on the flash first: the write of
   three blocks' worth leaves the first block of the commit chain inactive and the blocks after it active,
   with the last block still in the handle's buffer, and a "w+" write leaves its inactive head copy and
-  every body block on the flash.  Before each abandon() the program reads the flash raw and finds that
-  inactive block, and counts the free blocks, so an abandon() with nothing to give back cannot pass.
+  every body block on the flash.  Before each abandon() the program reads the flash raw and counts the
+  inactive blocks the writer changed, and counts the free blocks, so an abandon() with nothing to give
+  back cannot pass.  It counts only the blocks changed since the writer's audit began: format() keeps an
+  inactive leftover of an earlier writer, so the flash may hold others beside the writer's.
 
   A writer's open and writes are one audit, ended with the writer still open: expectOpenWriter() proves
   the blocks it has put on the flash, an uncommitted fork holding its bytes.  The abandon() is the next
   audit: it begins from that fork and proves that each block of it reads cancelled and is otherwise as it
   was, that the file as at its last commit (or no file, for a new name) is exactly as it was, that no
   block of the chain is left active or inactive, and that nothing else changed.  The counts and the raw
-  read that finds the inactive block are taken between the two.  The driver picks the blocks of each
+  read are taken between the two, and a group that damages the writer's inactive block takes it from
+  the fork the audit proved.  The driver picks the blocks of each
   write at random, as it does for a user; each write records the allocations it makes, so that the audit
   allows the moves a pick may make, each proved by its payload.  The two groups that name a body block
   of another file keep the open, the writes and the abandon() in one audit, which declares the one move
-  that makes: the writer's first block takes the block the move left, which expectOpenWriter() does not
-  accept as a fork's first block.  A flush() that commits part of the write
+  that makes, and the writer's first block takes the block the move left.  A flush() that commits part of the write
   is its own audit, made with the writer still open, so that the abandon() that follows begins from the
   committed file.  The calls that change nothing (a refused abandon(), the abandon() of a handle that wrote
   nothing, of an "r" handle and of a "w+" handle once flushed) are audits of no change.
@@ -630,7 +632,7 @@ PRI damagedCopyStep() | status, handle, bWritten, copyAddr, firstAddr, lastAddr
         audit.expectOpenWriter(@oldFile, flash.FILEMODE_WRITE_EXTENDED, NEW_SEED, OLD_BYTES, NEW_BYTES)
         bSetUp := audit.auditEnd()
         utils.evaluateSubValue(bSetUp, @"auditEnd(): the old file as it was, and the writer's head copy and body blocks on the flash", TRUE)
-        copyAddr := inactiveBlock()
+        copyAddr := audit.lastFork()                                            ' the head copy the audit proved, not any inactive leftover of an earlier writer
         firstAddr := audit.blockOfId(nextIdOf(copyAddr))
         lastAddr := audit.blockOfId(nextIdOf(firstAddr))
         utils.evaluateSubValue(copyAddr <> NO_BLOCK AND firstAddr <> NO_BLOCK AND lastAddr <> NO_BLOCK, @"the head copy, the one inactive block, and the two body blocks it links to are found", TRUE)
@@ -640,6 +642,7 @@ PRI damagedCopyStep() | status, handle, bWritten, copyAddr, firstAddr, lastAddr
         audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
         audit.addExpect(fsck.V7_UNREACHED_BLOCK, firstAddr)                     ' the head copy fails its CRC, so no link is followed out of it
         audit.addExpect(fsck.V7_UNREACHED_BLOCK, lastAddr)
+        settleDamage()
         audit.auditBegin()
         status := flash.abandon(writeHndl)
         checkCall(status, @"abandon()", flash.E_BAD_BLOCK)
@@ -775,7 +778,7 @@ PRI damagedBodyStep() | status, bWritten, firstAddr, middleAddr, lastAddr
         audit.expectFileUnchanged(@otherFile)
         bSetUp := audit.auditEnd()
         utils.evaluateSubValue(bSetUp, @"auditEnd(): the old file as it was, and the writer's three blocks on the flash", TRUE)
-        firstAddr := inactiveBlock()
+        firstAddr := audit.lastFork()                                           ' the fork's first block the audit proved, not any inactive leftover of an earlier writer
         middleAddr := audit.blockOfId(nextIdOf(firstAddr))
         lastAddr := audit.blockOfId(nextIdOf(middleAddr))
         utils.evaluateSubValue(firstAddr <> NO_BLOCK AND middleAddr <> NO_BLOCK AND lastAddr <> NO_BLOCK, @"the inactive first block, the one inactive block, and the two body blocks after it are found", TRUE)
@@ -785,6 +788,7 @@ PRI damagedBodyStep() | status, bWritten, firstAddr, middleAddr, lastAddr
         audit.beginExpect(FALSE, flash.E_BAD_BLOCKS_REMOVED)
         audit.addExpect(fsck.V2_BLOCK_CRC, middleAddr)                          ' the damaged block fails its CRC
         audit.addExpect(fsck.V7_UNREACHED_BLOCK, lastAddr)                      ' and no link is followed out of it
+        settleDamage()
         audit.auditBegin()
         status := flash.abandon(writeHndl)
         checkCall(status, @"abandon()", flash.E_BAD_BLOCK)
@@ -1105,7 +1109,7 @@ PRI checkCounts(expectedUsed, expectedFiles) | usedBlocks, freeBlocks, fileCount
     utils.evaluateSubValue(fileCount, @"files in the filesystem", expectedFiles)
 
 PRI checkWritten(flashBlocks, inactiveBlocks) | usedBlocks, freeBlocks, fileCount
-' Check a writer has put its blocks on the flash before it is abandoned: the free blocks are fewer by flashBlocks than takeCounts() recorded, and the flash, read raw, holds inactiveBlocks inactive whole blocks.
+' Check a writer has put its blocks on the flash before it is abandoned: the free blocks are fewer by flashBlocks than takeCounts() recorded, and the writer's audit, read raw, wrote inactiveBlocks inactive whole blocks. The count is of inactive blocks changed since that audit's begin, never of every inactive block: format() keeps an inactive leftover of an earlier writer, which the flash may hold beside this one.
 
 ' @param flashBlocks - the blocks the writer has on the flash, not yet committed
 ' @param inactiveBlocks - how many of them are inactive
@@ -1119,7 +1123,7 @@ PRI checkWritten(flashBlocks, inactiveBlocks) | usedBlocks, freeBlocks, fileCoun
     utils.evaluateSubValue(freeBlocks, @"free blocks before abandon(): the writer's blocks are on the flash", baseFree - flashBlocks)
     utils.evaluateSubValue(usedBlocks, @"blocks in use before abandon()", baseUsed + flashBlocks)
     utils.evaluateSubValue(fileCount, @"files before abandon(): the writer's are not committed", baseFiles)
-    utils.evaluateSubValue(inactiveBlockCount(), @"inactive whole blocks on the flash before abandon()", inactiveBlocks)
+    utils.evaluateSubValue(audit.inactiveWrittenCount(), @"inactive whole blocks the writer left on the flash before abandon()", inactiveBlocks)
 
 PRI checkCall(returned, pCall, expectedCode) | errCode
 ' Check the code a call returned and the error() it left are both a code.
@@ -1150,35 +1154,16 @@ PRI checkMoved(pName, seed, oldAddr) | newAddr
     utils.evaluateSubValue(newAddr <> NO_BLOCK, @"the file's body block is found", TRUE)
     utils.evaluateSubValue(newAddr <> NO_BLOCK AND newAddr <> oldAddr, @"its body block is at a different address", TRUE)
 
-PRI inactiveBlockCount() : blockCnt | blockAddr
-' Count the inactive whole blocks the flash holds, read raw by the checker: a writer's first block, or its "w+" head copy.
-
-' @returns blockCnt - the inactive whole blocks the checker's last scan classed
+PRI settleDamage() | bChecked
+' Check the damaged flash with check_full() straight after the damage, while the harness's snapshot still holds the flash the writer's audit left, and settle the expected V7s against inactive leftovers (settleStaleForks()): format() keeps an earlier writer's inactive first block, whose NextID can name the ID of a block the damage leaves unreached.
 
 ' Local Variables:
-' @local blockAddr - the block being looked at
+' @local bChecked - TRUE when the check read every block
 
-    blockCnt := 0
-    if audit.runCheck(FALSE)
-        blockAddr := -1
-        repeat while ++blockAddr < flash.BLOCKS
-            if fsck.block_class(blockAddr) == fsck.CLASS_INACTIVE_WHOLE
-                blockCnt++
-
-PRI inactiveBlock() : foundAddr | blockAddr
-' Find the lowest inactive whole block in the checker's last scan.
-
-' @returns foundAddr - its address, or NO_BLOCK when there is none
-
-' Local Variables:
-' @local blockAddr - the block being looked at
-
-    foundAddr := NO_BLOCK
-    blockAddr := -1
-    repeat while ++blockAddr < flash.BLOCKS
-        if fsck.block_class(blockAddr) == fsck.CLASS_INACTIVE_WHOLE
-            foundAddr := blockAddr
-            quit
+    bChecked := audit.runCheck(TRUE)
+    utils.evaluateSubValue(bChecked, @"check_full() of the damaged flash", TRUE)
+    if bChecked
+        audit.settleStaleForks()
 
 PRI nextIdOf(blockAddr) : nextId
 ' Read the NextID of a block raw.
