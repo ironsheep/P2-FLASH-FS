@@ -128,7 +128,7 @@ The full account is in [Time and wear](../RegresssionTests/THEOPS.md#time-and-we
 
 How much it saves depends on how full the flash is. A whole-flash read grows with the number of blocks in use, because it reads each active block whole, so **RT_full_flash_tests**, which audits every call on a full flash, gains the most. In the other programs the flash is mostly empty and the whole-flash read was already quick, so there the journal adds strength rather than speed.
 
-In that final run all 30 programs passed, 3,335 tests in all, and [How a run is certified](../RegresssionTests/THEOPS.md#how-a-run-is-certified) says how the run was made. Each program's log from the latest certifying run is committed beside it in [Regression Tests](../RegresssionTests/README.md), with that run's counts, including [RT_full_flash_tests.log](../RegresssionTests/RT_full_flash_tests.log).
+In the final run of the v2.2.0 suite all 30 programs passed, 3,335 tests in all, and [How a run is certified](../RegresssionTests/THEOPS.md#how-a-run-is-certified) says how a run is made. [Regression Tests](../RegresssionTests/README.md) gives the counts of the current suite, and each program's log is committed beside it, including [RT_full_flash_tests.log](../RegresssionTests/RT_full_flash_tests.log).
 
 ## What we learned
 
@@ -175,7 +175,7 @@ This is a project supporting our P2 Development Community. Please feel free to c
 - File **Feature Requests** or **Issues** (describing things you are seeing while using our code) at the [Project Issue Tracking Page](https://github.com/ironsheep/P2-FLASH-FS/issues)
 - Fork this repo and then add your code to it. Finally, create a Pull Request to contribute your code back to this repository for inclusion with the projects code. See [CONTRIBUTING](../CONTRIBUTING.md)
 
-*Last Updated: 2026-12-07*
+*Last Updated: 2026-12-09*
 
 ---
 

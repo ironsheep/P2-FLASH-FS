@@ -12,7 +12,7 @@ v2.2.1 (unreleased)
 - Improved: every block written is read back and checked before the file uses it
 - Improved: a lifecycle write that does not take is sent again, then reported as E_FLASH_TIMEOUT
 - Fixed: mount() returns E_BAD_BLOCKS_REMOVED for copies of a block it cannot order
-- Fixed: a block an open file has in use is no longer moved to level wear
+- Fixed: a block an open file holds for its commit is no longer moved by wear leveling
 - Upgrading from an earlier release? See MIGRATING.md
 ```
 
@@ -26,6 +26,7 @@ On this Page:
 - [Quick start](#quick-start) - include it, mount it, use it
 - [Known limits](#known-limits) - what the driver does not check
 - [How to Contribute](#how-to-contribute) - you can contribute to this project
+- [Credits](#credits) - who wrote the driver and helped shape it
 
 Additional pages:
 
@@ -131,7 +132,7 @@ Key features of this Flash Filesystem for the P2 Edge Flash chip:
 
 ### System clock
 
-The driver runs at any system clock up to 320 MHz. Its SPI timing is counted in system clocks, so it has no lower limit: a slower clock makes every operation proportionally slower. It is certified at 320 MHz on a P2 Edge.
+The driver runs at any system clock up to 320 MHz. Its SPI timing is counted in system clocks, so it has no lower limit: a slower clock makes every operation proportionally slower. It has been verified at 320 MHz on a P2 Edge.
 
 `mount()` reads the first byte of every block, and each block in use whole, so it is the longest call most programs make, and the one to plan for at power-up. This table gives its time for a full flash:
 
@@ -171,7 +172,7 @@ PUB main() | status
     status := flash.mount()                 ' start up the FLASH filesystem
 ```
 
-On a flash chip that has never been formatted, every byte is erased, so `mount()` finds no block in use and mounts an empty filesystem, and returns SUCCESS. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, an active block that no file reaches, and all but one of the copies of a block ID that no lifecycle orders, which writes each such block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted. You call `flash.format()` only when you want every file gone: it cancels every block in use and mounts for you.
+On a flash chip that has never been formatted, every byte is erased, so `mount()` finds no block in use and mounts an empty filesystem, and returns SUCCESS. On a flash that holds other data in the filesystem area (past the first 512 KB), `mount()` treats a block as in use only when the life-cycle bits of its first byte say it is active. It cancels an active block that fails its CRC check or holds a field out of range, an active block that no file reaches, and all but one of the copies of a block ID that no lifecycle orders. Each cancel writes the block's first byte. It returns E_BAD_BLOCKS_REMOVED when it cancelled any, with the filesystem mounted. You call `flash.format()` only when you want every file gone: it cancels every block in use and mounts for you.
 
 [Adding to Your Project](DEVELOP.md) has the steps in full, the constants you can override and a complete first program. [Using the API](USING.md) says how each open mode behaves and where we differ from C. Upgrading? See [Migrating](MIGRATING.md). To see the driver at work first, run Jon McPhalen's interactive demo, **cgsm_flash_file_demo.spin2**, which the zip also holds.
 

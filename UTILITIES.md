@@ -6,7 +6,7 @@ Two programs for the Parallax Propeller 2 [P2 or P2X8C4M64P] that check the flas
 
 [![License][license-shield]](LICENSE)
 
-The programs run on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) and read its flash chip. The audit reports the files and blocks the flash holds and each format rule it breaks, and it never writes. The FSCK audits the flash, repairs what it can, and audits it again. Reach for them after a power cut in the middle of a write, when a file will not open, or when `mount()` has returned `E_BAD_BLOCKS_REMOVED`. That code means `mount()` has already cancelled the blocks it found bad or unreached, and removed each file that used a bad one. The audit then shows what the flash holds now, and neither program brings those files back.
+The programs run on the Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB) and read its flash chip. The audit reports the files and blocks the flash holds and each format rule it breaks, and it never writes. The FSCK audits the flash, repairs what it can, and audits it again. Reach for them after a power cut in the middle of a write, when a file will not open, or when `mount()` has returned `E_BAD_BLOCKS_REMOVED`. That code means `mount()` has already cancelled the blocks it found bad or unreached and the copies of a block it could not order, and removed each file that used a bad block. The audit then shows what the flash holds now, and neither program brings those files back.
 
 [What the FSCK repairs](#what-the-fsck-repairs) lists the files it removes, and the audit shows you which files they are before anything is written.
 
@@ -115,7 +115,7 @@ The FSCK does not write to a flash on which the audit finds nothing to repair, a
 | V4, copies the ring cannot order | `mount()` would keep one copy, cancel the others and return `E_BAD_BLOCKS_REMOVED`. Before it does, the FSCK makes each copy it would cancel a separate file, named by adding `~1`, `~2` and so on to the kept file's name |
 | V10, a head with a wrong filename CRC | the head is rewritten with the CRC computed from its name, its data kept |
 | V10, a head with no name | the head is named `fsck_recovered~1`, then `~2`, and so on |
-| V8, two files of one name | the second file is renamed by adding `~1`, `~2` and so on to the last part of its name |
+| V8, two files of one name | the file whose head is at the lower address is renamed by adding `~1`, `~2` and so on to the last part of its name |
 | V9, a file whose name is a folder of another file | the file is renamed the same way |
 
 A new name is the first one that no file has, that no file lies under, and that no file stands for a folder of. A name already near 127 characters has its last part shortened from its end to make room for the suffix, and the folder part stays whole. The report prints the old name and the new one.
@@ -128,7 +128,7 @@ A power cut during a repair leaves what `mount()` already knows how to resolve: 
 
 Build both with **pnut-ts** or **FlexSpin**. The **Propeller Tool** and **PNut** cannot build them.
 
-The checker reads and writes blocks through the driver's raw access methods, which the driver compiles only when the symbol `FLASH_FS_INCLUDE_TEST` is defined (see [Raw access](THEOPSv2.md#raw-access)). Each program defines that symbol and passes it on to the driver with `#pragma exportdef`, a directive that the **Propeller Tool** and **PNut** do not have. Built without the symbol, the driver is the same image as the one that ships. The utility images also carry the raw write methods and the driver's test controls, although the programs never call them.
+The checker reads and writes blocks through the driver's raw access methods, which the driver compiles only when the symbol `FLASH_FS_INCLUDE_TEST` is defined (see [Raw access](THEOPSv2.md#raw-access)). Each program defines that symbol and passes it on to the driver with `#pragma exportdef`, a directive that the **Propeller Tool** and **PNut** do not have. Built without the symbol, the driver is the same image as the one that ships. The utility images also carry the driver's test controls, although the programs never call them.
 
 ```bash
 # compile with debug, in the folder that holds the three utility files and flash_fs.spin2

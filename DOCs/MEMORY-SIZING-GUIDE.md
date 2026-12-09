@@ -56,7 +56,7 @@ These are the figures most programs need, measured with **pnut-ts** v1.55.13 (`-
 | The stack of a cog that calls the folder object | up to 640 B, before the driver's frames | derived from the source (`copyFile()`), not measured; the driver's frames are not measured |
 | Below your program in hub RAM | 6,280 B | the hub base `$01888` ([Section 3](#summary)) |
 
-The driver's buffers and the folder object's per-cog state do not shrink when you use less of them. And a program that gives the folder object and the driver different counts gets a second copy of the driver, 39,698 B larger in the measured case ([Section 10](#10-the-folder-object)).
+The driver's buffers and the folder object's per-cog state do not shrink when you use less of them. And a program that gives the folder object and the driver different counts gets a second copy of the driver, an image of 39,698 B in the measured case ([Section 10](#10-the-folder-object)).
 
 ---
 
@@ -676,7 +676,7 @@ Defaults, with the driver at its defaults (pnut-ts v1.55.13, `-m`):
 
 **flash_fs_folders.spin2** is the folder object, and it declares the driver itself. A program declares the object beside the driver with the same overrides on both, so the compiler builds one driver image and the object's image beside it.
 
-**WARNING:** *Give the two declarations the same counts. The object forwards `MAX_FLASH_BUFFERS`, `FS_FIRST_BLOCK`, `FS_LAST_BLOCK` and `FS_HANDLE_BASE` to its driver as `MAX_FILES_OPEN`, `FIRST_BLOCK`, `LAST_BLOCK` and `HANDLE_BASE`, and your declaration of **flash_fs.spin2** has to carry the same four values. One that differs builds a second driver, with separate block tables and lock over the one flash chip, and the compiler gives no warning. It costs a whole extra image: 81,364 B for a program whose two counts differ (3 on the object, 2 on the driver) against 41,664 B for the same program with matching counts, 39,698 B more (the table below has both rows). Read the OBJECT TREE in the map, as [Section 8](#step-4-measure-your-application) describes: the driver is one image when the declarations agree.*
+**WARNING:** *Give the two declarations the same counts. The object forwards `MAX_FLASH_BUFFERS`, `FS_FIRST_BLOCK`, `FS_LAST_BLOCK` and `FS_HANDLE_BASE` to its driver as `MAX_FILES_OPEN`, `FIRST_BLOCK`, `LAST_BLOCK` and `HANDLE_BASE`, and your declaration of **flash_fs.spin2** has to carry the same four values. One that differs builds a second driver, with separate block tables and lock over the one flash chip, and the compiler gives no warning. It costs a whole extra driver image, 39,698 B here: a program whose two counts differ (3 on the object, 2 on the driver) is 81,364 B, against 41,664 B for the same program with matching counts (the table below has both rows). Read the OBJECT TREE in the map, as [Section 8](#step-4-measure-your-application) describes: the driver is one image when the declarations agree.*
 
 The figures below are from pnut-ts v1.55.13 `-m` on **flash_fs_folders.spin2** as the top-level object, with its overrides at their defaults:
 

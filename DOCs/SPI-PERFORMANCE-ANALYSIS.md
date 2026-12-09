@@ -102,7 +102,7 @@ Each byte requires the cog to **reset and restart the smart pin clock** (`fltl`/
 | 80 MHz | 10.0 MHz | 80 / 8 |
 | 200 MHz | 25.0 MHz | 200 / 8 |
 | 300 MHz | 37.5 MHz | 300 / 8 |
-| 320 MHz | 40.0 MHz | 320 / 8 (the highest supported clock, and the one the driver is certified at) |
+| 320 MHz | 40.0 MHz | 320 / 8 (the highest supported clock, and the one the driver is regression-tested at) |
 
 The driver runs at any system clock up to 320 MHz, with no lower limit; see [System clock](../README.md#system-clock) for what a slower clock costs.
 
@@ -131,14 +131,15 @@ The clocking alone, 8 clocks per bit with no restart, would give 820 µs per blo
 
 We measured how much of a driver-level block read this SPI work takes on v2.1.0, on a P2 Edge at 320 MHz, built with pnut-ts v1.55.12: one `read()` that loads a body block and copies its 4,088 data bytes out, and the raw receive of the same 4 KB block (the read command and 4,096 bytes, with the lock taken and released as `read()` does). Eight measurements gave the same figures, and the remaining 39 µs or so for each block is the Spin2 that finds the block and copies the bytes.
 
-v2.2.0 checks the CRC of each block of a file that a call loads, so that a damaged block is never used or rewritten. The 690 KB read below takes about 205 µs more for each block it loads. The table has the SPI share of a block read: the v2.1.0 share uses the measured receive, and the v2.2.0 share uses the counted 1,139 µs above over the v2.1.0 block read plus 205 µs:
+v2.2.0 checks the CRC of each block of a file that a call loads, so that a damaged block is never used or rewritten. The 690 KB read below takes about 205 µs more for each block it loads. The table has the SPI share of a block read: the v2.1.0 share uses the measured receive, and the v2.2.0 and v2.2.1 shares use the counted 1,139 µs above over the time of a block read. v2.2.0's time is the v2.1.0 block read plus 205 µs, and v2.2.1's is measured from the 690 KB read:
 
 | Driver | Time of a block read | SPI time | Basis of the SPI time | SPI share of a block read |
 | --- | ---: | ---: | --- | ---: |
 | v2.1.0 | 1,191 µs, 381,192 ticks (measured) | 1,152 µs, 368,728 ticks | measured raw receive | 96.7 % |
 | v2.2.0 | about 1,396 µs (1,191 + 205) | 1,139 µs | counted from the source | about 82 % |
+| v2.2.1 | 1,393 µs (measured: 241,000 µs over 173 calls) | 1,139 µs | counted from the source | about 82 % |
 
-The measured 1,152 µs over 1,396 µs would give about 83 %. The 690 KB read of v2.2.1 measured 1,393 µs for each block it loaded (241,000 µs over 173 calls), against the 1,396 µs here.
+Using the measured 1,152 µs in place of the counted 1,139 µs, over 1,396 µs, would give about 83 %.
 
 ### Write Throughput (4 KB Block)
 
@@ -196,7 +197,7 @@ The same writes in v2.2.1 and v2.2.0, timed by **RT_performance_baseline** on a 
 
 In the first four rows and the erase row, the difference is smaller than the larger of the two spreads, so those rows do not tell the two drivers apart. The two single-call rows, the slowest block and the byte after a full head block, differ by more than their spreads; each is one call, on a block the driver picked. The erase is most of a block write: the mean block write less the mean erase leaves about 12.7 ms for v2.2.1 and 12.3 ms for v2.2.0.
 
-**The read-back.** v2.2.1 reads each block it has written back and checks its CRC before it activates the block. Counted from the block read above, we estimated that at about 1,383 µs for each block written: 1,139 µs to read it, about 205 µs for its CRC and about 39 µs of Spin2. The paired runs did not show it. A whole body block took 301 µs longer on v2.2.1, which is less than the 509 µs between v2.2.1's own two runs, and about a fifth of the estimate. The same runs read a block in 1,393 µs, so we still expect the read-back to cost about that. We have not found why the write does not take that much longer, and these four runs do not settle it: take the estimate as arithmetic from the source, and the cost of the read-back as somewhere between 0 and 1.4 ms for each block written.
+v2.2.1 reads each block it has written back and checks its CRC before it activates the block. Counted from the block read above, that should cost about 1,383 µs for each block written: 1,139 µs to read it, about 205 µs for its CRC and about 39 µs of Spin2. The paired runs did not show that cost. A whole body block took 301 µs longer on v2.2.1, which is less than the 509 µs between v2.2.1's two runs, and about a fifth of the estimate. The same runs read a block in 1,393 µs, so we still expect the read-back to cost about that, and we have not found why the write does not take that much longer. Four runs do not settle it. Read the estimate as arithmetic from the source, and the cost of the read-back as somewhere between 0 and 1.4 ms for each block written.
 
 The same 690 KB write, as a rate in decimal KB/s (1 KB/s = 1,000 bytes a second): 706,560 bytes in 10,197,126 µs is 69.3 KB/s, and in 10,114,395 µs is 69.9 KB/s.
 
@@ -417,6 +418,7 @@ These rows are arithmetic on the clock rate and show the SPI time only, at 320 M
 | Streamer, `$0B`, sysclk/2.5 (theoretical) | 128 MHz | 256 µs | 4.5x |
 
 At 320 MHz sysclk, sysclk/2 = 160 MHz, which exceeds the chip's 133 MHz maximum. sysclk/4 is the fastest clock below the limit that the smart-pin clock of [Section 1](#clock-generation) can make, because that clock changes state after a whole number of system clocks (`wxpin #4` is 4 clocks per transition, `#2` would be 2): the SPI clock is sysclk divided by 2, 4, 6 and so on. A smart pin in pulse mode (`P_PULSE`) can make a 3-clock period, but it is high for 1 clock and low for 2, and we have not checked that uneven clock against the chip's minimum clock high and low times. No smart-pin mode counts half a system clock, so sysclk/2.5 is not available that way at all.
+
 #### Dual SPI (If Implemented)
 
 | Configuration | SPI Clock | 4 KB SPI Time | vs. Current SPI Time |

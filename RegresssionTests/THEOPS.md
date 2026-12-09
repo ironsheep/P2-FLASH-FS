@@ -335,7 +335,7 @@ Six more steps audit a new file whose head stands one lifecycle on from 011. A m
 | a two-block file's head planted a step on | its own block, programmed raw again one lifecycle on | `expectMovedUpTo(1)`, the bound of its moves | fails: one head step against none allowed |
 | the planted head within a head bound | the same | `expectMovedUpTo(1)` and `expectHeadMoved(1)` | passes |
 
-The two steps that hold writes use `TEST_holdWrites()`, which the v2.2.0 driver lacks, and are left out of that build.
+The two steps of the repair table above that hold writes use `TEST_holdWrites()`, which the v2.2.0 driver lacks, and a build against that driver leaves them out.
 
 Further steps prove the rules for a move that the driver's own pick makes. Each passes the state the driver leaves and must fail a copy that differs from it:
 
@@ -430,7 +430,14 @@ The journal changes what an audit reads. A fast `check()` is two short raw reads
 | **RT_full_flash_tests**, the same tests in both runs | about 24 min | 8 min 55 s |
 | The 30 programs | about 2 h 28 min | 2 h 07 min |
 
-**NOTE:** *The whole-flash times were measured with an earlier version of the test harness than the journaled times. The journaled times are from the v2.2.0 run. In the v2.2.1 run **RT_full_flash_tests** took 11 min 41 s, and the 32 programs, the two that test the bus instrument included, 2 h 34 min.*
+**NOTE:** *The whole-flash times were measured with an earlier version of the test harness than the journaled times.*
+
+The journaled audit, in the final run of each release's suite:
+
+| Run, on the P2 Edge Module | v2.2.0 suite | v2.2.1 suite |
+| --- | --- | --- |
+| **RT_full_flash_tests** | 8 min 55 s | 11 min 41 s |
+| All the programs | 2 h 07 min, 30 programs | 2 h 34 min, 32 programs: the two that test the bus instrument included |
 
 A whole-flash read grows with the blocks in use, because it reads each active block whole, so the time the journal saves is largest on a full flash. **RT_full_flash_tests** audits every call on a full flash, and its run is nearly two thirds shorter. In the other programs the flash is mostly empty and the whole-flash read is already quick, so the journal adds checks there and saves little time.
 

@@ -6,8 +6,8 @@ Every block the driver writes is checked before it is used, and `mount()` report
 
 ### Improvements
 
-- Each block written is read back and checked against its CRC before it is activated. A block that fails is written again to another free block
-- `E_FLASH_TIMEOUT` also reports a write that did not take. An activation or a cancel that reads back wrong is sent once more before the call fails
+- Each block written is read back and checked against its CRC before it is activated. One that fails is written again to another free block
+- `E_FLASH_TIMEOUT` also reports a write that did not take. An activation or cancel that reads back wrong is sent once more before the call fails
 
 ### Bug Fixes
 
@@ -17,8 +17,8 @@ Every block the driver writes is checked before it is used, and `mount()` report
 
 ### Known Issues
 
-- `string_for_error()` still describes `E_FLASH_TIMEOUT` as "Flash chip did not finish an erase or program in time, filesystem unmounted". The code also reports a write that did not take
-- `string_for_error()` still describes `E_BAD_BLOCKS_REMOVED` as "Block bit failure detected, bad blocks removed". The code also reports copies of a block that `mount()` could not order, and a copy it cancelled may hold good data
+- `string_for_error(E_FLASH_TIMEOUT)` reads "Flash chip did not finish an erase or program in time, filesystem unmounted". The code also reports a write that did not take
+- `string_for_error(E_BAD_BLOCKS_REMOVED)` reads "Block bit failure detected, bad blocks removed". The code also reports copies of a block `mount()` could not order, and the cancelled copy may hold newer data
 
 ## v2.2.0 (2026-12-07)
 
