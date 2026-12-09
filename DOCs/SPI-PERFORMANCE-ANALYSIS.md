@@ -7,18 +7,18 @@ Flash FS - a filesystem for the FLASH chip on the P2 Edge Module.
 
 On this page you'll learn how the SPI implementation in **flash_fs.spin2** works, what the W25Q128JV flash chip can do, where the time goes in a read, a write and a mount, and whether the streamer of the Parallax Propeller 2 [P2 or P2X8C4M64P] could improve throughput.
 
-- **Driver**: flash\_fs v2.2.0
+- **Driver**: flash\_fs v2.2.1
 - **Flash chip**: Winbond W25Q128JV (128 Mbit / 16 MB)
 - **Hardware**: Parallax P2 Edge Module (#P2-EC, or the #P2-EC32MB), measured on a Rev D #P2-EC. Both modules carry the flash chip on P58-P61
 
 ## Quick answers
 
-The measured figures are from **RT_performance_baseline** on a P2 Edge at 320 MHz, built with **pnut-ts** v1.55.13, in one run of v2.2.0. Rates are decimal KB/s (1 KB/s = 1,000 bytes a second). The file is 690 KB of 1,024 bytes, 706,560 bytes.
+The measured figures are from **RT_performance_baseline** on a P2 Edge at 320 MHz, built with **pnut-ts** v1.55.13, in two runs of v2.2.1, alternating with two runs of v2.2.0 for comparison. Rates are decimal KB/s (1 KB/s = 1,000 bytes a second). The file is 690 KB of 1,024 bytes, 706,560 bytes.
 
 | Question | Answer | Conditions |
 |---|---|---|
-| How fast does a file read? | 2,938 KB/s (706,560 bytes in 240,454 µs) | the CRC of each block of the file that a call loads is checked; [Section 2](#read-throughput-4-kb-block) |
-| How fast does a file write? | 76.6 KB/s (706,560 bytes in 9,229,748 µs) | a freshly formatted flash, each target block steered so no wear-leveling move happens; the flash alone caps it at 79.7 KB/s; [Section 2](#write-throughput-4-kb-block) |
+| How fast does a file read? | 2,932 KB/s (706,560 bytes in 241,000 µs, the same in both runs) | the CRC of each block of the file that a call loads is checked; [Section 2](#read-throughput-4-kb-block) |
+| How fast does a file write? | 69.3 to 69.9 KB/s (706,560 bytes in 10,197,126 and 10,114,395 µs, the two runs) | a freshly formatted flash, the driver picks each target block as it does for any program, and each block is read back and checked before it is activated; the flash alone caps it at 79.7 KB/s; [Section 2](#write-throughput-4-kb-block) |
 | What is the slowest one block can take to write? | 448 ms | arithmetic from the datasheet's maximum times, not a measurement; [Section 2](#write-throughput-4-kb-block) |
 | What does `mount()` cost? | 0.46 s with 294 blocks in use, at 320 MHz | it grows with the blocks in use, and by clock it is in the README's [System clock](../README.md#system-clock) table; [Section 2](#mount-time) |
 
@@ -138,7 +138,7 @@ v2.2.0 checks the CRC of each block of a file that a call loads, so that a damag
 | v2.1.0 | 1,191 µs, 381,192 ticks (measured) | 1,152 µs, 368,728 ticks | measured raw receive | 96.7 % |
 | v2.2.0 | about 1,396 µs (1,191 + 205) | 1,139 µs | counted from the source | about 82 % |
 
-The measured 1,152 µs over 1,396 µs would give about 83 %.
+The measured 1,152 µs over 1,396 µs would give about 83 %. The 690 KB read of v2.2.1 measured 1,393 µs for each block it loaded (241,000 µs over 173 calls), against the 1,396 µs here.
 
 ### Write Throughput (4 KB Block)
 
@@ -171,7 +171,7 @@ On top of that, each block pays for the SPI transfers (command bytes, 16 pages o
 
 At 49 ms of Spin2 on top of the flash time, v2.0.0 wrote at about half the flash-bound ceiling.
 
-**RT_performance_baseline** (v2.2.0) timed the writes on a freshly formatted flash, with the block each write takes chosen in advance, so no wear-leveling move happens inside a timed write. On a populated flash a write can move a block in use first, which adds a read, an erase and a program; that added time is not measured here. The v2.0.0 and v2.1.0 figures below come from earlier runs of the same measurement, and they do not record whether their blocks were chosen this way.
+**RT_performance_baseline** timed the writes on a freshly formatted flash. The driver picks every block a write takes, as it does for any program, so a write whose pick lands on a block in use includes the move of that block, which adds a read, an erase and a program. Few blocks are in use on a flash just formatted, so a pick like that is rare in these runs, and the time of a move is not measured here. The v2.0.0 and v2.1.0 figures below come from earlier runs of the same measurement, and they do not record how their blocks were chosen, so the v2.2.0 and v2.2.1 figures are not compared with them.
 
 Measured on a P2 Edge at 320 MHz (1 µs = 320 ticks), built with pnut-ts v1.55.12; each figure is the median of three runs of each driver:
 
@@ -182,20 +182,27 @@ Measured on a P2 Edge at 320 MHz (1 µs = 320 ticks), built with pnut-ts v1.55.1
 | 690 KB: `write()` calls and `close()` | 5,367,389,336 | 16,773,091 | 3,092,863,608 | 9,665,198 | 1.7x faster |
 | one whole body block of the 690 KB file, mean `write()` | 30,984,142 | 96,825 | 17,889,506 | 55,904 | 1.7x faster |
 
-The same writes in v2.2.0, timed by **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in one run. The v2.1.0 column is the table above, built with pnut-ts v1.55.12:
+The same writes in v2.2.1 and v2.2.0, timed by **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13. Each driver ran twice, the runs alternating (v2.2.1, v2.2.0, v2.2.1, v2.2.0). Every figure is in µs. The spread is the difference between one driver's two runs, and the last column is v2.2.1's mean less v2.2.0's:
 
-| Write | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
-| --- | ---: | ---: | ---: | --- |
-| 4 KB: `write()` calls and `close()` | 100,709 | 33,416,920 | 104,427 | 4 % slower |
-| 64 KB: `write()` calls and `close()` | 972,058 | 288,999,496 | 903,123 | 7 % faster |
-| 690 KB: `write()` calls and `close()` | 9,665,198 | 2,953,519,672 | 9,229,748 | 5 % faster |
-| one whole body block of the 690 KB file, mean `write()` | 55,904 | 17,078,818 | 53,371 | 5 % faster |
-
-The same 690 KB write, as a rate in decimal KB/s (1 KB/s = 1,000 bytes a second): 706,560 bytes in 9,229,748 µs is 76.6 KB/s.
-
-| 690 KB write | v2.0.0 | v2.1.0 | v2.2.0 | Flash-bound ceiling |
+| Write | v2.2.1, two runs | v2.2.0, two runs | Spread, v2.2.1 and v2.2.0 | Difference of the means |
 | --- | ---: | ---: | ---: | ---: |
-| Rate | 42.1 KB/s | 73.1 KB/s (92 % of the ceiling) | 76.6 KB/s (96 % of the ceiling) | 79.7 KB/s |
+| 4 KB: `write()` calls and `close()` | 108,378 and 106,570 | 100,114 and 107,339 | 1,808 and 7,225 | +3,748 (+3.6 %) |
+| 64 KB: `write()` calls and `close()` | 1,058,867 and 924,200 | 964,280 and 915,250 | 134,667 and 49,030 | +51,769 (+5.5 %) |
+| 690 KB: `write()` calls and `close()` | 10,114,395 and 10,197,126 | 10,124,115 and 10,075,625 | 82,731 and 48,490 | +55,891 (+0.55 %) |
+| one whole body block of the 690 KB file, mean `write()` | 58,506 and 59,015 | 58,600 and 58,319 | 509 and 281 | +301 (+0.5 %) |
+| one whole body block, slowest `write()` | 124,112 and 124,285 | 120,188 and 120,549 | 173 and 361 | +3,830 (+3.2 %) |
+| `write()` of the one byte after a full head block | 55,245 and 54,723 | 52,028 and 51,318 | 522 and 710 | +3,311 (+6.4 %) |
+| sector erase alone, mean over the blocks the 690 KB write programmed | 46,258 and 45,786 | 46,274 and 46,025 | 472 and 249 | -128 (-0.3 %) |
+
+In the first four rows and the erase row, the difference is smaller than the larger of the two spreads, so those rows do not tell the two drivers apart. The two single-call rows, the slowest block and the byte after a full head block, differ by more than their spreads; each is one call, on a block the driver picked. The erase is most of a block write: the mean block write less the mean erase leaves about 12.7 ms for v2.2.1 and 12.3 ms for v2.2.0.
+
+**The read-back.** v2.2.1 reads each block it has written back and checks its CRC before it activates the block. Counted from the block read above, we estimated that at about 1,383 µs for each block written: 1,139 µs to read it, about 205 µs for its CRC and about 39 µs of Spin2. The paired runs did not show it. A whole body block took 301 µs longer on v2.2.1, which is less than the 509 µs between v2.2.1's own two runs, and about a fifth of the estimate. The same runs read a block in 1,393 µs, so we still expect the read-back to cost about that. We have not found why the write does not take that much longer, and these four runs do not settle it: take the estimate as arithmetic from the source, and the cost of the read-back as somewhere between 0 and 1.4 ms for each block written.
+
+The same 690 KB write, as a rate in decimal KB/s (1 KB/s = 1,000 bytes a second): 706,560 bytes in 10,197,126 µs is 69.3 KB/s, and in 10,114,395 µs is 69.9 KB/s.
+
+| 690 KB write | v2.0.0 | v2.1.0 | v2.2.0 | v2.2.1 | Flash-bound ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rate | 42.1 KB/s | 73.1 KB/s (92 % of the ceiling) | 69.8 to 70.1 KB/s (88 % of the ceiling) | 69.3 to 69.9 KB/s (87 to 88 % of the ceiling) | 79.7 KB/s |
 
 No SPI or Spin2 change takes a block write below the 51.4 ms floor; [Section 3](#write-performance) says why.
 
@@ -215,13 +222,15 @@ Measured as above (the v2.0.0 and v2.1.0 figures, last measured at v2.1.0), on a
 | `mount()` | 147,141,832 | 459,818 | 146,211,792 | 456,911 | within 2 % |
 | `format()`, including its mount | 36,534,024 | 114,168 | 36,044,888 | 112,640 | within 2 % |
 
-The same three calls in v2.2.0, timed by **RT_performance_baseline** on the same population (294 blocks in use) on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in one run. The v2.1.0 column is the table above, built with pnut-ts v1.55.12:
+The same three calls in v2.2.0 and v2.2.1, timed by **RT_performance_baseline** on the same population (294 blocks in use) on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in two runs of each driver, alternating. The v2.1.0 column is the table above, built with pnut-ts v1.55.12:
 
-| Call | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
-| --- | ---: | ---: | ---: | --- |
-| `can_mount()` of the unmounted flash | 461,313 | 147,823,856 | 461,949 | within 2 % |
-| `mount()` | 456,911 | 146,217,656 | 456,930 | within 2 % |
-| `format()`, including its mount | 112,640 | 35,899,832 | 112,186 | within 2 % |
+| Call | v2.1.0 µs | v2.2.0 µs, two runs | v2.2.1 µs, two runs | v2.2.1 over v2.2.0, means |
+| --- | ---: | ---: | ---: | ---: |
+| `can_mount()` of the unmounted flash | 461,313 | 460,811 and 460,857 | 461,417 and 461,259 | +504 µs (+0.1 %) |
+| `mount()` | 456,911 | 456,922 and 456,922 | 457,068 and 457,069 | +147 µs (under 0.1 %) |
+| `format()`, including its mount | 112,640 | 112,134 and 112,134 | 117,173 and 117,173 | +5,039 µs (+4.5 %) |
+
+`mount()` and `can_mount()` are within 2 % of v2.1.0 in both drivers. `format()` takes 5,039 µs longer on v2.2.1, the same to the tick in both runs of each driver.
 
 At 1,139 µs per block, the full reads of the 294 blocks are about 335 ms of the 457 ms `mount()` takes.
 
@@ -236,16 +245,16 @@ Measured as above:
 | 690 KB: `read()` calls | 2,016,909,488 | 6,302,842 | 65,665,464 | 205,204 | 30.7x faster |
 | `seek()` from the start to the last byte of the 690 KB file | 1,942,088 | 6,069 | 1,260,464 | 3,938 | 1.5x faster |
 
-The same reads in v2.2.0, which checks the CRC of each block a read or a seek loads, timed by **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in one run. The v2.1.0 column is the table above, built with pnut-ts v1.55.12:
+The same reads in v2.2.0 and v2.2.1, which check the CRC of each block a read or a seek loads, timed by **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in two runs of each driver. Each figure was the same, to the tick, in both runs of its driver. The v2.1.0 column is the table above, built with pnut-ts v1.55.12:
 
-| Read or seek | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
-| --- | ---: | ---: | ---: | --- |
-| 4 KB: `read()` calls | 1,217 | 455,248 | 1,422 | 17 % slower |
-| 64 KB: `read()` calls | 19,110 | 7,164,688 | 22,389 | 17 % slower |
-| 690 KB: `read()` calls | 205,204 | 76,945,456 | 240,454 | 17 % slower |
-| `seek()` from the start to the last byte of the 690 KB file | 3,938 | 1,330,256 | 4,157 | 6 % slower |
+| Read or seek | v2.1.0 µs | v2.2.0 µs | v2.2.1 ticks | v2.2.1 µs | v2.2.1 over v2.1.0 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 4 KB: `read()` calls | 1,217 | 1,424 | 455,776 | 1,424 | 17 % slower |
+| 64 KB: `read()` calls | 19,110 | 22,414 | 7,180,472 | 22,438 | 17 % slower |
+| 690 KB: `read()` calls | 205,204 | 240,725 | 77,120,144 | 241,000 | 17 % slower |
+| `seek()` from the start to the last byte of the 690 KB file | 3,938 | 4,158 | 1,328,008 | 4,150 | 5 % slower |
 
-The typed calls, timed the same way, cost this for each call. These are the v2.0.0 and v2.1.0 figures, last measured at v2.1.0: the v2.2.0 run times no typed calls.
+The typed calls, timed the same way, cost this for each call. These are the v2.0.0 and v2.1.0 figures, last measured at v2.1.0: the v2.2.0 and v2.2.1 runs time no typed calls.
 
 | Call, mean per call | v2.0.0 ticks | v2.0.0 µs | v2.1.0 ticks | v2.1.0 µs | Change |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -264,21 +273,23 @@ The `rd_byte()` and `wr_byte()` rows cost more in v2.1.0 because each call re-te
 
 v2.2.0 checks every name a call creates against the file-or-folder rule: no folder of the name may be a file, and no file may lie under the name. The check reads the start of each file's name in the same pass over the flash that looks the name up, so it adds to the time of creating a name, and the extra time grows with the number of files.
 
-`open()` in mode "w" of a name no file has, closed with nothing written, timed by **RT_performance_baseline** on a P2 Edge at 320 MHz. The v2.2.0 figures were built with pnut-ts v1.55.13, in one run; the v2.1.0 figures were built with pnut-ts v1.55.12, and each was the same, to the tick, in three runs:
+`open()` in mode "w" of a name no file has, closed with nothing written, timed by **RT_performance_baseline** on a P2 Edge at 320 MHz. The v2.2.0 and v2.2.1 figures were built with pnut-ts v1.55.13, and each was the same, to the tick, in both of two runs; the v2.1.0 figures were built with pnut-ts v1.55.12, and each was the same, to the tick, in three runs:
 
-| Files on the flash | v2.1.0 ticks | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | Change |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 1 | 1,831,872 | 5,724 | 1,909,552 | 5,967 | 4 % slower |
-| 50 | 2,017,944 | 6,306 | 2,586,712 | 8,083 | 28 % slower |
-| 100 | 2,208,528 | 6,901 | 3,278,520 | 10,245 | 48 % slower |
+| Files on the flash | v2.1.0 ticks | v2.1.0 µs | v2.2.0 ticks | v2.2.0 µs | v2.2.1 ticks | v2.2.1 µs | v2.2.1 over v2.1.0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 1,831,872 | 5,724 | 1,909,528 | 5,967 | 1,846,176 | 5,769 | 1 % slower |
+| 50 | 2,017,944 | 6,306 | 2,585,120 | 8,078 | 2,523,008 | 7,884 | 25 % slower |
+| 100 | 2,208,528 | 6,901 | 3,275,328 | 10,235 | 3,214,368 | 10,044 | 46 % slower |
+
+v2.2.1 opens a new name about 195 µs faster than v2.2.0 at each count.
 
 From the rows above, each file on the flash adds this to the opening of a new name:
 
-| Cost for each file on the flash | v2.1.0 | v2.2.0 |
-| --- | ---: | ---: |
-| `open()` of a new name | about 12 µs | about 43 µs |
+| Cost for each file on the flash | v2.1.0 | v2.2.0 | v2.2.1 |
+| --- | ---: | ---: | ---: |
+| `open()` of a new name | about 12 µs | about 43 µs | about 43 µs |
 
-Opening a file that exists and every other call skip the check and run as in v2.1.0.
+Opening a file that exists and every other call skip the check and run as in v2.1.0. The `open()` of a file for reading, with 1, 50 and 100 files on the flash, moved by up to 5.2 ms between runs of the same driver (from 2,445 to 7,693 µs at 50 files in v2.2.0), so its times are in the log of **RT_performance_baseline** and not in a table here.
 
 ---
 
@@ -505,7 +516,7 @@ This benefit is architectural, since the transfer itself gets no faster.
 | 4 KB block read (SPI only) | 364,544 clocks, 1,139 µs at 320 MHz (counted from the source) | SPI loop: 89 clocks per byte |
 | 4 KB block write (flash only) | 51.4 ms at the datasheet's typical times | Flash erase (45 ms) + 16 page programs (6.4 ms) |
 | `mount()` | N active blocks x the block-read time, plus 3,968 first-byte reads | Active blocks read whole and CRC'd |
-| Driver-level read, write and mount rates | read 690 KB in 240,454 µs (2,938 KB/s) in v2.2.0, with the CRC of each block of the file that a call loads checked (205,204 µs in v2.1.0); write 690 KB in 9,229,748 µs (76.6 KB/s); `mount()` of 104 files in 294 blocks in 456,930 µs; the v2.2.0 figures are from **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in one run | Spin2, SPI and flash together |
+| Driver-level read, write and mount rates | read 690 KB in 241,000 µs (2,932 KB/s) in v2.2.1, with the CRC of each block of the file that a call loads checked (205,204 µs in v2.1.0); write 690 KB in 10,197,126 and 10,114,395 µs (69.3 and 69.9 KB/s); `mount()` of 104 files in 294 blocks in 457,068 and 457,069 µs; the v2.2.1 figures are from **RT_performance_baseline** on a Parallax P2 Edge Module (#P2-EC) at 320 MHz, built with pnut-ts v1.55.13, in two runs | Spin2, SPI and flash together |
 
 ### Could the Streamer Help?
 
@@ -519,7 +530,7 @@ This benefit is architectural, since the transfer itself gets no faster.
 ### Recommended Path
 
 1. **The Spin2 copies already move runs of bytes** (since v2.1.0), so the SPI share of a block read is what is left to shorten.
-2. **The SPI share of a block read is about 82 %** in v2.2.0, with the CRC check ([Section 2](#read-throughput-4-kb-block)), and that share bounds what a streamer can gain.
+2. **The SPI share of a block read is about 82 %** in v2.2.0 and v2.2.1, with the CRC check ([Section 2](#read-throughput-4-kb-block)), and that share bounds what a streamer can gain.
 3. **Switch to Fast Read (`$0B`)** - minimal code change, prerequisite for everything else that raises the clock.
 4. **Add the streamer for block reads** - moderate effort, gain bounded by the SPI share.
 5. **Consider Dual SPI** - higher effort, verify signal integrity.

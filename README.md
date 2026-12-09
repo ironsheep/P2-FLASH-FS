@@ -104,7 +104,7 @@ Will it fit your project?
 | Question | Answer |
 | --- | --- |
 | How big is it? | 3,968 blocks of 4 KB; up to 3,968 files; filenames of 1 to 127 characters; the largest single file is 16,221,052 bytes ([how that is worked out](THEOPSv2.md#a-file-is-comprised-of-blocks)) |
-| How much hub RAM? | The driver compiled by itself, at the default of 2 open files, takes 34,468 bytes: 34,460 of code and data and 8 of VAR, built with **pnut-ts** v1.55.13 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). Your program's code comes on top of that, and each open file beyond 2 adds 4,264 bytes. The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
+| How much hub RAM? | The driver compiled by itself, at the default of 2 open files, takes 35,444 bytes: 35,436 of code and data and 8 of VAR, built with **pnut-ts** v1.55.13 ([Memory Sizing Guide](DOCs/MEMORY-SIZING-GUIDE.md#3-driver-standalone-reading-the-map-file)). Your program's code comes on top of that, and each open file beyond 2 adds 4,264 bytes. The folder object adds the amount that [FOLDERS.md](FOLDERS.md#what-it-costs-in-hub-ram) gives |
 | Which board? | The P2 Edge Module; the driver uses pins P58 to P61 |
 | Which compilers? | **pnut-ts** v1.55.13: the driver, the folder object and the full regression suite, run on a P2 Edge ([Regression Tests](./RegresssionTests/README.md)); the demos and the example compile with no warning. **FlexSpin** 7.6.1: the driver, the folder object, the demos, the example, the audit and the FSCK compile with no warning or error. **Propeller Tool**: not tested, and it cannot build the audit or the FSCK, which need **pnut-ts** or **FlexSpin** ([Utilities](UTILITIES.md#building-them)). |
 

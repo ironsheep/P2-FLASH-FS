@@ -382,7 +382,9 @@ On the board, each journal build fails only on the checks it targets. With the d
 
 Stronger and slower again, a mutant is a copy of the driver with one decision changed: a block not cancelled, a lifecycle one step too far, a name copied one character short. It is built with `--driver` and sealed with `--add-variant`, and the suite must fail on it at the test that checks that decision. Each mutant names the test it must fail at, and a mutant the suite lets through is a hole in the suite. One of them programs one extra page into the block below each block a write programs. When that block is free (erased, or cancelled), the whole-flash read cannot see it: the fast tier reads two longs of such a block, and the extra page lands past them. The journal names the block. **RT_read_write_block_tests** fails at the audit of each of its one-, two- and three-block writes, with the finding that a command programmed a block no expectation accounts for, and every one of its group ends passes, so only the journal catches this mutant.
 
-The final run of the v2.2.0 suite built 33 one-change driver mutants, each against the program written to catch it, and every one failed its program, so none survived. Before the run we derived from the code which test each mutant should fail first, and in 31 of the 33 the run failed first exactly there. The other two differed. In the first, two earlier tests that the same change reaches failed first, and the derived test failed after them. In the second, `format()` itself reported the damage: the format left the top block active, the mount inside it removed that block, and `format()` returned `E_BAD_BLOCKS_REMOVED` where the test expects `SUCCESS`, so the run ended at that test. A mutant shows only that the suite catches that one change, so 33 caught is not a measure of coverage.
+The run of the v2.2.0 suite built 33 one-change driver mutants, each against the program written to catch it, and every one failed its program, so none survived. Before the run we derived from the code which test each mutant should fail first, and in 31 of the 33 the run failed first exactly there. The other two differed. In the first, two earlier tests that the same change reaches failed first, and the derived test failed after them. In the second, `format()` itself reported the damage: the format left the top block active, the mount inside it removed that block, and `format()` returned `E_BAD_BLOCKS_REMOVED` where the test expects `SUCCESS`, so the run ended at that test. A mutant shows only that the suite catches that one change, so 33 caught is not a measure of coverage.
+
+The final run of the v2.2.1 suite built 18 one-change mutants, each a change to a line that release touched and each built to stop at its first failed test, and every one failed its program, so none survived. Before the run we named the test each should fail at, and in 17 of the 18 the run stopped exactly there. The 18th, a `deleteFile()` that leaves the blocks of the file it deletes, was named at or before test 7 of **RT_folders_api_tests** and stopped at test 5, on its own finding: `mount()` returned `E_BAD_BLOCKS_REMOVED` where the test expects `SUCCESS`, and the audit had named the blocks the delete left active in test 4.
 
 ## How a run is certified
 
@@ -400,7 +402,7 @@ The same rule holds for the checker. Its journaled entry, `check_journaled()`, i
 
 A program passes when its log holds a `RESULT: PASS` line whose counts agree. The runner marks a log FAIL for any `BAD TEST COUNTS` line, for a `RESULT: FAIL` line, for a compiler message other than the banner lines, or for a timeout, and UNKNOWN for a log with no usable summary. The log of each program's last plain run is committed beside it, and [Regression Tests](README.md) gives its counts.
 
-The final run of the v2.2.0 suite passed in every program, with images built by **pnut-ts** v1.55.13 on a #P2-EC at a 320 MHz system clock. [Regression Tests](README.md) has the counts of each program and the total.
+The final run of the v2.2.1 suite passed in every program, with images built by **pnut-ts** v1.55.13 on a #P2-EC at a 320 MHz system clock. [Regression Tests](README.md) has the counts of each program and the total.
 
 ## The wins
 
@@ -428,7 +430,7 @@ The journal changes what an audit reads. A fast `check()` is two short raw reads
 | **RT_full_flash_tests**, the same tests in both runs | about 24 min | 8 min 55 s |
 | The 30 programs | about 2 h 28 min | 2 h 07 min |
 
-**NOTE:** *The whole-flash times were measured with an earlier version of the test harness than the journaled times.*
+**NOTE:** *The whole-flash times were measured with an earlier version of the test harness than the journaled times. The journaled times are from the v2.2.0 run. In the v2.2.1 run **RT_full_flash_tests** took 11 min 41 s, and the 32 programs, the two that test the bus instrument included, 2 h 34 min.*
 
 A whole-flash read grows with the blocks in use, because it reads each active block whole, so the time the journal saves is largest on a full flash. **RT_full_flash_tests** audits every call on a full flash, and its run is nearly two thirds shorter. In the other programs the flash is mostly empty and the whole-flash read is already quick, so the journal adds checks there and saves little time.
 

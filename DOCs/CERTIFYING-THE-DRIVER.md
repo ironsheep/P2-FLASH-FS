@@ -128,7 +128,7 @@ The full account is in [Time and wear](../RegresssionTests/THEOPS.md#time-and-we
 
 How much it saves depends on how full the flash is. A whole-flash read grows with the number of blocks in use, because it reads each active block whole, so **RT_full_flash_tests**, which audits every call on a full flash, gains the most. In the other programs the flash is mostly empty and the whole-flash read was already quick, so there the journal adds strength rather than speed.
 
-In that final run all 30 programs passed, 3,335 tests in all (the count is also in [Regression Tests](../RegresssionTests/README.md), and [How a run is certified](../RegresssionTests/THEOPS.md#how-a-run-is-certified) says how the run was made). Each program's log is committed beside it in [Regression Tests](../RegresssionTests/README.md), including [RT_full_flash_tests.log](../RegresssionTests/RT_full_flash_tests.log).
+In that final run all 30 programs passed, 3,335 tests in all, and [How a run is certified](../RegresssionTests/THEOPS.md#how-a-run-is-certified) says how the run was made. Each program's log from the latest certifying run is committed beside it in [Regression Tests](../RegresssionTests/README.md), with that run's counts, including [RT_full_flash_tests.log](../RegresssionTests/RT_full_flash_tests.log).
 
 ## What we learned
 

@@ -76,7 +76,7 @@ The report counts every block of the filesystem in one class. Each class is defi
 
 | Term | What it is |
 | --- | --- |
-| block address and ID | The address is where the block sits in the filesystem, as in `block $0F7F`. The ID is the block's logical number, as in `ID 3_966`, and the blocks of a file point at one another by ID |
+| block address and ID | The address is where the block sits in the filesystem, as in `block $0F47`. The ID is the block's logical number, as in `ID 3_966`, and the blocks of a file point at one another by ID |
 | active | A block that is part of the filesystem now. Rules V1 to V7 apply to it |
 | cancelled | A block that was freed by clearing its lifecycle bits. It held data once and is free: the next write that takes it erases it first. A cancelled block is never a problem |
 | erased | A block that still reads all `$FF`. It is free |
@@ -173,16 +173,16 @@ The audit of a clean flash that holds four files, two of them in the folder `log
 
 ```text
 FLASH FILE SYSTEM AUDIT: reads the flash, never writes it
-DRIVER: 2.2.0
+DRIVER: 2.2.1
 NOT CHECKED: V11, a change to a block outside the file system
 CHECKING: every block is read, which takes some seconds
 FILES: 4
-BLOCKS: 3_968 in all, 0 erased, 11 active, 3_957 cancelled
+BLOCKS: 3_968 in all, 730 erased, 11 active, 3_227 cancelled
 BLOCKS: 0 inactive and whole, 0 inactive and part written, 0 not read
-FILE: 120 bytes, 1 blocks, head $0B95, name config.txt
-FILE: 9_000 bytes, 3 blocks, head $02D0, name log/day2.txt
-FILE: 5_000 bytes, 2 blocks, head $0451, name log/day1.txt
-FILE: 20_000 bytes, 5 blocks, head $031F, name data.bin
+FILE: 120 bytes, 1 blocks, head $0574, name config.txt
+FILE: 9_000 bytes, 3 blocks, head $0A91, name log/day2.txt
+FILE: 5_000 bytes, 2 blocks, head $0E77, name log/day1.txt
+FILE: 20_000 bytes, 5 blocks, head $0ECC, name data.bin
 LEFTOVERS: 0, not problems and not in the count below
 AUDIT: CLEAN
 ```
@@ -191,20 +191,20 @@ The FSCK on a flash with two faults: two files named `notes.txt`, and a file `se
 
 ```text
 FLASH FILE SYSTEM CHECK: audits the flash, repairs it, and audits it again
-DRIVER: 2.2.0
+DRIVER: 2.2.1
 NOT CHECKED: V11, a change to a block outside the file system
 CHECKING: every block is read, which takes some seconds
 BEFORE: FILES: 4, LEFTOVERS: 0
-BEFORE: BLOCKS: 3_968 in all, 2 erased, 6 active, 3_960 cancelled, 0 inactive
+BEFORE: BLOCKS: 3_968 in all, 730 erased, 6 active, 3_232 cancelled, 0 inactive
 BEFORE: PROBLEMS: 2
-BEFORE: PROBLEM: V8, two files have one name, block $0F7F, ID 3_966, file notes.txt
-BEFORE: PROBLEM: V10, a head's name or its filename CRC is not valid, block $0F7D, ID 3_965, file settings.ini
+BEFORE: PROBLEM: V8, two files have one name, block $0F47, ID 3_966, file notes.txt
+BEFORE: PROBLEM: V10, a head's name or its filename CRC is not valid, block $09AC, ID 3_965, file settings.ini
 REPAIRING: the file system is unmounted while blocks are written raw
-REPAIR: V10 head $0F7D: filename CRC rewritten from its name settings.ini, head now at block $0F7B
+REPAIR: V10 head $09AC: filename CRC rewritten from its name settings.ini, head now at block $0009
 REPAIR: V8 two files are named notes.txt: the one at the lower head block renamed notes.txt~1
 REPAIRS: 2 made, 0 problems found after them
 AFTER: FILES: 4, LEFTOVERS: 0
-AFTER: BLOCKS: 3_968 in all, 1 erased, 6 active, 3_961 cancelled, 0 inactive
+AFTER: BLOCKS: 3_968 in all, 728 erased, 6 active, 3_234 cancelled, 0 inactive
 AFTER: PROBLEMS: 0
 FSCK: CLEAN, 2 REPAIRS
 ```
@@ -213,7 +213,7 @@ The audit's read of every block, at 320 MHz:
 
 | Flash | Time |
 | --- | --- |
-| nearly empty | about 5.5 seconds |
+| nearly empty | about 6 seconds |
 | full | about 12 seconds |
 
 The FSCK reads the flash twice, so it takes that long again.

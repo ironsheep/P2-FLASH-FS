@@ -154,20 +154,20 @@ Every cog that has the object can call it. The first `mount()` of the run (or `f
 - **Each call is exclusive.** A call takes the lock, does all its work, and releases it. No other cog's call runs in between, so a call never sees another call half done. Your program still has to order its calls, because the lock serializes calls and says nothing about your sequence of them.
 - **A long call delays the other cogs.** A long `write()`, `create_file()`, `format()` or a `close()` that commits a circular file holds the lock for as long as it takes, and every other cog's call waits. The delay is about 55 to 59 ms for each 4 KB the call writes (a block erase and program); see the table below the list.
 - **Waiting cogs spin.** A cog waiting for the lock repeats `locktry()` in a loop. It does not sleep, and it does nothing else meanwhile.
-- **No fairness is claimed.** The driver keeps no queue. Which waiting cog gets the lock next is up to the hardware, and a cog could wait through several other cogs' calls. The longest wait we have observed is about a third of a second: one `wr_str()` or `rd_str()` call in the 8-cog stress test, waiting while other cogs' calls ran. The table below gives the figures for v2.2.0 and for v2.1.0.
+- **No fairness is claimed.** The driver keeps no queue. Which waiting cog gets the lock next is up to the hardware, and a cog could wait through several other cogs' calls. The longest wait we have observed is about a third of a second: one `wr_str()` or `rd_str()` call in the 8-cog stress test, waiting while other cogs' calls ran. The table below gives the figures for v2.2.1, v2.2.0 and v2.1.0.
 - **If you need bounded latency, write in chunks.** Each call to `write()` holds the lock separately. A cog that writes 4 KB at a time lets the other cogs in between the chunks, where one 100 KB call would hold them out for the whole of it.
 - **One hub lock, for the life of the run.** The lock is kept from the first `mount()` until reset or power-off. `unmount()` does not return it, and a call another cog makes after it returns E_NOT_MOUNTED. The driver uses exactly one of the P2's 16 hub locks, and `mount()` returns E_NO_LOCK_AVAIL when none is free. A program that lists folders with the folder object takes one more, for its listing table; see [Folders](FOLDERS.md#using-several-cogs).
 - **Stop a cog that uses the file system only between its calls.** Do not `COGSTOP` or `COGINIT` such a cog while it is inside a call: stopping a cog frees the lock it holds, and a call cut off part-way leaves the driver's tables half changed for the next cog that takes the lock.
 - **A device fault is handled as a power loss.** When the flash chip does not finish an erase or program in time, or finishes one that did not take, the call that hit it returns E_FLASH_TIMEOUT and the filesystem is left unmounted. The driver reads back every block and every lifecycle write it makes and tries a write that did not take once more, so a call returns E_FLASH_TIMEOUT only after the second try fails: [Device faults](THEOPSv2.md#device-faults-d) has the detail. The data every open file held and had not yet committed is lost, as at a power cut, in every file and for every cog. Every later call returns E_NOT_MOUNTED until a cog calls `mount()`, which rebuilds the state from the flash. To see what a flash holds after a fault like this, or to repair what `mount()` leaves, run the audit and the FSCK: see [Utilities](UTILITIES.md).
 
-These figures were measured on a Parallax P2 Edge Module (#P2-EC) at a 320 MHz system clock. The v2.2.0 driver was built with **pnut-ts** v1.55.13, and the v2.1.0 driver with v1.55.12:
+These figures were measured on a Parallax P2 Edge Module (#P2-EC) at a 320 MHz system clock. The v2.2.1 and v2.2.0 drivers were built with **pnut-ts** v1.55.13, and the v2.1.0 driver with v1.55.12:
 
-| What was measured | v2.2.0 | v2.1.0, per run, lowest to highest |
-| --- | --- | --- |
-| Lock delay for each 4 KB a call writes | not measured | 55 to 59 ms |
-| Longest wait for the lock, one `wr_str()` or `rd_str()` call in the 8-cog stress test | 313,058 µs (one run) | 149,788 to 252,513 µs (four runs) |
+| What was measured | v2.2.1 | v2.2.0 | v2.1.0, per run, lowest to highest |
+| --- | --- | --- | --- |
+| Lock delay for each 4 KB a call writes (the mean whole-block `write()` of the 690 KB file) | 58,506 and 59,015 µs (two runs) | 58,600 and 58,319 µs (two runs) | 55 to 59 ms |
+| Longest wait for the lock, one `wr_str()` or `rd_str()` call in the 8-cog stress test | 281,783 µs (one run) | 313,058 µs (one run) | 149,788 to 252,513 µs (four runs) |
 
-The longest wait differs from run to run, and the v2.2.0 run is above the v2.1.0 range, so do not plan around the lowest figure.
+The longest wait differs from run to run, and the v2.2.1 and v2.2.0 runs are above the v2.1.0 range, so do not plan around the lowest figure. The slowest single whole-block `write()` held the lock for 124,112 and 124,285 µs in the two runs of v2.2.1.
 
 ```spin2
 PRI writeChunks(handle, pData, byteCount) : status | offset, chunkSize
